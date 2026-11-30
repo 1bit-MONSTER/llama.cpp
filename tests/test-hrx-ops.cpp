@@ -2189,6 +2189,70 @@ static void run_split_local_view_alias_import_case() {
     ggml_backend_free(hrx_backend);
 }
 
+// engine#3660: ZAYA's previous-hidden-state shift, concat(prev_hs [2048, 1], cur[:, :T-1], dim 1) (zaya.cpp), had no HRX
+// matcher, so strict placement refused every ZAYA file on its 40 per multi-token graph. Host side: the gfx1151 registry
+// claims it at the counts ZAYA builds (2 and 4 are the warm-up / reserve graphs, 512 a prompt batch).
+static void run_zaya_hidden_shift_concat_claim_checks() {
+    for (int64_t tokens : { int64_t{ 2 }, int64_t{ 4 }, int64_t{ 512 } }) {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * prev  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1);
+        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+        ggml_tensor * shift = ggml_view_2d(ctx, cur, 2048, tokens - 1, cur->nb[1], 0);
+        ggml_tensor * cat   = ggml_concat(ctx, prev, shift, 1);
+        const bool claimed  = ggml::hrx::can_execute_standalone_op_as_graph(cat, "gfx1151");
+        std::fprintf(stderr, "zaya hidden-shift concat claim tokens=%" PRId64 ": %d\n", tokens, claimed);
+        REQUIRE(claimed);
+        ggml_free(ctx);
+    }
+}
+
+// engine#3660, device: the same concat's values (bit-exact: it is two copies).
+static void run_zaya_hidden_shift_concat_case(int64_t tokens) {
+    ggml_backend_t backend = ggml_backend_hrx_init(0);
+    REQUIRE(backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * prev  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1);
+    ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, tokens);
+    ggml_tensor * shift = ggml_view_2d(ctx, cur, 2048, tokens - 1, cur->nb[1], 0);
+    ggml_tensor * cat   = ggml_concat(ctx, prev, shift, 1);
+    REQUIRE(ggml_backend_dev_supports_op(ggml_backend_get_device(backend), cat));
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, cat);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    REQUIRE(buffer != nullptr);
+    std::vector<float> prev_data(2048), cur_data(static_cast<size_t>(2048 * tokens));
+    for (size_t i = 0; i < prev_data.size(); ++i) {
+        prev_data[i] = -1.0f - static_cast<float>(i);
+    }
+    for (size_t i = 0; i < cur_data.size(); ++i) {
+        cur_data[i] = static_cast<float>(i) * 0.5f;
+    }
+    ggml_backend_tensor_set(prev, prev_data.data(), 0, prev_data.size() * sizeof(float));
+    ggml_backend_tensor_set(cur, cur_data.data(), 0, cur_data.size() * sizeof(float));
+    REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+    std::vector<float> actual(static_cast<size_t>(2048 * tokens));
+    ggml_backend_tensor_get(cat, actual.data(), 0, actual.size() * sizeof(float));
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const float expected = i < 2048 ? prev_data[i] : cur_data[i - 2048];
+        if (actual[i] != expected) {
+            std::fprintf(stderr, "hidden-shift concat tokens=%" PRId64 ": [%zu] = %f, expected %f\n", tokens, i, actual[i], expected);
+        }
+        REQUIRE(actual[i] == expected);
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
 // engine#3660, host side (no device: ryzen's gfx1201 has no dispatch registry, the box has gfx1151): the gfx1151 registry
 // executes ZAYA1-8B's tied 262,147 x 2048 F16 / BF16 head - mul_mat -> cast to F32 -> cont, zaya.cpp's tail - at one token
 // and at every multi-token count up to past the 2^29-element chunk boundary.
@@ -6554,7 +6618,11 @@ static void add_cases(test_runner::Suite & suite) {
     suite.host_case("rmsnorm_support", run_rmsnorm_support_checks);
     suite.host_case("alternate_value_alias_lookup", run_alternate_value_alias_lookup_checks);
     suite.host_case("tied_lm_head_262147_claim", run_tied_lm_head_claim_checks);
+    suite.host_case("zaya_hidden_shift_concat_claim", run_zaya_hidden_shift_concat_claim_checks);
 
+    for (int64_t tokens : { int64_t{ 2 }, int64_t{ 4 }, int64_t{ 512 } }) {   // engine#3660
+        add(suite, "zaya_hidden_shift_concat.t" + std::to_string(tokens), [=] { run_zaya_hidden_shift_concat_case(tokens); });
+    }
     // engine#3660: ZAYA1-8B's tied 262,147 x 2048 head at F16 / BF16 (~1 GB weight + host copies each)
     for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         for (int64_t tokens : { int64_t{ 1 }, int64_t{ 2 }, int64_t{ 8 }, int64_t{ 512 } }) {
