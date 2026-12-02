@@ -126,9 +126,37 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     if (markov_meta) {
         const int64_t dspark_markov_rank = markov_meta->ne[0];
 
-        dspark_markov_w1   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), { dspark_markov_rank, n_vocab }, 0);
-        dspark_markov_w2   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { dspark_markov_rank, n_vocab_draft }, 0);
+        // engine#3725: the markov head's rows are indexed by the PREVIOUS TOKEN ID, so a file whose
+        // embedding is padded to a larger vocab than the model's is not a defect -- every row at or past
+        // n_vocab is unreachable (ggml_get_rows is driven by token ids, all below n_vocab). The older
+        // Inkling-2-Mini drafter export is exactly that: 201,024 rows over a 200,058-token vocab, which
+        // the shape check used to reject as "expected 200058, got 201024" and the file would not load.
+        // A file SMALLER than n_vocab is the real hazard (a token id would index past the row), so that
+        // one still fails, naming the rule.
+        const int64_t n_vocab_markov = markov_meta->ne[1];
+        if (n_vocab_markov < n_vocab) {
+            throw std::runtime_error(format(
+                "DSpark markov_w1 has %lld rows but the model's vocab is %lld: a row per token is required",
+                (long long) n_vocab_markov, (long long) n_vocab));
+        }
+        if (n_vocab_markov > n_vocab) {
+            LLAMA_LOG_INFO("%s: DSpark markov_w1 is padded to %lld rows over a %lld-token vocab; "
+                           "the %lld padding row(s) are never indexed\n", __func__,
+                           (long long) n_vocab_markov, (long long) n_vocab,
+                           (long long) (n_vocab_markov - n_vocab));
+        }
+
+        dspark_markov_w1   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), { dspark_markov_rank, n_vocab_markov }, 0);
+        // engine#3725: two drafter generations exist. The newer export carries markov_w2 (rank -> draft
+        // vocab); the older one carries only w1. Without w2 the head cannot produce a bias, so the head is
+        // skipped and the drafter still drafts -- speculation stays EXACT (the target model's verification
+        // decides every accepted token), it only loses the head's draft quality, which is a speed matter.
+        dspark_markov_w2   = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "weight"), { dspark_markov_rank, n_vocab_draft }, TENSOR_NOT_REQUIRED);
         dspark_markov_w2_s = create_tensor(tn(LLM_TENSOR_DSPARK_MARKOV_W2, "scale"),  { 1 }, TENSOR_NOT_REQUIRED);
+        if (!dspark_markov_w2) {
+            LLAMA_LOG_INFO("%s: this DSpark drafter carries no markov_w2 head; drafting without the "
+                           "Markov bias (draft quality only -- accepted tokens are still the target's)\n", __func__);
+        }
 
         dspark_conf_proj   = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "weight"), { n_embd + dspark_markov_rank, 1 }, TENSOR_NOT_REQUIRED);
         dspark_conf_proj_b = create_tensor(tn(LLM_TENSOR_DSPARK_CONF_PROJ, "bias"),   { 1 },             TENSOR_NOT_REQUIRED);
@@ -299,7 +327,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     ggml_tensor * w1 = model.dspark_markov_w1;
     ggml_tensor * w2 = model.dspark_markov_w2;
-    GGML_ASSERT(w1 && w2 && "DSpark markov weights not loaded");
+    if (!w1 || !w2) {
+        // engine#3725: an older drafter export has w1 but no w2. There is no bias to add in that case,
+        // and the caller's draft path is correct without it (verification, not the head, decides tokens).
+        return;
+    }
 
     // confidence head is optional
     const bool has_conf = model.dspark_conf_proj != nullptr;
