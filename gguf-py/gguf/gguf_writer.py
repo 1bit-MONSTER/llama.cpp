@@ -278,6 +278,14 @@ class GGUFWriter:
         self.state = WriterState.TI_DATA
 
     def add_key_value(self, key: str, val: Any, vtype: GGUFValueType, sub_type: GGUFValueType | None = None) -> None:
+        if val is None:
+            # A converter that cannot resolve a scalar (Inkling's tokenizer_config carries eos/eot as strings the
+            # vocab lookup misses) would otherwise pack None as an integer and abort the whole conversion:
+            #   struct.error: required argument is not an integer
+            # Dropping the key here rather than while writing keeps the header's kv_count and the stream in sync -
+            # skipping mid-stream makes GGUFReader desync ("np.uint32(31) is not a valid GGUFValueType").
+            print(f"gguf: dropping unresolved key {key!r} ({vtype.name}) instead of packing None", flush=True)
+            return
         if any(key in kv_data for kv_data in self.kv_data):
             logger.warning(f'Duplicated key name {key!r}, overwriting it with new value {val!r} of type {vtype.name}')
 

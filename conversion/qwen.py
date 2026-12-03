@@ -834,8 +834,31 @@ class DFlashModel(Qwen3Model):
         if mask_token_id is not None:
             self.gguf_writer.add_mask_token_id(mask_token_id)
 
+    def _n_vocab_unpadded(self) -> int:
+        """The target's real vocabulary: the model's vocab plus its added tokens.
+
+        Inkling-2-Mini's head is padded to 201024 while the tokenizer carries 200058 entries, and the drafter's
+        selector codebooks are stored at the padded height. Rows above the real vocabulary are trained on nothing, and
+        a selector that indexes them anchors drafts on ids the tokenizer cannot produce.
+        """
+        if self.target_model_dir is None:
+            return 0
+        tok = self.target_model_dir / "tokenizer.json"
+        if not tok.exists():
+            return 0
+        try:
+            with open(tok, "r", encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return 0
+        return len(d.get("model", {}).get("vocab", {})) + len(d.get("added_tokens", []))
+
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
+
+        n_unp = self._n_vocab_unpadded()
+        if n_unp:
+            self.gguf_writer.add_vocab_size_unpadded(n_unp)
 
         dflash_config = self.hparams.get("dflash_config", {})
         if (partial_rotary_factor := self.rope_parameters.get("partial_rotary_factor")) is not None:
@@ -1005,6 +1028,12 @@ class DFlashModel(Qwen3Model):
             "model.candidate_selector.predecessor_codebook",
             "model.candidate_selector.successor_codebook",
         ):
+            # the codebooks are stored at the padded vocabulary height; rows above the tokenizer's real size are
+            # trained on nothing, and a selector that indexes them anchors drafts on ids that cannot be produced
+            n_unp = self._n_vocab_unpadded()
+            if n_unp and data_torch.shape[0] > n_unp:
+                logger.info(f"DFlash: clipping {name} {data_torch.shape[0]} -> {n_unp} rows (padded vocabulary)")
+                data_torch = data_torch[:n_unp]
             name += ".weight"
 
         yield from super().modify_tensors(data_torch, name, bid)

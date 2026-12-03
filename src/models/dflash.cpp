@@ -34,6 +34,10 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    // A drafter whose target pads its vocabulary (Inkling-2-Mini: 201024 head vs 200058 real tokens) may carry its
+    // selector codebooks clipped to the real size, because the padded rows are trained on nothing. When the file says
+    // so, the codebooks are declared at that height rather than at the padded one.
+    ml.get_key(LLM_KV_VOCAB_SIZE_UNPADDED,     hparams.n_vocab_unpadded,        false);
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
     ml.get_key(LLM_KV_LILICORR_CANDIDATE_TOPK, hparams.lilicorr_candidate_topk, has_lilicorr);
     ml.get_key(LLM_KV_LILICORR_NUM_HEADS,      hparams.lilicorr_num_heads,      has_lilicorr);
@@ -176,8 +180,15 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
             throw std::runtime_error("DFlash2 hidden size is too small for the selector lattice");
         }
 
-        dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab }, 0);
-        dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
+        const int64_t n_vocab_sel = hparams.n_vocab_unpadded > 0 && hparams.n_vocab_unpadded <= n_vocab
+            ? (int64_t) hparams.n_vocab_unpadded
+            : n_vocab;
+        dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab_sel }, 0);
+        dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab_sel }, 0);
+        if (n_vocab_sel != n_vocab) {
+            LLAMA_LOG_INFO("%s: selector codebooks declared at the unpadded vocabulary %lld (padded %lld)\n",
+                    __func__, (long long) n_vocab_sel, (long long) n_vocab);
+        }
         dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
 
         LLAMA_LOG_INFO("%s: DFlash2 conv kernel = %u, group = %u, selector rank = %u, top-k = %u\n", __func__,
