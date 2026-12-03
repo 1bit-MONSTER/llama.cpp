@@ -1028,6 +1028,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
+    int32_t         n_layer_tgt        = 0;       // target layer visits; id == this taps the post-final-norm state
 
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq,
             common_speculative_type type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
@@ -1153,14 +1154,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // hands the draft head the pre-norm output of the last layer instead, which reads as "acceptance ~0" rather
         // than as an error (measured 2026-12-03: 1 of 685 drafts accepted, 2.12 tok/s against an 11.05 tok/s
         // baseline). EAGLE3 has split this case since it landed; DFlash needs the same split.
-        const int32_t n_layer_tgt = (int32_t) llama_model_n_layer(model_tgt);
+        const int32_t n_layer_tgt_local = (int32_t) llama_model_n_layer(model_tgt);
+        n_layer_tgt = n_layer_tgt_local;
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            if (target_layer_ids[k] < n_layer_tgt) {
+            if (target_layer_ids[k] < n_layer_tgt_local) {
                 llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
-            } else if (target_layer_ids[k] == n_layer_tgt) {
+            } else if (target_layer_ids[k] == n_layer_tgt_local) {
                 llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
             } else {
-                GGML_ABORT("DFlash: target layer id %d exceeds target n_layer %d", target_layer_ids[k], n_layer_tgt);
+                GGML_ABORT("DFlash: target layer id %d exceeds target n_layer %d", target_layer_ids[k], n_layer_tgt_local);
             }
         }
 
