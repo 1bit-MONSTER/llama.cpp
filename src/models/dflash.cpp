@@ -34,6 +34,9 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    // engine#3764: a drafter whose selector codebooks were clipped to the target's real vocabulary carries this;
+    // declaring the codebooks at the padded n_vocab then asks for rows the file does not have.
+    ml.get_key(LLM_KV_VOCAB_SIZE_UNPADDED,     hparams.n_vocab_unpadded,        false);
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
     ml.get_key(LLM_KV_LILICORR_CANDIDATE_TOPK, hparams.lilicorr_candidate_topk, has_lilicorr);
     ml.get_key(LLM_KV_LILICORR_NUM_HEADS,      hparams.lilicorr_num_heads,      has_lilicorr);
@@ -176,8 +179,12 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
             throw std::runtime_error("DFlash2 hidden size is too small for the selector lattice");
         }
 
-        dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab }, 0);
-        dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab }, 0);
+        // The codebooks hold one row per token the drafter can emit, so their width is the lattice's: when the file
+        // declares an unpadded vocabulary (clipped codebooks), that width is authoritative and n_vocab is the padded one.
+        const int64_t n_vocab_sel = (hparams.n_vocab_unpadded > 0 && (int64_t) hparams.n_vocab_unpadded <= n_vocab)
+                                  ? (int64_t) hparams.n_vocab_unpadded : n_vocab;
+        dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab_sel }, 0);
+        dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab_sel }, 0);
         dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
 
         LLAMA_LOG_INFO("%s: DFlash2 conv kernel = %u, group = %u, selector rank = %u, top-k = %u\n", __func__,
@@ -590,8 +597,17 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    // engine#3764: the lattice is only defined on ids the codebooks carry. A logits row wider than the codebook
+    // would let top-k return an id past the last row -- a padded id the target cannot emit. A view keeps this off
+    // the graph-op path (the same technique inkling2.cpp:481 uses for its own crop).
+    const int64_t n_sel    = model.dflash_selector_next->ne[0];
+    ggml_tensor * sel_logits = res->t_logits;
+    if (sel_logits->ne[0] > n_sel) {
+        sel_logits = ggml_cont(ctx0, ggml_view_2d(ctx0, sel_logits, n_sel, sel_logits->ne[1], sel_logits->nb[1], 0));
+    }
+
+    ggml_tensor * candidates  = ggml_top_k(ctx0, sel_logits, top_k);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, sel_logits, 1, sel_logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
