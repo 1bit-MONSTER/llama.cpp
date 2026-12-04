@@ -13,7 +13,9 @@ from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM")
+# Qwen4 (Qwen/Qwen4-35B-A3B, 3 Dec) is this architecture under its release class name, with the same config keys
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
+                    "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     """Qwen3.8-Flash-Next.
@@ -221,7 +223,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             )
 
 
-@ModelBase.register("Qwen4ExpForConditionalGeneration")
+@ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpVisionModel(Qwen3VLVisionModel):
     """The vision tower is an unmodified Qwen3-VL ViT."""
