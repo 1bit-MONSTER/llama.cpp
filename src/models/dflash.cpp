@@ -1,4 +1,5 @@
 #include "models.h"
+#include <cstdlib>
 #include "llama-dsv41-compat.h"
 
 #include "llama-impl.h"
@@ -181,8 +182,21 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 
         // The codebooks hold one row per token the drafter can emit, so their width is the lattice's: when the file
         // declares an unpadded vocabulary (clipped codebooks), that width is authoritative and n_vocab is the padded one.
-        const int64_t n_vocab_sel = (hparams.n_vocab_unpadded > 0 && (int64_t) hparams.n_vocab_unpadded <= n_vocab)
-                                  ? (int64_t) hparams.n_vocab_unpadded : n_vocab;
+        int64_t n_vocab_sel = (hparams.n_vocab_unpadded > 0 && (int64_t) hparams.n_vocab_unpadded <= n_vocab)
+                            ? (int64_t) hparams.n_vocab_unpadded : n_vocab;
+        if (n_vocab_sel == n_vocab) {
+            // No key (a plain libgguf conversion): the file's own codebook width is authoritative. A clipped codebook
+            // stores fewer rows than the padded n_vocab, and declaring it at n_vocab refuses the whole model.
+            const std::string prev_name = tn(LLM_TENSOR_DFLASH_SELECTOR_PREV, "weight");
+            if (const ggml_tensor * meta = ml->get_tensor_meta(prev_name.c_str())) {
+                const int64_t file_rows = meta->ne[1];
+                if (file_rows > 0 && file_rows < n_vocab) {
+                    n_vocab_sel = file_rows;
+                    LLAMA_LOG_INFO("%s: selector codebooks hold %lld rows of the %lld-token vocabulary\n",
+                            __func__, (long long) file_rows, (long long) n_vocab);
+                }
+            }
+        }
         dflash_selector_prev   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_PREV,   "weight"), { rank, n_vocab_sel }, 0);
         dflash_selector_next   = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_NEXT,   "weight"), { rank, n_vocab_sel }, 0);
         dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
@@ -987,8 +1001,16 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     }
 
     ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp_tokens);
+    if (std::getenv("GGML_DFLASH_PROBE_TOK_NORM")) {
+        LLAMA_LOG_INFO("%s: tok_norm pointer = %p, ne0 = %lld\n", __func__, (void *) model.tok_norm,
+                (long long) (model.tok_norm ? model.tok_norm->ne[0] : -1));
+    }
     if (model.tok_norm) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+    } else if (std::getenv("GGML_DFLASH_FORCE_TOK_NORM")) {
+        // engine#3764: a file converted without token_embd_norm skips the embedding normalisation that the
+        // published drafter performs; apply it without a learned scale to test that gap.
+        inpL = ggml_rms_norm(ctx0, inpL, hparams.f_norm_rms_eps);
     }
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);

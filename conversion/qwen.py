@@ -996,6 +996,13 @@ class DFlashModel(Qwen3Model):
             "model.candidate_selector.predecessor_codebook",
             "model.candidate_selector.successor_codebook",
         ):
+            # engine#3764: the checkpoint pads these to vocab_size 201024 while the real vocabulary is 200058. The
+            # loader requires the codebook width to match the tokenizer, and the published GGUF carries the clipped
+            # form, so keep the rows the vocabulary can actually address.
+            n_vocab = int(self.hparams.get("vocab_size") or 0)
+            if n_vocab and data_torch.shape and data_torch.shape[0] > n_vocab:
+                logger.info(f"DFlash: clipping {name} from {data_torch.shape[0]} to {n_vocab} rows")
+                data_torch = data_torch[:n_vocab]
             name += ".weight"
 
         yield from super().modify_tensors(data_torch, name, bid)
