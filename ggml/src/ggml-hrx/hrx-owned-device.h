@@ -24,6 +24,7 @@
 // The order of destruction is the SDK's: stream, queue, device, group, runtime.
 
 #pragma once
+#include <cstdlib>
 
 #include "hrx_runtime.h"
 
@@ -72,13 +73,27 @@ struct hrx_owned_device {
         }
         std::vector<hrx_device_create_params_t> params;
         params.reserve(info_count);
+        // EXPERIMENT (not for merge): GGML_HRX_DEVICE_URI_QUERY appends device-URI parameters to every inventory URI,
+        // e.g. "queue_family=1" (the AMD driver picks PM4 on RDNA by default; the old SDK ran on ROCr's AQL queues).
+        const char *             uri_query = std::getenv("GGML_HRX_DEVICE_URI_QUERY");
+        std::vector<std::string> uris;
+        uris.reserve(info_count);
         for (size_t i = 0; i < info_count; ++i) {
             const size_t uri_length = infos[i].uri != nullptr ? std::strlen(infos[i].uri) : 0;
             // An entry with no path (scheme + "://") selects nothing.
             if (uri_length == 0 || infos[i].uri[uri_length - 1] == '/') {
                 continue;
             }
-            params.push_back({ infos[i].uri, HRX_WAIT_FLAG_NONE });
+            std::string uri(infos[i].uri);
+            if (uri_query != nullptr && *uri_query != '\0') {
+                uri += (uri.find('?') == std::string::npos ? '?' : '&');
+                uri += uri_query;
+                std::fprintf(stderr, "ggml_hrx: device URI %s\n", uri.c_str());
+            }
+            uris.push_back(uri);
+        }
+        for (const std::string & uri : uris) {
+            params.push_back({ uri.c_str(), HRX_WAIT_FLAG_NONE });
         }
         if (params.empty()) {
             hrx_host_allocator_free(hrx_host_allocator_system(), infos);
