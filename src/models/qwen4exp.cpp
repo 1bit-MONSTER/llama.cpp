@@ -1255,10 +1255,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     const float eps_norm = hparams.f_norm_rms_eps;
 
-    // HRX: ggml_l2_norm, which ggml-hrx fuses into its gated delta net dispatch (the qwen35 path);
-    // the rsqrt form of #28068 (rms_norm + scale on a strided view) has no HRX matcher
-    q_conv = ggml_l2_norm(ctx0, q_conv, eps_norm);
-    k_conv = ggml_l2_norm(ctx0, k_conv, eps_norm);
+    // x / sqrt(sum(x^2) + eps), as upstream and the reference GDN l2norm; qwen35/qwen35moe/qwen3next use the same
+    // build_gdn_l2_norm. ggml_l2_norm's x / max(|x|, eps) clamp differed per head by ~eps / (2 sum(x^2)) and put this
+    // fork's Qwen4 off upstream's logits (fork BF16 vs upstream BF16: KLD 0.0137). ggml-hrx's gated-delta-net matcher
+    // takes this RMS_NORM + SCALE(1/sqrt(n)) form as its additive-epsilon variant (dispatch-gated-delta-net.cpp:171-176,
+    // :490), so HRX keeps the fused dispatch.
+    q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
+    k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
 
     // repeat to match shapes when head keys != value keys; unneeded with the fused GDN
     if (num_k_heads != num_v_heads && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
