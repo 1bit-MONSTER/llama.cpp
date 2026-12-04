@@ -2158,12 +2158,25 @@ static std::unique_ptr<ggml_backend_hrx_reg_context> create_registry_context() {
     }
     std::vector<hrx_device_create_params_t> device_params;
     device_params.reserve(info_count);
+    // EXPERIMENT (cl-220, not for merge): GGML_HRX_DEVICE_URI_QUERY appends device-URI params.
+    const char *             uri_query = std::getenv("GGML_HRX_DEVICE_URI_QUERY");
+    std::vector<std::string> uris;
+    uris.reserve(info_count);
     for (size_t i = 0; i < info_count; ++i) {
         const size_t uri_length = infos[i].uri != nullptr ? std::strlen(infos[i].uri) : 0;
         if (uri_length == 0 || infos[i].uri[uri_length - 1] == '/') {
             continue;
         }
-        device_params.push_back({ infos[i].uri, HRX_WAIT_FLAG_NONE });
+        std::string uri = infos[i].uri;
+        if (uri_query != nullptr && uri_query[0] != '\0') {
+            uri += (uri.find('?') == std::string::npos ? "?" : "&");
+            uri += uri_query;
+        }
+        uris.push_back(uri);
+    }
+    for (const std::string & uri : uris) {
+        GGML_LOG_INFO("ggml_hrx: device URI %s\n", uri.c_str());
+        device_params.push_back({ uri.c_str(), HRX_WAIT_FLAG_NONE });
     }
     hrx_device_group_t group = nullptr;
     if (device_params.empty()) {
