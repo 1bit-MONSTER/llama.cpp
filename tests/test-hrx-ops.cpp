@@ -869,10 +869,10 @@ static QwenFlashAttentionLayoutGraph build_qwen_flash_attention_layout_graph(
     int64_t        qk_head_size      = kQwenFlashHeadSize,
     int64_t        value_head_size   = kQwenFlashHeadSize,
     float          scale             = 0.0f,
-    bool           mask_is_capacity  = false) {
+    bool           mask_is_capacity  = false,
+    int64_t        query_head_count  = 32,
+    int64_t        key_value_head_count = 4) {
     QwenFlashAttentionLayoutGraph graph;
-    constexpr int64_t             query_head_count     = 32;
-    constexpr int64_t             key_value_head_count = 4;
 
     // A cache is allocated to the kernel's 64-token tile, not to the token count: the split matcher declines K/V
     // storage shorter than the padded capacity (engine#2494).
@@ -6567,16 +6567,17 @@ static void run_ssm_conv_cpu_reference_case(const SsmConvCase & c) {
 // decode-split kernel's q8 alternate, which is how phi-2's corrupt one (value head 80) shipped. Decode shape (one query
 // token, 32 query / 4 KV heads, a 64-token capacity) so common.flash_attention_decode_split_next_q8 takes it; the
 // projection compares end to end, so a corrupt q8 row shows as a large error at any value head.
-static void run_flash_attention_q8_consumer_cpu_reference_case(int64_t value_head_size) {
+static void run_flash_attention_q8_consumer_cpu_reference_case(int64_t value_head_size,
+                                                                int64_t key_value_tokens = 64,
+                                                                int64_t query_head_count = 32,
+                                                                int64_t key_value_heads  = 4,
+                                                                float   tolerance        = 0.02f) {
     static constexpr const char * kDisableQwenDispatchEnv = "GGML_HRX_DISABLE_QWEN_DISPATCH";
     const char *                  original_env            = std::getenv(kDisableQwenDispatchEnv);
     const bool                    had_original_env        = original_env != nullptr;
     const std::string             original_env_value      = had_original_env ? original_env : "";
     REQUIRE(setenv(kDisableQwenDispatchEnv, "1", 1) == 0);
 
-    constexpr int64_t query_head_count = 32;
-    constexpr int64_t key_value_heads  = 4;
-    constexpr int64_t key_value_tokens = 64;
     constexpr int64_t projection_rows  = 256;
     const int64_t     qk_head_size     = value_head_size;
     const int64_t     hidden           = query_head_count * value_head_size;
@@ -6598,7 +6599,8 @@ static void run_flash_attention_q8_consumer_cpu_reference_case(int64_t value_hea
     const auto build = [&](Side & side) {
         side.ctx = ggml_init(params);
         REQUIRE(side.ctx != nullptr);
-        side.fa = build_qwen_flash_attention_layout_graph(side.ctx, 1, key_value_tokens, qk_head_size, value_head_size);
+        side.fa = build_qwen_flash_attention_layout_graph(side.ctx, 1, key_value_tokens, qk_head_size, value_head_size, 0.0f,
+                                                          false, query_head_count, key_value_heads);
         // reshaped directly, no CONT: the projection must read the attention output itself, the consumer the q8
         // alternate is published for
         ggml_tensor * attention = ggml_reshape_2d(side.ctx, side.fa.output, hidden, 1);
@@ -6661,7 +6663,7 @@ static void run_flash_attention_q8_consumer_cpu_reference_case(int64_t value_hea
     std::printf("flash attention -> q4_k projection, value head %lld: max |hrx - cpu| %.6g of max |cpu| %.6g\n",
                 static_cast<long long>(value_head_size), worst, scale);
     REQUIRE(scale > 0.0f);
-    REQUIRE(worst <= 0.02f * scale);
+    REQUIRE(worst <= tolerance * scale);
 
     ggml_backend_buffer_free(cpu_buffer);
     ggml_backend_buffer_free(hrx_buffer);
@@ -7087,6 +7089,17 @@ static void add_cases(test_runner::Suite & suite) {
         [] { run_flash_attention_q8_consumer_cpu_reference_case(96); });
     add(suite, "flash_attention_q8_consumer.v128",   // engine#3580
         [] { run_flash_attention_q8_consumer_cpu_reference_case(128); });
+    // engine #3821 / fork #563: past 32 producer blocks the decode-split kernel reduces through
+    // reduce_completed.multipass, which loomc in hrx-system 5fbb30ba84 refused to compile before #563 for ZAYA1-8B's
+    // attention (8 query / 2 KV heads, d=128): serve answered 'Compute error.'. 2112 is the first KV length past 32
+    // blocks, 2304 the failing request's capacity. Before #563 these rows fail at the compile (SUBRANGE/010).
+    // Tolerance 4 %: at long KV the HRX-vs-CPU difference measured 2.5-3.0 % of the output's scale on strixhalo
+    // (2048: 3.0 % on the cooperative reducer, 2112: 2.5 %, 2304: 2.8 % on multipass), the q8 alternate's rounding
+    // over a long softmax; a corrupt row is off by the scale itself.
+    add(suite, "flash_attention_q8_consumer.multipass.zaya_8_2.v128.kv2112",
+        [=] { run_flash_attention_q8_consumer_cpu_reference_case(128, 2112, 8, 2, 0.04f); });
+    add(suite, "flash_attention_q8_consumer.multipass.zaya_8_2.v128.kv2304",
+        [=] { run_flash_attention_q8_consumer_cpu_reference_case(128, 2304, 8, 2, 0.04f); });
     add(suite, "add_f32_cpu_reference",
         [=] { run_add_f32_cpu_reference_case(); });
     // GDN: the chunked delta-rule scan and the depthwise conv state store at the hybrid shapes (head_dim 128, 24 value
