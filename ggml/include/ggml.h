@@ -3007,6 +3007,10 @@ extern "C" {
     //
     // note: these are thread-safe
     //
+    // ROCmFP4/ROCmFPX (types 100/101): dequantise a whole tensor to F16, row by row. Used by the model
+    // loader's --dequant-rocmfp4 f16, which materialises weights that have no vec_dot.
+    GGML_API void ggml_rocmfp4_dequant_f16(const void * src, void * dst, int64_t nrows, int64_t row_dim, int src_type);
+
     GGML_API void ggml_quantize_init(enum ggml_type type);
     GGML_API void ggml_quantize_free(void);
 
