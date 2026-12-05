@@ -13044,6 +13044,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
+    // engine #3821 / fork #563 (1bit HRX): ZAYA1-8B's attention (2 KV heads x 4 = 8 query heads, d=128) at one token past
+    // 32 decode-split producer blocks (64 KV tokens each) reaches the multipass reducer, which loomc in hrx-system
+    // 5fbb30ba84 refused to compile (SUBRANGE/010) before #563 -- serve answered 'Compute error.'. 2113 is the first KV
+    // length past 32 blocks; 2304 is the failing request's capacity.
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {4, 1}, 2113, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {4, 1}, 2304, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
