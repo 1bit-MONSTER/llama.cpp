@@ -194,6 +194,7 @@ target_sources(ggml-hrx PRIVATE
     hip/dispatch-hip-scale.cpp
     hip/dispatch-hip-set-rows.cpp
     hip/dispatch-hip-top-k.cpp
+    hip/dispatch-hip-kda.cpp
     ${GGML_HRX_HIP_ADDON_SOURCES})
 if (GGML_HRX_HIP_ADDON_DIR)
     target_compile_definitions(ggml-hrx PRIVATE GGML_HRX_HIP_ADDON)

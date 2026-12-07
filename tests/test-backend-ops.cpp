@@ -5283,6 +5283,77 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET with a per-channel gate (KDA, GLM-5.3-Flash / glm5-next), head size 128. q and k are
+// leaves holding unit rows (the model normalises them before the op), so the case is the op alone.
+struct test_gated_delta_net_kda : public test_case {
+    const int64_t head_count;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const int     v_repeat;
+    const bool    permuted;
+    const int64_t K;
+    static constexpr int64_t head_size = 128;
+
+    std::string vars() override {
+        return VARS_TO_STR6(head_count, n_seq_tokens, n_seqs, v_repeat, permuted, K);
+    }
+
+    test_gated_delta_net_kda(int64_t head_count, int64_t n_seq_tokens, int64_t n_seqs, int v_repeat = 1,
+            bool permuted = false, int64_t K = 1)
+        : head_count(head_count), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), v_repeat(v_repeat), permuted(permuted), K(K) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hv = head_count * v_repeat;
+        ggml_tensor * q;
+        ggml_tensor * k;
+        ggml_tensor * v;
+        if (permuted) {
+            q = ggml_permute(ctx, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, n_seq_tokens, head_count, n_seqs), 0, 2, 1, 3);
+            k = ggml_permute(ctx, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, n_seq_tokens, head_count, n_seqs), 0, 2, 1, 3);
+            v = ggml_permute(ctx, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, n_seq_tokens, hv, n_seqs), 0, 2, 1, 3);
+        } else {
+            q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, n_seqs);
+            k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_seq_tokens, n_seqs);
+            v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, hv, n_seq_tokens, n_seqs);
+        }
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, hv, n_seq_tokens, n_seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, hv, n_seq_tokens, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_size, hv, n_seqs);
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        ggml_set_name(state, "state");
+        return ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -5.0f, 0.0f);  // sigmoid(x) * gate_lower_bound(-5)
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "q") == 0 || strcmp(t->name, "k") == 0) {
+                // unit rows of head_size
+                std::vector<float> data(ggml_nelements(t));
+                std::mt19937 rng(strcmp(t->name, "q") == 0 ? 1 : 2);
+                std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+                for (size_t r = 0; r < data.size(); r += head_size) {
+                    float sum = 0.0f;
+                    for (int64_t i = 0; i < head_size; ++i) { data[r + i] = dist(rng); sum += data[r + i] * data[r + i]; }
+                    const float inv = 1.0f / std::sqrt(sum);
+                    for (int64_t i = 0; i < head_size; ++i) { data[r + i] *= inv; }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -13444,6 +13515,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,  64, 1, 1, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,  33, 1, 1, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 100, 1, 1, false, true));
+    // GLM-5.3-Flash KDA layer shape (64 heads of 128, per-channel gate), q/k given already normalised:
+    // decode, prefill, 2 seqs, permuted q/k/v, repeated heads, K > 1
+    for (int64_t t : { 1, 2, 17, 129, 512 }) {
+        test_cases.emplace_back(new test_gated_delta_net_kda(64, t, 1));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_kda(64, 33, 2));
+    test_cases.emplace_back(new test_gated_delta_net_kda(64, 33, 2, 1, true));
+    test_cases.emplace_back(new test_gated_delta_net_kda(16, 9, 2, 2));
+    test_cases.emplace_back(new test_gated_delta_net_kda(64, 6, 1, 1, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_kda(64, 2, 1, 1, false, 4));
 
     // MMA-eligible GDN shapes: whole heads, value slices, tails, and the HIP prefill threshold.
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   65, 1, 1));
