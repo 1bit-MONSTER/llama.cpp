@@ -534,6 +534,11 @@ if (TARGET ggml-hrx)
     add_test(NAME test-hrx-rope-claim-params COMMAND test-hrx-rope-claim-params)
     target_link_libraries(test-hrx-rope-claim-params PRIVATE ggml)
 
+    add_executable(test-hrx-gdn-claim test-hrx-gdn-claim.cpp)
+    target_include_directories(test-hrx-gdn-claim PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
+    add_test(NAME test-hrx-gdn-claim COMMAND test-hrx-gdn-claim)
+    target_link_libraries(test-hrx-gdn-claim PRIVATE ggml)
+
     add_executable(test-hrx-graph-program-budget test-hrx-graph-program-budget.cpp
         ../ggml/src/ggml-hrx/runtime/graph-program-budget.cpp)
     target_include_directories(test-hrx-graph-program-budget PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
