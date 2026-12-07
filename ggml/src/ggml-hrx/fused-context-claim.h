@@ -91,6 +91,33 @@ inline bool fused_context_gdn_qk_from_op(const ggml_tensor * tensor) {
     return root->op != GGML_OP_L2_NORM || fused_context_producer_op(root->src[0]) != GGML_OP_NONE;
 }
 
+// The shapes every fused GATED_DELTA_NET dispatch (dispatch-gated-delta-net.cpp) requires of the node itself:
+// f32 operands, 128-wide heads, a scalar per-head decay gate and beta ([1, heads, tokens, seqs]), a
+// [128, 128, heads, seqs] state and at most 8 sequences (the matcher's kMaximumSequences). The f32_wmma_head128
+// kernels apply one decay per head. GLM-5.3-Flash (glm5-next) builds its linear layers as Kimi Delta Attention:
+// the gate is per channel, [128, 64, tokens, seqs], and q/k come from RMS_NORM -> SCALE of three separate convs.
+// The producer test below claimed that node, no matcher took it, and every -ngl 99 graph failed with
+// "unsupported HRX node ... GATED_DELTA_NET". Outside these shapes the node goes through the standalone test,
+// which no dispatch passes, so the scheduler runs it on the CPU and the rest of the layer stays here.
+inline bool fused_context_gdn_dispatch_shape(const ggml_tensor * op) {
+    for (int i = 0; i < 6; ++i) {
+        if (op->src[i] == nullptr || op->src[i]->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    const ggml_tensor * q     = op->src[0];
+    const ggml_tensor * v     = op->src[2];
+    const ggml_tensor * gate  = op->src[3];
+    const ggml_tensor * beta  = op->src[4];
+    const ggml_tensor * state = op->src[5];
+    const int64_t       width = q->ne[0];
+    const int64_t       heads = v->ne[1];
+    const int64_t       seqs  = q->ne[3];
+    return op->type == GGML_TYPE_F32 && width == 128 && v->ne[0] == width && seqs >= 1 && seqs <= 8 &&
+           gate->ne[0] == 1 && gate->ne[1] == heads && beta->ne[0] == 1 && beta->ne[1] == heads &&
+           state->ne[0] == width && state->ne[1] == width && state->ne[2] == heads && state->ne[3] == seqs;
+}
+
 // true when llama.cpp named the tensor `base` or `base-<layer>`
 inline bool fused_context_named(const ggml_tensor * op, const char * base) {
     const size_t length = std::strlen(base);
@@ -136,10 +163,11 @@ inline bool fused_context_claim(const ggml_tensor * op) {
         // test-backend-ops GATED_DELTA_NET cases feed q, k through L2_NORMs of leaves and v from a leaf; once
         // the HIP add-on ran L2_NORM alone (gpu-kernels #12) "fed by an op" claimed those graphs, which have no
         // dispatch, and 31 cases failed with "unsupported HRX node". So the claim also wants v and the
-        // L2_NORM inputs produced by ops.
+        // L2_NORM inputs produced by ops. It also wants the node shapes the dispatches take
+        // (fused_context_gdn_dispatch_shape): GLM-5.3-Flash's per-channel KDA gate failed the graph without it.
         case GGML_OP_GATED_DELTA_NET:
             return op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr &&
-                   op->src[0]->ne[2] <= kUbatchMaxTokens && fused_context_producer_op(op->src[2]) != GGML_OP_NONE &&
+                   op->src[0]->ne[2] <= kUbatchMaxTokens && fused_context_gdn_dispatch_shape(op) && fused_context_producer_op(op->src[2]) != GGML_OP_NONE &&
                    fused_context_gdn_qk_from_op(op->src[0]) && fused_context_gdn_qk_from_op(op->src[1]);
         case GGML_OP_UNARY:
             return ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS &&
