@@ -13,10 +13,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <regex>
 #include <stdexcept>
@@ -36,6 +38,8 @@ extern char ** environ;
 // engine#2444: every architecture runs in its own child process, so an abort marks that row and the table
 // still completes. One abort in one process took every later architecture down with it, and hid the
 // failures behind it. --child is how the parent starts a child; --inline keeps the single process (gdb).
+static const std::string & test_tmp_dir();   // defined beside get_tmp_gguf_path(): where a fixture GGUF is written
+
 static bool g_child  = false;
 static bool g_inline = false;
 static std::vector<std::string> g_child_args; // seed, stdev, verbosity, backend and output dir, as the parent got them
@@ -86,12 +90,18 @@ static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size
         } else if (WIFSIGNALED(status)) {
             // the child printed the row it was on, without its result: finish that row
             LOG(" CRASH (%s): %s\n", strsignal(WTERMSIG(status)), llama_arch_name(arch));
-#ifdef SIGBUS
-            if (WTERMSIG(status) == SIGBUS) {
-                // a fixture write into a memory-capped tmpfs faults here instead of failing as an arch does (engine#4083)
-                LOG("        SIGBUS is not an arch failure: point LLAMA_TEST_TMPDIR at a disk directory\n");
+            // SIGBUS and SIGKILL are the two signals that say nothing about the arch: a fixture write into RAM-backed
+            // temp space under a memory cap takes SIGBUS, and the same cap reached by the model load takes SIGKILL.
+            // Either reads as a crash in the architecture named on the line (engine#4083). Say it once.
+            static bool oom_hint_shown = false;
+            const int sig = WTERMSIG(status);
+            if ((sig == SIGBUS || sig == SIGKILL) && !oom_hint_shown) {
+                oom_hint_shown = true;
+                LOG_ERR("note: %s inside a child is usually the run running out of memory -- a fixture write into "
+                        "RAM-backed temp space (tmpfs /tmp under a memory cap) or the model load -- not a fault in that "
+                        "architecture. This run writes fixtures to %s; LLAMA_TEST_TMPDIR puts them elsewhere "
+                        "(engine#4083)\n", strsignal(sig), test_tmp_dir().c_str());
             }
-#endif
             (*n_crashed)++;
             n_failed++;
         } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
@@ -1025,23 +1035,39 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
     return true;
 }
 
-// where the save/load fixtures go: the whole arch set of tmpfs pages is charged to this process' memory
-// cgroup, so under a cap the fixture write takes SIGBUS and the row reads as an arch crash (engine#4083)
-static const std::filesystem::path & get_fixture_dir() {
-    static const std::filesystem::path dir = [] {
-        const char * env = getenv("LLAMA_TEST_TMPDIR");
-        if (env != nullptr && env[0] != '\0') {
-            std::filesystem::create_directories(env);
-            return std::filesystem::path(env);
+// Where a fixture goes. Each architecture is saved as a full-model GGUF and read back, so the write is the largest
+// transient this test makes; on a box whose temp dir is RAM-backed (`/tmp` as tmpfs, the container default) those pages
+// are charged to the process' memory cgroup, and a run under a cap dies with SIGBUS inside a child -- which reads as a
+// per-arch regression that is not one (engine#4083). Prefer a disk path, and let the caller choose with
+// LLAMA_TEST_TMPDIR (the CI runner and hw-gate can set it to the workspace).
+static const std::string & test_tmp_dir() {
+    static const std::string dir = [] {
+        std::error_code ec;
+        if (const char * e = std::getenv("LLAMA_TEST_TMPDIR"); e != nullptr && *e != '\0') {
+            std::filesystem::create_directories(e, ec);   // the env path may not exist yet; trunk created it too
+            return std::string(e);
         }
-        return std::filesystem::temp_directory_path();
+#ifndef _WIN32
+        // /var/tmp is disk-backed wherever this runs; fall back to the platform temp dir when it is absent or read-only.
+        if (std::filesystem::is_directory("/var/tmp", ec) && !ec) {
+            const std::filesystem::path probe = std::filesystem::path("/var/tmp") /
+                ("test-llama-archs-probe-" + std::to_string(::getpid()));
+            { std::ofstream(probe) << "x"; }
+            const bool ok = std::filesystem::exists(probe, ec);
+            std::filesystem::remove(probe, ec);
+            if (ok) {
+                return std::string("/var/tmp");
+            }
+        }
+#endif
+        return std::filesystem::temp_directory_path().string();
     }();
     return dir;
 }
 
 static std::string get_tmp_gguf_path() {
     static size_t id = 0;
-    return (get_fixture_dir() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
+    return (std::filesystem::path(test_tmp_dir()) / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
 }
 
 static llama_model_ptr get_model(
@@ -1863,8 +1889,11 @@ int main(int argc, char ** argv) {
 
     init_normal_pool(seed, stdev);
 
-    // which directory the save/load fixtures land in, and therefore what a memory cap charges to this process
-    LOG("fixtures: %s\n", get_fixture_dir().string().c_str());
+    // which directory the save/load fixtures land in, and therefore what a memory cap charges to this process.
+    // The parent only: every child re-enters main, and one line per architecture would bury the table.
+    if (!g_child) {
+        LOG("fixtures: %s\n", test_tmp_dir().c_str());
+    }
 
     try {
         const int rc = !out.empty() ? save_models(arch_filter, seed, stdev, verbosity, out)
