@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
@@ -48,7 +49,9 @@ static bool arch_matches(const std::string & filter, llm_arch arch) {
 
 #ifndef _WIN32
 // run each matching architecture in a child; returns how many failed, and counts the ones that died on a signal
-static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size_t * n_crashed) {
+// n_bus counts the SIGBUS subset: a fixture written to tmpfs is charged to the process' memory cgroup, so under a
+// memory cap the write takes SIGBUS and the arch looks like a crash (engine#4083)
+static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size_t * n_crashed, size_t * n_bus) {
     size_t n_failed = 0;
     for (const llm_arch & arch : llama_arch_all()) {
         if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch)) {
@@ -84,8 +87,16 @@ static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size
             n_failed++;
         } else if (WIFSIGNALED(status)) {
             // the child printed the row it was on, without its result: finish that row
-            LOG(" CRASH (%s): %s\n", strsignal(WTERMSIG(status)), llama_arch_name(arch));
+            const int sig = WTERMSIG(status);
+            LOG(" CRASH (%s): %s%s\n", strsignal(sig), llama_arch_name(arch),
+                    sig == SIGBUS
+                        ? "  <- SIGBUS writing a temp fixture is a tmpfs + memory-cap artefact, not an arch regression"
+                          " (set LLAMA_TEST_TMPDIR to a disk path)"
+                        : "");
             (*n_crashed)++;
+            if (sig == SIGBUS) {
+                (*n_bus)++;
+            }
             n_failed++;
         } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             n_failed++;
@@ -223,6 +234,9 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --inline                 Run every architecture in this process (default: one child process each)\n");
     LOG("  -h, --help               Show this help message\n\n");
+    LOG("Environment:\n");
+    LOG("  LLAMA_TEST_TMPDIR        Directory for the per-arch roundtrip fixtures (default: the system temp dir).\n");
+    LOG("                           Set it to a disk path when the temp dir is tmpfs and the run is memory-capped.\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
     LOG("  %s -a qwen35moe\n", argv[0]);
@@ -863,9 +877,19 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
     return true;
 }
 
+// where the roundtrip fixtures are written: LLAMA_TEST_TMPDIR wins over the system temp dir, so a run under a memory
+// cap can put them on disk instead of tmpfs (engine#4083)
+static const std::string & get_tmp_dir() {
+    static const std::string dir = [] {
+        const char * env = getenv("LLAMA_TEST_TMPDIR");
+        return std::string(env != nullptr && env[0] != '\0' ? env : std::filesystem::temp_directory_path().string());
+    }();
+    return dir;
+}
+
 static std::string get_tmp_gguf_path() {
     static size_t id = 0;
-    return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
+    return (std::filesystem::path(get_tmp_dir()) / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
 }
 
 static llama_model_ptr get_model(
@@ -1189,10 +1213,11 @@ static bool arch_supported(const llm_arch arch) {
 static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir) {
 #ifndef _WIN32
     if (!g_child && !g_inline) {
-        size_t n_run = 0, n_crashed = 0;
-        const size_t n_bad = run_isolated(arch_filter, &n_run, &n_crashed);
+        size_t n_run = 0, n_crashed = 0, n_bus = 0;
+        const size_t n_bad = run_isolated(arch_filter, &n_run, &n_crashed, &n_bus);
         if (n_bad != 0) {
-            LOG_ERR("%s: %zu of %zu architecture(s) failed (%zu crashed)\n", __func__, n_bad, n_run, n_crashed);
+            LOG_ERR("%s: %zu of %zu architecture(s) failed (%zu crashed)%s\n", __func__, n_bad, n_run, n_crashed,
+                    n_bus != 0 ? ", SIGBUS on a tmpfs fixture - set LLAMA_TEST_TMPDIR to a disk path" : "");
         }
         return n_bad == 0 ? 0 : 1;
     }
@@ -1383,12 +1408,17 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     }
 #ifndef _WIN32
     if (!g_child && !g_inline) {
-        size_t n_run = 0, n_crashed = 0;
-        const size_t n_bad = run_isolated(arch_filter, &n_run, &n_crashed);
+        size_t n_run = 0, n_crashed = 0, n_bus = 0;
+        LOG("Fixtures: %s (override with LLAMA_TEST_TMPDIR)\n", get_tmp_dir().c_str());
+        const size_t n_bad = run_isolated(arch_filter, &n_run, &n_crashed, &n_bus);
         if (n_bad == 0) {
             LOG("Summary: all %zu architecture(s) passed, each in its own process\n", n_run);
         } else {
             LOG("Summary: %zu architecture(s) run, %zu failed (%zu crashed)\n", n_run, n_bad, n_crashed);
+            if (n_bus != 0) {
+                LOG("Note: %zu child(ren) died with SIGBUS. On a tmpfs temp dir under a memory cap that is an environment\n"
+                    "      artefact, not an architecture regression: rerun with LLAMA_TEST_TMPDIR pointing at a disk directory.\n", n_bus);
+            }
         }
         llama_log_set(ud.log_old.callback, ud.log_old.user_data);
         return n_bad == 0 ? 0 : 1;
