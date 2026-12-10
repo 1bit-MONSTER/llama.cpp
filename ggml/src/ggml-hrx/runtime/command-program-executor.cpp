@@ -769,6 +769,11 @@ static CommandProgramBindings materialize_host_bindings(const CommandProgramExec
     std::vector<CommandProgramBinding> materialized;
     Status                             status;
     materialized.reserve(bindings.bindings().size());
+    // engine#4088: the refusals below are folded into one summary per wave, and a wave is one program's attempt to
+    // materialize its bindings. Starting one here -- rather than assuming the previous program's last reserve ended it --
+    // is what keeps a program that FAILED (no reserve ever succeeded, so nothing reset) from swallowing the next
+    // program's first refusal, which is the line the operator needs in full.
+    ggml::hrx::onebit::pool_refusal_reset();
     const std::unordered_map<int32_t, GraphValueAccess> access_by_value = collect_graph_value_access(commands);
     // engine #669/#900: judge the budget against the set of host weights the model needs, not against one weight at a
     // time. The per-weight basis is not knowable before the carrier is chosen (acquire() charges the materialized
