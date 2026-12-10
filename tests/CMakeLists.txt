@@ -591,6 +591,13 @@ add_executable(test-cli-exit-status test-cli-exit-status.cpp)
 target_include_directories(test-cli-exit-status PRIVATE ../tools/cli)
 add_test(NAME test-cli-exit-status COMMAND test-cli-exit-status)
 
+# engine#4091: WHICH kernel-load failure, with the kernel key still withheld. A closed code publisher (measured on
+# strixhalo: `DEADLINE_EXCEEDED; [compute code publisher is closed]`, hrx-system code_queue.c:371) is a latch -- every
+# later kernel fails to load too, so the 69/910 `failed to prepare command` lines that follow are one fact. Pure: the
+# classifier over captured strings, no device.
+llama_build_and_test(test-hrx-load-failure-class.cpp LABEL behavior)
+target_include_directories(test-hrx-load-failure-class PRIVATE ../ggml/src/ggml-hrx ../ggml/src)
+
 
 # engine#3853: the CIRUPLE1 PLE sidecar reader. Built on a fixture it writes itself, so it needs no
 # model and no GPU; ONEBIT_PLE_SIDECAR=<dir> additionally opens a published sidecar on the box.
