@@ -41,6 +41,24 @@ typedef struct mtmd_helper_init_opt mtmd_helper_init_opt;
 
 MTMD_API struct mtmd_helper_init_opt mtmd_helper_init_opt_default(void);
 
+// kind of a media buffer, decided from its bytes alone (no context, no decode)
+enum mtmd_helper_media_type {
+    MTMD_HELPER_MEDIA_TYPE_IMAGE,
+    MTMD_HELPER_MEDIA_TYPE_AUDIO,
+    MTMD_HELPER_MEDIA_TYPE_VIDEO,
+};
+
+struct mtmd_helper_media_meta {
+    enum mtmd_helper_media_type type;
+};
+
+// returns 0 and fills out->type when the bytes are a recognised media file, -1 otherwise
+MTMD_API int mtmd_helper_get_media_meta(
+                const unsigned char * buf,
+                              size_t   len,
+     struct mtmd_helper_init_opt  opt,
+     struct mtmd_helper_media_meta * out);
+
 // Set callback for all future logging events.
 // If this is not called, or NULL is supplied, everything is output on stderr.
 // Note: this also call mtmd_log_set() internally
