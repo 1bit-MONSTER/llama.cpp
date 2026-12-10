@@ -26,9 +26,12 @@ std::string common_speculative_type_to_str(enum common_speculative_type type);
 // return the max number of draft tokens based on the speculative parameters
 int32_t common_speculative_n_max(const common_params_speculative * spec);
 
-// narrow the draft width to the recent acceptance rate for one cycle (engine #4036)
-// p = accepted/drafted EMA, < 0 or NaN when there is no history yet; n_max = the ceiling
-int32_t common_speculative_adaptive_width(float p, int32_t n_max);
+// pick the draft width for one cycle (engine #4036)
+// pos_accept[k] = chance slot k+1 is accepted given slots 1..k were; n_pos = how many are known.
+// costs[w] = cost of a w-slot cycle relative to a width-0 cycle; null/0 uses the measured table.
+// Returns 0..n_max. 0 means draft nothing this cycle and let the target decode one token.
+int32_t common_speculative_adaptive_width(const float * pos_accept, int n_pos, int32_t n_max,
+                                          const float * costs = nullptr, int n_cost = 0);
 
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);

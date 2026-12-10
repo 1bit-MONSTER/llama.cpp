@@ -1571,12 +1571,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // #4036: draft width per cycle instead of always n_max. The length of a draft is a
     // bet: each extra slot costs one verify position but only pays off when the chain
-    // survives that far, so a steady state below n_max is worth fewer slots. Off unless
+    // survives that far, so the width is picked by expected emitted tokens per unit of cycle
+    // cost (step 2), and 0 is a legal answer - that cycle drafts nothing. Off unless
     // HRX_MTP_ADAPT=1, and the width only truncates the draft - the verify path and the
     // accepted tokens are untouched, so a greedy run emits the same tokens either way.
     bool                     adapt_width = common_get_env("HRX_MTP_ADAPT") == "1";
     std::vector<float>       acc_ema;     // per seq: accepted/drafted, < 0 = no history yet
     std::vector<int32_t>     n_drafted;   // per seq: slots offered by the last draft()
+    // per (seq, slot) hits and offers, so the rule can tell "slot 1 always lands, slot 3 never
+    // does" apart from a flat 50 % - the flat rate is what makes step 1 pick the wrong width
+    int32_t                  n_pos_track = 0;
+    std::vector<uint32_t>    pos_hit;
+    std::vector<uint32_t>    pos_off;
+    std::vector<int32_t>     n_probe;     // per seq: cycles skipped since the last width-1 probe
+    std::vector<float>       width_costs; // empty = the built-in table, else HRX_MTP_COSTS
 
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
@@ -1662,6 +1670,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_drafted.assign(n_seq, 0);
 
         if (adapt_width) {
+            n_pos_track = std::min<int32_t>(this->n_max, 8);
+            pos_hit.assign((size_t) n_seq * n_pos_track, 0);
+            pos_off.assign((size_t) n_seq * n_pos_track, 0);
+            n_probe.assign(n_seq, 0);
+
+            // HRX_MTP_COSTS="1.0,1.9,2.48,2.75" replaces the built-in per-width cycle cost table, so the
+            // cost side of the rule can be varied on the box without a rebuild
+            const std::string env = common_get_env("HRX_MTP_COSTS");
+            for (size_t b = 0; b < env.size(); ) {
+                const size_t e = env.find(',', b);
+                width_costs.push_back((float) atof(env.substr(b, e == std::string::npos ? std::string::npos : e - b).c_str()));
+                if (e == std::string::npos) {
+                    break;
+                }
+                b = e + 1;
+            }
+            if (width_costs.size() >= 2) {
+                LOG_INF("%s: %zu-slot cycle cost table from HRX_MTP_COSTS\n", __func__, width_costs.size());
+            } else {
+                width_costs.clear();
+            }
             LOG_INF("%s: per-cycle draft width on (HRX_MTP_ADAPT=1, ceiling n_max=%d)\n", __func__, this->n_max);
         }
     }
@@ -1837,11 +1866,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
 
+        // #4036: settle each sequence's width before the batch is built, because width 0 has to keep
+        // its token out of the batch: that cycle drafts nothing and the target decodes one token
+        std::vector<int32_t> n_cycle(n_seq, this->n_max);
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
             if (!dp.drafting) {
                 continue;
+            }
+
+            if (adapt_width) {
+                std::vector<float> a((size_t) n_pos_track, 0.0f);
+                const float fallback = std::min(1.0f, std::max(0.0f, acc_ema[seq_id]));
+                for (int32_t j = 0; j < n_pos_track; ++j) {
+                    const uint32_t off = pos_off[(size_t) seq_id * n_pos_track + j];
+                    const uint32_t hit = pos_hit[(size_t) seq_id * n_pos_track + j];
+                    // Laplace-smoothed per-slot rate; an unmeasured slot inherits the running rate
+                    // so the first cycles do not collapse to width 1
+                    a[(size_t) j] = off > 0 ? (float) (hit + 1) / (float) (off + 2) : fallback;
+                }
+                n_cycle[seq_id] = common_speculative_adaptive_width(a.data(), n_pos_track, this->n_max,
+                                                    width_costs.empty() ? nullptr : width_costs.data(),
+                                                    (int) width_costs.size());
+                if (n_cycle[seq_id] == 0) {
+                    // nothing worth drafting - but keep probing, or a run that starts on bad luck never
+                    // re-measures slot 1 and stays at 0 forever
+                    if (++n_probe[seq_id] < 8) {
+                        dp.drafting = false;
+                        dp.result->clear();
+                        n_drafted[seq_id] = 0;
+                        continue;
+                    }
+                    n_probe[seq_id] = 0;
+                    n_cycle[seq_id] = 1;
+                }
             }
 
             n_drafting++;
@@ -1868,14 +1928,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (chain_heads) {
                 chain_h[seq_id].assign(pending_h[seq_id].begin(), pending_h[seq_id].end());
-            }
-        }
-
-        // #4036: a sequence that keeps getting cut short drafts a shorter chain next cycle
-        std::vector<int32_t> n_cycle(n_seq, this->n_max);
-        if (adapt_width) {
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                n_cycle[seq_id] = common_speculative_adaptive_width(acc_ema[seq_id], this->n_max);
             }
         }
 
@@ -2042,6 +2094,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         pending_pos[seq_id] = verify_pos_first[seq_id] + i_h;
 
         if (adapt_width && n_drafted[seq_id] > 0) {
+            const int32_t n_off = std::min(n_drafted[seq_id], n_pos_track);
+            for (int32_t j = 0; j < n_off; ++j) {
+                pos_off[(size_t) seq_id * n_pos_track + j] += 1;
+                if (j < (int32_t) n_accepted) {
+                    pos_hit[(size_t) seq_id * n_pos_track + j] += 1;
+                }
+            }
             const float p = std::min(1.0f, (float) n_accepted / (float) n_drafted[seq_id]);
             acc_ema[seq_id] = acc_ema[seq_id] < 0.0f ? p : 0.9f * acc_ema[seq_id] + 0.1f * p;
         }
@@ -2645,19 +2704,55 @@ static uint32_t common_get_enabled_speculative_configs(const std::vector<common_
     return result;
 }
 
-// #4036 step 1: the cheap rule. p is the acceptance rate per drafted slot, so a draft of
-// width w keeps min(w, geometric) slots on average; scaling the ceiling by p lands in the same
-// place at both ends (p -> 1 keeps n_max, p -> 0 drafts one) without a cost model yet.
-// Part 2 replaces this with argmax_w E[emitted | w] / cost[w] over measured per-width costs.
-int32_t common_speculative_adaptive_width(float p, int32_t n_max) {
-    if (n_max <= 1) {
-        return std::max(1, n_max);
+// #4036 step 2: choose the width by expected emitted tokens per unit of cycle cost.
+//
+// A cycle that drafts w slots emits 1 + sum_{j=1..w} prod_{k<=j} a_k tokens, where a_k is the
+// chance slot k lands given slots 1..k-1 landed; a cycle that drafts none emits 1. Both sides are
+// measured relative to a width-0 cycle, so a box that drifts slows both arms and the choice holds.
+// The default table is Qwen4-35B-A3B-UD-Q4_K_XL, 512-token coding prompt, strixhalo Vulkan0
+// (measured for engine#4036): one more verified token per cycle is cheap, the third and fourth
+// are not. HRX_MTP_COSTS="1.0,1.9,2.48,2.75" overrides it without a rebuild.
+static float hrx_cycle_cost(const float * costs, int n_cost, int32_t w) {
+    if (w < n_cost) {
+        return costs[w];
     }
-    if (!(p >= 0.0f)) { // also catches NaN
-        return n_max;
+    // past the table the cycle still grows by at least the last marginal, so a wide pick cannot
+    // win on the strength of a flat extrapolation
+    const float last = costs[n_cost - 1] - (n_cost > 1 ? costs[n_cost - 2] : 0.0f);
+    return costs[n_cost - 1] + last * (float) (w - n_cost + 1);
+}
+
+int32_t common_speculative_adaptive_width(const float * pos_accept, int n_pos, int32_t n_max,
+                                          const float * costs, int n_cost) {
+    static const float measured[] = { 1.00f, 1.90f, 2.48f, 2.75f };
+    if (!costs || n_cost <= 0) {
+        costs  = measured;
+        n_cost = (int) (sizeof(measured) / sizeof(measured[0]));
     }
-    const int32_t w = (int32_t) std::lround(std::min(1.0f, p) * n_max);
-    return std::max(1, std::min(w, n_max));
+    if (n_max <= 0) {
+        return 0;
+    }
+
+    // width 0: one token for one cycle
+    int32_t best_w = 0;
+    float   best   = costs[0] > 0.0f ? 1.0f / costs[0] : 0.0f;
+
+    float emit  = 1.0f;
+    float chain = 1.0f;
+    for (int32_t w = 1; w <= n_max; ++w) {
+        const float a = (pos_accept && n_pos >= w) ? std::min(1.0f, std::max(0.0f, pos_accept[w - 1])) : 0.0f;
+        if (!(a > 0.0f)) {
+            break; // the chain cannot reach slot w
+        }
+        chain *= a;
+        emit  += chain;
+        const float c = hrx_cycle_cost(costs, n_cost, w);
+        if (c > 0.0f && emit / c > best) { // strict: a tie keeps the narrower width
+            best   = emit / c;
+            best_w = w;
+        }
+    }
+    return best_w;
 }
 
 int32_t common_speculative_n_max(const common_params_speculative * spec) {
