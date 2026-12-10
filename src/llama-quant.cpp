@@ -544,6 +544,10 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             // for getting the current layer as I initially thought, and we need to resort to parsing the
             // tensor name.
             if (sscanf(name, "blk.%d.", &i_layer) != 1) {
+                // the blocks of a decision head use their own numbering, block N is treated like backbone layer N
+                if (sscanf(name, "dec.blk.%d.", &i_layer) == 1) {
+                    return std::make_pair(i_layer, n_layer);
+                }
                 throw std::runtime_error(format("Failed to determine layer for tensor %s", name));
             }
             if (i_layer < 0 || i_layer >= n_layer) {

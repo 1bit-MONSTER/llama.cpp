@@ -11,15 +11,19 @@ void llama_model_clef_omni::load_arch_tensors(llama_model_loader & ml) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_clef_omni::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(params);
+    return std::make_unique<graph>(*this, params);
 }
 
 // the backbone is copied from llama_model_qwen3vlmoe::graph, without the memory module
 // it also drops inp_out_ids (the head reads all tokens) and build_cvec(), as clef does
-llama_model_clef_omni::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
-    const auto & model = static_cast<const llama_model_clef_omni &>(*params.model);
+llama_model_clef_omni::graph::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+
+    const auto & model_omni = static_cast<const llama_model_clef_omni &>(model);
 
     const int64_t n_embd_head = hparams.n_embd_head_v();
+
+    int sections[4];
+    std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
     GGML_ASSERT(n_embd_head == n_rot);
@@ -44,15 +48,17 @@ llama_model_clef_omni::graph::graph(const llm_graph_params & params) : llm_graph
         Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
         cb(Qcur, "Qcur_normed", il);
 
-        Qcur = build_rope(Qcur, inp_pos, il);
+        Qcur = ggml_rope_multi(ctx0, Qcur, inp_pos, nullptr, n_rot, sections, rope_type, n_ctx_orig,
+                freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
 
         Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
         cb(Kcur, "Kcur_normed", il);
 
-        Kcur = build_rope(Kcur, inp_pos, il);
+        Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr, n_rot, sections, rope_type, n_ctx_orig,
+                freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow);
 
         cur = build_attn(inp_attn,
-                model.layers[il].wo, model.layers[il].wo_b,
+                model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
@@ -90,7 +96,7 @@ llama_model_clef_omni::graph::graph(const llm_graph_params & params) : llm_graph
     cb(cur, "result_norm", -1);
 
     // the head is always evaluated, so that the graph has the same nodes for every batch
-    cur = model.head.build(*this, cur);
+    cur = model_omni.head.build(*this, cur);
 
     res->t_embd = cur;
 }

@@ -49,6 +49,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "CambrianQwenForCausalLM": "cambrian",
     "ChatGLMModel": "chatglm",
     "ClefModel": "clef",
+    "ClefOmniModel": "clef",
     "CloverMoeModelLM": "clover",
     "CodeShellForCausalLM": "codeshell",
     "CogVLMForCausalLM": "cogvlm",
@@ -359,6 +360,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
 MMPROJ_MODEL_MAP: dict[str, str] = {
     "AudioFlamingo3ForConditionalGeneration": "ultravox",
     "ClefModel": "clef",
+    "ClefOmniModel": "clef",
     "CogVLMForCausalLM": "cogvlm",
     "Cohere2VisionForConditionalGeneration": "command_r",
     "PplxDeciderModel": "pplx_decider",

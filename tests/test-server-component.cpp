@@ -805,6 +805,8 @@ int main(int argc, char ** argv) {
     t.test("rerank_template", test_rerank_template);
     t.test("decision_class_scores", test_decision_class_scores);
     t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
+    t.test("decision_media_fields", test_decision_media_fields);
+    t.test("decision_media_order", test_decision_media_order);
     t.test("decision_depth",  test_decision_depth);
     t.test("glob_match",      test_glob_match);
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
