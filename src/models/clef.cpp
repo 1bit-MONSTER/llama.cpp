@@ -5,9 +5,7 @@
 #include <algorithm>
 #include <cmath>
 
-void llama_model_clef::load_arch_hparams(llama_model_loader & ml) {
-    llama_model_qwen35::load_arch_hparams(ml);
-
+void llama_clef_head::load_hparams(llama_model_loader & ml, llama_hparams & hparams) {
     ml.get_key(LLM_KV_DECISION_ROUTING_BLOCK_COUNT, n_layer_routing);
     ml.get_key(LLM_KV_DECISION_BLOCK_COUNT,         n_layer_joint);
     ml.get_key(LLM_KV_DECISION_HEAD_COUNT,          n_head_decision);
@@ -23,10 +21,18 @@ void llama_model_clef::load_arch_hparams(llama_model_loader & ml) {
     hparams.n_embd_out_impl = 1;
 }
 
-void llama_model_clef::load_arch_tensors(llama_model_loader & ml) {
-    llama_model_qwen35::load_arch_tensors(ml);
+void llama_model_clef::load_arch_hparams(llama_model_loader & ml) {
+    llama_model_qwen35::load_arch_hparams(ml);
+    head.load_hparams(ml, hparams);
+}
 
-    LLAMA_LOAD_LOCALS;
+void llama_clef_head::load_tensors(llama_model_loader & ml, llama_model_base & model) {
+    const auto & tn = model.tn;
+    const int64_t n_embd = model.hparams.n_embd;
+
+    auto create_tensor = [&](const LLM_TN_IMPL & name, const std::initializer_list<int64_t> & ne, int flags) {
+        return model.create_tensor(ml, name, ne, flags);
+    };
 
     const auto * w_memory = ml.get_weight(tn(LLM_TENSOR_DECISION_PROJ_MEMORY, "weight").str().c_str());
     const auto * w_ffn    = ml.get_weight(tn(LLM_TENSOR_DEC_FFN_UP, "weight", 0).str().c_str());
@@ -259,11 +265,7 @@ llama_model_clef::graph::graph(const llama_model & model_base, const llm_graph_p
 
     ggml_tensor * inp_pos = build_inp_pos();
 
-    auto * inp_attn = build_attn_inp_causal();
-
-    auto inp_decision_ptr = std::make_unique<input_decision>(ubatch);
-    auto * inp_decision   = inp_decision_ptr.get();
-    res->add_input(std::move(inp_decision_ptr));
+    auto * inp_attn = llama_clef_head::build_attn_inp_causal(*this);
 
     for (int il = 0; il < n_layer; ++il) {
         ggml_tensor * inpSA = inpL;
@@ -303,16 +305,9 @@ llama_model_clef::graph::graph(const llama_model & model_base, const llm_graph_p
     cb(cur, "result_norm", -1);
 
     // the head is always evaluated, so that the graph has the same nodes for every batch
-    cur = build_head(cur, inp_decision);
-
-    // row i of the output is the score of option i
-    cur = ggml_pad(ctx0, cur, 0, n_tokens - cur->ne[1], 0, 0);
-    cur = ggml_add(ctx0, cur, inp_decision->status);
-    cb(cur, "result_decision", -1);
+    cur = model.head.build(*this, cur);
 
     res->t_embd = cur;
-
-    ggml_build_forward_expand(gf, cur);
 }
 
 // causal mask by batch order: the tokens of an image share the same position
@@ -624,7 +619,7 @@ ggml_tensor * llama_model_clef::graph::build_head(ggml_tensor * hidden, input_de
     ggml_tensor * prior = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_l2_norm(ctx0, lexical, eps), anchor)); // [1, n_options]
 
     // joint: each option against the vector of its question
-    options = build_head_norm(options, model.option_norm);
+    options = build_head_norm(ctx, options, option_norm);
     ggml_tensor * field = ggml_get_rows(ctx0, fields, inp->option_question); // [n_embd_h, n_options]
 
     ggml_tensor * cosine = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_l2_norm(ctx0, field, eps), ggml_l2_norm(ctx0, options, eps)));
