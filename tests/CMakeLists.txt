@@ -591,12 +591,6 @@ add_executable(test-cli-exit-status test-cli-exit-status.cpp)
 target_include_directories(test-cli-exit-status PRIVATE ../tools/cli)
 add_test(NAME test-cli-exit-status COMMAND test-cli-exit-status)
 
-# engine#4088: a weight set that cannot fit is refused once PER WEIGHT -- 81 near-identical lines on the measured case
-# (16.45 GiB MoE against a forced 12000 MiB budget). The first refusal, and any LARGER one, prints in full; the rest fold
-# into one summary every 32, so the log says "one wall" with the count and the largest request. Pure: folding only.
-llama_build_and_test(test-hrx-pool-refusal-fold.cpp LABEL behavior)
-target_include_directories(test-hrx-pool-refusal-fold PRIVATE ../ggml/src/ggml-hrx ../ggml/src)
-
 
 # engine#3853: the CIRUPLE1 PLE sidecar reader. Built on a fixture it writes itself, so it needs no
 # model and no GPU; ONEBIT_PLE_SIDECAR=<dir> additionally opens a published sidecar on the box.
@@ -684,6 +678,16 @@ if (TARGET ggml-hrx)
         ../ggml/src/ggml-hrx/runtime/failure-status.cpp)
     target_include_directories(test-hrx-failure-status PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
     add_test(NAME test-hrx-failure-status COMMAND test-hrx-failure-status)
+
+    # engine#4088: a weight set that cannot fit is refused once PER WEIGHT -- 81 near-identical lines on the measured
+    # case (16.45 GiB MoE against a forced 12000 MiB budget: 108.0 MiB x31, 132.0 MiB x8, 243.4 MiB x1, ...). The first
+    # refusal, and any LARGER one, print in full; the rest fold into one summary every 32, so the log says "one wall"
+    # with the count and the largest request. Same shape as the budget test below: the source is compiled in, no device.
+    add_executable(test-hrx-pool-refusal-fold test-hrx-pool-refusal-fold.cpp
+                   ../ggml/src/ggml-hrx/hrx-1bit-safety.cpp)
+    target_include_directories(test-hrx-pool-refusal-fold PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
+    target_link_libraries(test-hrx-pool-refusal-fold PRIVATE ggml)
+    add_test(NAME test-hrx-pool-refusal-fold COMMAND test-hrx-pool-refusal-fold)
 
     add_executable(test-hrx-pool-refusal-budget test-hrx-pool-refusal-budget.cpp
                    ../ggml/src/ggml-hrx/hrx-1bit-safety.cpp)
