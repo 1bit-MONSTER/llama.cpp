@@ -491,12 +491,16 @@ static ggml_backend_buffer_t buffer_alloc(ggml_backend_buffer_type_t buft, size_
         // host-mapped buffers are read by the host, so they are coherent regardless of direct bindings
         memory_type = HRX_MEMORY_TYPE_HOST_LOCAL | HRX_MEMORY_TYPE_DEVICE_VISIBLE | HRX_MEMORY_TYPE_HOST_COHERENT;
     }
+    // Device buffers ask their source for the DMA-BUF export class up front.
+    // The zero-copy KV handoff (ggml_backend_buffer_export_dmabuf) and the NPU
+    // importer both need it; a source that does not admit it keeps the ordinary
+    // pool and export refuses with UNAVAILABLE. Host buffers stay unexportable.
     hrx_buffer_params_t params = {
         memory_type,
         HRX_MEMORY_ACCESS_ALL,
         host_visible ?
             HRX_BUFFER_USAGE_DEFAULT | HRX_BUFFER_USAGE_MAPPING_SCOPED | HRX_BUFFER_USAGE_MAPPING_PERSISTENT :
-            HRX_BUFFER_USAGE_DEFAULT,
+            HRX_BUFFER_USAGE_DEFAULT | HRX_BUFFER_USAGE_SHARING_EXPORT,
     };
     // one call into our safety layer: charge the pool, and say no when it would not fit
     if (size > 0 && !ggml::hrx::onebit::pool_reserve(type_context->device->memory_budget, size,
@@ -2107,23 +2111,12 @@ static bool ggml_backend_hrx_buffer_export_dmabuf(ggml_backend_buffer_t buffer, 
         return false;
     }
     auto * context = buffer_context(buffer);
-    // hrx_buffer_get_device_ptr is gone: the address is no longer a property of the buffer but of a (buffer, scope,
-    // interface) triple, because the SDK now models per-scope memory domains. The old call exported the whole buffer as
-    // IREE_HAL_EXTERNAL_STORAGE_TYPE_DEVICE_ADDRESS; the equivalent is DEVICE_ADDRESS at the QUEUE-site scope of the
-    // family the device's queue belongs to. A buffer whose contract does not admit DEVICE_ADDRESS at that scope now
-    // answers PERMISSION_DENIED here instead of returning a pointer -- that is the one case where this mapping can
-    // refuse where the old one answered, and it is the honest answer for a memory model that asks what it is for.
-    hrx_memory_scope_t scope = {};
-    if (!HRX_CHECK(hrx_device_query_queue_family_memory_scope(context->device->device,
-                                                              context->device->queue_family_ordinal,
-                                                              HRX_MEMORY_SITE_QUEUE, &scope))) {
-        return false;
-    }
-    uint64_t address = 0;
-    if (!HRX_CHECK(hrx_buffer_query_address(context->buffer, scope, HRX_BUFFER_INTERFACE_DEVICE_ADDRESS, &address))) {
-        return false;
-    }
-    return ggml::hrx::export_dmabuf(reinterpret_cast<void *>(static_cast<uintptr_t>(address)), buffer->size, fd, offset);
+    // The runtime exports the buffer's own containing object and returns the
+    // offset of the buffer's first byte, so pooled suballocations and the
+    // allocation's tail pad need no address arithmetic here. A source whose
+    // contract did not admit DMA_BUF_FD answers UNAVAILABLE, which is the
+    // honest refusal for a memory model that asks what the backing is for.
+    return ggml::hrx::export_dmabuf(context->buffer, fd, offset);
 }
 
 // engine #2500: the loader's file mapping is a MAPPED weight (host memory the runtime packs once, model_buffer_from_mmap),
