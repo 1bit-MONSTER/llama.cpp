@@ -20,6 +20,13 @@ namespace ggml::hrx {
 bool common_q8_prefill_relaxed();
 }  // namespace ggml::hrx
 
+// #3999 Phase 3 (default OFF): force a Q4_K prefill matmul onto the q8_1 x4 int8 kernel instead of the
+// dequantise-to-f16 WMMA path. Unset, every dispatch is exactly as before, so the option is the only
+// difference between the two arms. Defined in dispatch-mul-mat.cpp.
+namespace ggml::hrx {
+bool common_int8_prefill_enabled();
+}  // namespace ggml::hrx
+
 namespace ggml::hrx {
 
 struct CommonMulMatMatch {

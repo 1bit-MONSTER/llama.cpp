@@ -1151,7 +1151,10 @@ static bool match_packed_q8_1_x4_prefill_dispatch(const DispatchMatchContext & c
     // 8-bit-block kernel, instead of being copied into the packed rows for the f16 kernel
     const bool stored_q4 = match.weight_format == CommonMulMatWeightFormat::Q4K &&
                            q4k_aligned_prefill_reads_stored(*match.weight);
-    const bool use_f16 = !split_tail && !stored_q4 && match.weight->type == GGML_TYPE_Q4_K &&
+    // #3999 Phase 3: GGML_HRX_INT8_PREFILL=1 takes the q8_1 x4 int8 kernel for Q4_K instead of the
+    // dequantise-to-f16 WMMA one. Default off, and the term is the only change.
+    const bool use_f16 = !common_int8_prefill_enabled() && !split_tail && !stored_q4 &&
+                         match.weight->type == GGML_TYPE_Q4_K &&
                          match.weight->alias_source.value < 0 && match.output_size >= match.input_size / 4 &&
                          dispatch_weight_layout_eligible(*match.weight);  // AMD: layout eligibility
     DispatchBinding activation;
@@ -1378,6 +1381,18 @@ bool common_q8_prefill_relaxed() {
         return env == nullptr || std::atoi(env) != 0;
     }();
     return relaxed;
+}
+
+// #3999 Phase 3: Q4_K prefill on the q8_1 x4 int8 kernel. Off unless asked for, and then only the
+// use_f16 predicate below changes -- the kernel it selects is the one already shipped for the shapes
+// that fail that predicate (ggml_mul_mat_q5_k_iq4_xs_q8_1_x4_wmma_token256, with AllowStandaloneQuantize
+// for Q4_K). Measured on strixhalo: int8 dot4 vs f16 WMMA is the open question, not vs packed FMA.
+bool common_int8_prefill_enabled() {
+    static const bool enabled = [] {
+        const char * env = std::getenv("GGML_HRX_INT8_PREFILL");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
+    return enabled;
 }
 
 static bool build_mul_mat_dispatch(const DispatchMatchContext & context,

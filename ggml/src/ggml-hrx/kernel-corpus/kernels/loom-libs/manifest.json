@@ -862,6 +862,9 @@
   },
   {
    "path": "ops/softmax_mask_rows_sink_f32.loom"
+  },
+  {
+   "path": "ops/matmul_id/i8_projection_q4k_probe.loom"
   }
  ],
  "exports": [
@@ -15192,8 +15195,40 @@
     "library_sources": []
    },
    "compile_dependencies": []
+  },
+  {
+   "name": "ggml_mul_mat_id_i8_q4k_projection_probe",
+   "family": "loom_libs",
+   "symbol": "ggml_mul_mat_id_i8_q4k_projection_probe",
+   "source": "ops/matmul_id/i8_projection_q4k_probe.loom",
+   "workload_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "input"
+   ],
+   "binding_access": [
+    "read"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/matmul_id/i8_projection_q4k_probe.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
   }
- 
  ],
  "link_modules": [
   {

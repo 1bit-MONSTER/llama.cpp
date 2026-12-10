@@ -1,0 +1,130 @@
+// #3999 Phase 3 — int8 projection motif for the routed-FFN (MUL_MAT_ID) prefill path.
+//
+// SELF-CONTAINED BY REQUIREMENT: the corpus build strip-checks every manifest file on its own
+// (`loom-link --verify=false --mode=merge --strip-check --to=text <file>`), so a motif may not
+// reference a symbol defined in another file — `func.def inline` callees are link-unit-private and
+// unresolved in that pass. This file therefore carries the arithmetic it needs rather than calling
+// motifs/matmul/q4_q8_1_x4_decode.loom, which is what the first attempt did and the build rejected:
+//   error [SYMBOL/002]: symbol '@qwen3_moe_q4k_q8_1_x4_paired_block_lane' is referenced but not defined
+//
+// What is here is the arithmetic core of the int8 path, with no buffer indexing:
+//   * @ggml_moi_q4k_scale_from_header : the 6-bit Q4_K scale/min unpack
+//   * @ggml_moi_q4k_q8_1_dot           : v_dot4_i32_i8 (4 int8 MACs/lane/cycle) + per-group rescale
+//   * @ggml_moi_q4k_q8_1_group_dot     : nibble split + the two 16-value lane dots for one group
+//
+// Deliberately NOT here yet: the block/lane traversal over real buffers. That needs the exact
+// layout algebra (q8_1 x4 group = 144 B: 16 B of (d,s) for four 32-value blocks + 128 B payload;
+// Q4_K super-block = 144 B for 256 weights, 12 packed scale/min bytes, codes at +16). Every attempt
+// to guess it either mis-decoded or tripped the text printer, so it is the next piece and should be
+// lifted from q4_q8_1_x4_decode.loom with its buffer arithmetic intact.
+
+// Unpack the 6-bit scale and min for one group of a Q4_K super-block, exactly as ggml does:
+//   j <  4: d = q[j] & 63,           m = q[j+4] & 63
+//   j >= 4: d = (q[j+4] & 0xF) | ((q[j-4] >> 6) << 4)
+//           m = (q[j+4] >> 4)   | ((q[j]   >> 6) << 4)
+func.def inline @ggml_moi_q4k_scale_from_header(%scale0: i32, %scale1: i32, %scale2: i32, %q4_group: index) -> (i32, i32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c63_i32 = scalar.constant 63 : i32
+  %c15_i32 = scalar.constant 15 : i32
+  %c3_i32 = scalar.constant 3 : i32
+  %c4_i32 = scalar.constant 4 : i32
+  %c6_i32 = scalar.constant 6 : i32
+  %low_group = index.cmp ult, %q4_group, %c4 : index
+  %d_out, %m_out = scf.if %low_group -> (i32, i32) {
+    // groups 0..3: scale byte j, min byte j+4 of the 12-byte header
+    %is0 = index.cmp eq, %q4_group, %c0 : index
+    %is1 = index.cmp eq, %q4_group, %c1 : index
+    %sc_sel0 = scf.select %is0, %scale0, %scale1 : i32
+    %sc_sel1 = scf.select %is1, %sc_sel0, %scale2 : i32
+    %mn_sel0 = scf.select %is0, %scale1, %scale2 : i32
+    %d = scalar.andi %sc_sel1, %c63_i32 : i32
+    %m = scalar.andi %mn_sel0, %c63_i32 : i32
+    scf.yield %d, %m : i32, i32
+  } else {
+    // groups 4..7: low nibble of the group's min byte, high bits folded out of bytes 0/1
+    %d_low = scalar.andi %scale2, %c15_i32 : i32
+    %d_high0 = scalar.shrui %scale0, %c6_i32 : i32
+    %d_high = scalar.andi %d_high0, %c3_i32 : i32
+    %d_high_sh = scalar.shli %d_high, %c4_i32 : i32
+    %d_full = scalar.ori %d_low, %d_high_sh : i32
+    %m_low = scalar.shrui %scale2, %c4_i32 : i32
+    %m_high0 = scalar.shrui %scale1, %c6_i32 : i32
+    %m_high = scalar.andi %m_high0, %c3_i32 : i32
+    %m_high_sh = scalar.shli %m_high, %c4_i32 : i32
+    %m_full = scalar.ori %m_low, %m_high_sh : i32
+    scf.yield %d_full, %m_full : i32, i32
+  }
+  func.return %d_out, %m_out : i32, i32
+}
+
+// int8 x int4 dot over 16 values, then the per-group rescale.
+// This is the instruction the whole exercise turns on: v_dot4_i32_i8.
+func.def inline @ggml_moi_q4k_q8_1_dot(%q4_values: vector<16xi8>, %d_scale: f32, %dmin_scale: f32,
+                                       %q8_values: vector<16xi8>, %q8_d: f32, %q8_s: f32) -> (f32) {
+  %c0_i32 = scalar.constant 0 : i32
+  %c0_i32v = vector.splati 0 : vector<4xi32>
+  %half_f32 = scalar.constant 0.5 : f32
+  // the reduction stays exact in int32: worst case 127*15*32768 = 6.2e7, far inside int32
+  %partial_dots = vector.dot4i<u8s8> %q4_values, %q8_values, %c0_i32v : vector<16xi8>, vector<16xi8>, vector<4xi32>
+  %q_sum = vector.reduce<addi> %partial_dots, %c0_i32 : vector<4xi32>, i32
+  %q_sum_f32 = scalar.sitofp %q_sum : i32 to f32
+  %scaled_dot0 = scalar.mulf %q8_d, %d_scale : f32
+  %scaled_dot = scalar.mulf %scaled_dot0, %q_sum_f32 : f32
+  // the min term needs sum(q8); q8_s carries 2*d*sum(q8), hence the 0.5
+  %q8_half_sum = scalar.mulf %q8_s, %half_f32 : f32
+  %minimum_correction = scalar.mulf %dmin_scale, %q8_half_sum : f32
+  %contribution = scalar.subf %scaled_dot, %minimum_correction : f32
+  func.return %contribution : f32
+}
+
+// One group of a Q4_K super-block: split the packed nibbles and run the two 16-value lane dots.
+// Pure vector arithmetic on words the caller has already loaded.
+func.def inline @ggml_moi_q4k_q8_1_group_dot(%header_word: i32, %sc_byte0: i32, %sc_byte1: i32,
+                                             %q4_words: vector<4xi32>, %q8_words: vector<4xi32>,
+                                             %group: index, %q8_d: f32, %q8_s: f32) -> (f32) {
+  %nibble_mask = vector.splati 15 : vector<4xi32>
+  %c4_i32v = vector.splati 4 : vector<4xi32>
+  %d_i32, %m_i32 = func.call @ggml_moi_q4k_scale_from_header(%header_word, %sc_byte0, %sc_byte1, %group) : (i32, i32, i32, index) -> (i32, i32)
+  %d_f32 = scalar.uitofp %d_i32 : i32 to f32
+  %m_f32 = scalar.uitofp %m_i32 : i32 to f32
+  %low_codes = vector.andi %q4_words, %nibble_mask : vector<4xi32>
+  %high_shifted = vector.shrui %q4_words, %c4_i32v : vector<4xi32>
+  %high_codes = vector.andi %high_shifted, %nibble_mask : vector<4xi32>
+  %q4_low = vector.bitcast %low_codes : vector<4xi32> to vector<16xi8>
+  %q4_high = vector.bitcast %high_codes : vector<4xi32> to vector<16xi8>
+  %q8_values = vector.bitcast %q8_words : vector<4xi32> to vector<16xi8>
+  %low = func.call @ggml_moi_q4k_q8_1_dot(%q4_low, %d_f32, %m_f32, %q8_values, %q8_d, %q8_s) : (vector<16xi8>, f32, f32, vector<16xi8>, f32, f32) -> (f32)
+  %high = func.call @ggml_moi_q4k_q8_1_dot(%q4_high, %d_f32, %m_f32, %q8_values, %q8_d, %q8_s) : (vector<16xi8>, f32, f32, vector<16xi8>, f32, f32) -> (f32)
+  %sum = scalar.addf %low, %high : f32
+  func.return %sum : f32
+}
+
+template.decl @ggml.mul_mat_id_i8_probe.body(%words: vector<4xi32>) -> (f32)
+
+amdgpu.target<gfx11-generic> @ggml_mul_mat_id_i8_probe_gfx11_wave32 {subgroup_size = 32}
+
+kernel.def target(@ggml_mul_mat_id_i8_probe_gfx11_wave32) @ggml_mul_mat_id_i8_probe(%token_count: index) {
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c64, %c1, %c1) : index
+} launch(%token_count: index, %input: buffer) where [range(%token_count, 1, 2048)] {
+  %c0 = index.constant 0 : index
+  %c0_offset = index.constant 0 : offset
+  %view = buffer.view %input[%c0_offset] : buffer -> view<4xi32>
+  %words = vector.load %view[%c0] : view<4xi32> -> vector<4xi32>
+  %dot = template.apply<@ggml.mul_mat_id_i8_probe.body>(%words) : (vector<4xi32>) -> (f32)
+  kernel.return
+}
+
+template.def<@ggml.mul_mat_id_i8_probe.body> device @ggml_mul_mat_id_i8_probe_body(%words: vector<4xi32>) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %one_f32 = scalar.constant 1.0 : f32
+  // one Q4_K group: nibble split, two 16-value int8 lane dots, per-group rescale
+  %contribution = func.call @ggml_moi_q4k_q8_1_group_dot(%c0_i32, %c0_i32, %c0_i32, %words, %words, %c0, %one_f32, %one_f32) : (i32, i32, i32, vector<4xi32>, vector<4xi32>, index, f32, f32) -> (f32)
+  template.return %contribution : f32
+}
