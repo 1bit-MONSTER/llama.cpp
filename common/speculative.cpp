@@ -1676,20 +1676,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             n_probe.assign(n_seq, 0);
 
             // HRX_MTP_COSTS="1.0,1.9,2.48,2.75" replaces the built-in per-width cycle cost table, so the
-            // cost side of the rule can be varied on the box without a rebuild
+            // cost side of the rule can be varied on the box without a rebuild. A single value is a flat
+            // table ("one drafted slot costs 2.0 cycles whatever the width"); a non-positive or unparsable
+            // entry falls back to the built-in table with a warning, because atof("2.O") is 0.0 and a zero
+            // cost would otherwise make the rule pick width 0 forever
             const std::string env = common_get_env("HRX_MTP_COSTS");
-            for (size_t b = 0; b < env.size(); ) {
+            std::vector<float> parsed;
+            bool parsed_ok = !env.empty();
+            for (size_t b = 0; parsed_ok && b < env.size(); ) {
                 const size_t e = env.find(',', b);
-                width_costs.push_back((float) atof(env.substr(b, e == std::string::npos ? std::string::npos : e - b).c_str()));
+                const float  v = (float) atof(env.substr(b, e == std::string::npos ? std::string::npos : e - b).c_str());
+                if (!(v > 0.0f) || !std::isfinite(v)) {
+                    parsed_ok = false;
+                    break;
+                }
+                parsed.push_back(v);
                 if (e == std::string::npos) {
                     break;
                 }
                 b = e + 1;
             }
-            if (width_costs.size() >= 2) {
+            if (parsed_ok) {
+                width_costs = parsed;
                 LOG_INF("%s: %zu-slot cycle cost table from HRX_MTP_COSTS\n", __func__, width_costs.size());
-            } else {
-                width_costs.clear();
+            } else if (!env.empty()) {
+                LOG_WRN("%s: HRX_MTP_COSTS=\"%s\" is not a table of positive costs, using the built-in one\n",
+                        __func__, env.c_str());
             }
             LOG_INF("%s: per-cycle draft width on (HRX_MTP_ADAPT=1, ceiling n_max=%d)\n", __func__, this->n_max);
         }
@@ -2716,6 +2728,9 @@ static float hrx_cycle_cost(const float * costs, int n_cost, int32_t w) {
     if (w < n_cost) {
         return costs[w];
     }
+    if (n_cost == 1) {
+        return costs[0]; // a one-entry table is flat: the wider cycle is not assumed to cost more
+    }
     // past the table the cycle still grows by at least the last marginal, so a wide pick cannot
     // win on the strength of a flat extrapolation
     const float last = costs[n_cost - 1] - (n_cost > 1 ? costs[n_cost - 2] : 0.0f);
@@ -2733,7 +2748,10 @@ int32_t common_speculative_adaptive_width(const float * pos_accept, int n_pos, i
         return 0;
     }
 
-    // width 0: one token for one cycle
+    // width 0: one token for one cycle. The caller smooths the per-slot rates, so the measured table
+    // needs a first-slot rate above 1.90/1.00 - 1 = 0.9 before any width beats width 0: an honest slot 1
+    // needs ~9 clean probes, and with one forced probe per 8 skipped cycles the rule first drafts on its
+    // own at about cycle 73 of a 512-token run. That warm-up is the price of width 0 staying stable.
     int32_t best_w = 0;
     float   best   = costs[0] > 0.0f ? 1.0f / costs[0] : 0.0f;
 

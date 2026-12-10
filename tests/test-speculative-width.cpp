@@ -64,6 +64,11 @@ int main() {
     const float one[]  = { 1.0f };
     expect("tie keeps narrow", common_speculative_adaptive_width(one, 1, 1, even, 2), 0);
 
+    // a one-entry table (HRX_MTP_COSTS="2.0") is flat, not extrapolated from its own total: the wider
+    // cycle must not be charged 2.0 more per slot just because the table has one row
+    const float single[] = { 2.0f };
+    expect("single-entry table is flat", common_speculative_adaptive_width(real_accept, 3, 3, single, 1), 3);
+
     // unknown history: not enough information to widen, so do not draft
     expect("null accepts",  common_speculative_adaptive_width(nullptr, 0, 3, measured, 4), 0);
     expect("no slots known", common_speculative_adaptive_width(real_accept, 0, 3, measured, 4), 0);
