@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <regex>
@@ -85,6 +86,12 @@ static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size
         } else if (WIFSIGNALED(status)) {
             // the child printed the row it was on, without its result: finish that row
             LOG(" CRASH (%s): %s\n", strsignal(WTERMSIG(status)), llama_arch_name(arch));
+#ifdef SIGBUS
+            if (WTERMSIG(status) == SIGBUS) {
+                // a fixture write into a memory-capped tmpfs faults here instead of failing as an arch does (engine#4083)
+                LOG("        SIGBUS is not an arch failure: point LLAMA_TEST_TMPDIR at a disk directory\n");
+            }
+#endif
             (*n_crashed)++;
             n_failed++;
         } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
@@ -1018,9 +1025,23 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
     return true;
 }
 
+// where the save/load fixtures go: the whole arch set of tmpfs pages is charged to this process' memory
+// cgroup, so under a cap the fixture write takes SIGBUS and the row reads as an arch crash (engine#4083)
+static const std::filesystem::path & get_fixture_dir() {
+    static const std::filesystem::path dir = [] {
+        const char * env = getenv("LLAMA_TEST_TMPDIR");
+        if (env != nullptr && env[0] != '\0') {
+            std::filesystem::create_directories(env);
+            return std::filesystem::path(env);
+        }
+        return std::filesystem::temp_directory_path();
+    }();
+    return dir;
+}
+
 static std::string get_tmp_gguf_path() {
     static size_t id = 0;
-    return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
+    return (get_fixture_dir() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
 }
 
 static llama_model_ptr get_model(
@@ -1841,6 +1862,9 @@ int main(int argc, char ** argv) {
     }
 
     init_normal_pool(seed, stdev);
+
+    // which directory the save/load fixtures land in, and therefore what a memory cap charges to this process
+    LOG("fixtures: %s\n", get_fixture_dir().string().c_str());
 
     try {
         const int rc = !out.empty() ? save_models(arch_filter, seed, stdev, verbosity, out)
