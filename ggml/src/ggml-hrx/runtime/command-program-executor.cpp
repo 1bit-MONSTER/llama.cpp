@@ -810,7 +810,12 @@ static CommandProgramBindings materialize_host_bindings(const CommandProgramExec
                 counted_bindings++;
                 distinct_identities.insert(binding.identity);
             }
-            GGML_LOG_INFO("hrx host weight working set: %.1f MiB accumulated, %.1f MiB observed, %.1f MiB planned, "
+            // GGML_LOG_ERROR, not GGML_LOG_INFO: `llama-bench` calls llama_log_set(llama_null_log_callback, NULL)
+            // unless -v is passed (tools/llama-bench/llama-bench.cpp), so an INFO trace is discarded by the reducer this
+            // was diagnosed with -- the switch was on and the line was nowhere, which cost a lane two wrong
+            // hypotheses (BACKLOG, st-glm 12-11). It is already opt-in via GGML_HRX_HOST_WEIGHT_TRACE, so printing it
+            // at the level the CLI keeps adds no noise to a run that did not ask for it.
+            GGML_LOG_ERROR("hrx host weight working set: %.1f MiB accumulated, %.1f MiB observed, %.1f MiB planned, "
                           "%zu bindings -> %zu identities\n",
                           working_set / (1024.0 * 1024.0), program_bytes / (1024.0 * 1024.0),
                           planned_host_weight_bytes(bindings, access_by_value) / (1024.0 * 1024.0),
