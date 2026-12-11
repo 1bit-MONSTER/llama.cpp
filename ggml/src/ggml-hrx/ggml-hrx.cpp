@@ -491,16 +491,24 @@ static ggml_backend_buffer_t buffer_alloc(ggml_backend_buffer_type_t buft, size_
         // host-mapped buffers are read by the host, so they are coherent regardless of direct bindings
         memory_type = HRX_MEMORY_TYPE_HOST_LOCAL | HRX_MEMORY_TYPE_DEVICE_VISIBLE | HRX_MEMORY_TYPE_HOST_COHERENT;
     }
-    // Device buffers ask their source for the DMA-BUF export class up front.
-    // The zero-copy KV handoff (ggml_backend_buffer_export_dmabuf) and the NPU
-    // importer both need it; a source that does not admit it keeps the ordinary
-    // pool and export refuses with UNAVAILABLE. Host buffers stay unexportable.
+    // The DMA-BUF export class is opt-in, not the default for every device
+    // buffer. Asking for it everywhere makes the runtime allocate from its
+    // exportable source; measured on strixhalo against the same test-backend-ops
+    // binary, MUL_MAT_ID went 459.67 s -> >900 s (timeout) when every device
+    // buffer carried the class. Set GGML_HRX_EXPORTABLE=1 for the zero-copy KV
+    // handoff / NPU importer; the ordinary source keeps the fast path. Host
+    // buffers stay unexportable, and a source that does not admit the class
+    // still makes ggml_backend_buffer_export_dmabuf refuse with UNAVAILABLE.
+    static const bool exportable = []() {
+        const char * e = std::getenv("GGML_HRX_EXPORTABLE");
+        return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0 && std::strcmp(e, "false") != 0;
+    }();
     hrx_buffer_params_t params = {
         memory_type,
         HRX_MEMORY_ACCESS_ALL,
         host_visible ?
             HRX_BUFFER_USAGE_DEFAULT | HRX_BUFFER_USAGE_MAPPING_SCOPED | HRX_BUFFER_USAGE_MAPPING_PERSISTENT :
-            HRX_BUFFER_USAGE_DEFAULT | HRX_BUFFER_USAGE_SHARING_EXPORT,
+            HRX_BUFFER_USAGE_DEFAULT | (exportable ? HRX_BUFFER_USAGE_SHARING_EXPORT : 0u),
     };
     // one call into our safety layer: charge the pool, and say no when it would not fit
     if (size > 0 && !ggml::hrx::onebit::pool_reserve(type_context->device->memory_budget, size,
