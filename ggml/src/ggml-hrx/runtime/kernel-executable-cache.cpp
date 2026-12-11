@@ -4,6 +4,7 @@
 #include "hrx-interop-utils.h"
 #include "hip/hip-kernel-loader.h"
 #include "hip/hip-kernel-registry.h"
+#include "runtime/load-failure-class.h"
 #include "runtime/publication-timeout.h"
 
 #include <atomic>
@@ -194,9 +195,19 @@ static std::shared_ptr<KernelExecutable> load_kernel_executable(const KernelExec
         if (attempt >= kPublicationTimeoutRetries || !is_publication_timeout(*error)) {
             error_message = "load " + key + ": " + *error;
             GGML_LOG_ERROR("%s: %s\n", __func__, disclosed(error_message));
+            // engine#4091/#4094: the class is not private and the detail is, so a run whose kernels all fail to
+            // prepare says which single fact it is even with the gate closed. A closed publisher is a latch: the
+            // 69/910 "failed to prepare command" lines that follow are the same one, and the process cannot recover.
+            const LoadFailureClass failure_class = classify_load_failure(*error);
+            GGML_LOG_ERROR("%s: failed as %s\n", __func__, load_failure_class_name(failure_class));
+            if (const char * advice = load_failure_advice(failure_class)) {
+                GGML_LOG_ERROR("%s: %s\n", __func__, advice);
+            }
             return nullptr;
         }
-        GGML_LOG_WARN("%s: load %s: %s; retrying the publication\n", __func__, disclosed(key), disclosed(*error));
+        GGML_LOG_WARN("%s: load %s: %s; retrying the publication (%s, %d of %d)\n", __func__, disclosed(key),
+                      disclosed(*error), load_failure_class_name(classify_load_failure(*error)), attempt + 1,
+                      kPublicationTimeoutRetries);
     }
     if (ErrorResult error = take_status(hrx_executable_lookup_export_by_name(executable->executable, definition.name,
                                                                              &executable->export_ordinal))) {
