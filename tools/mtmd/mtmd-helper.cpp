@@ -383,10 +383,22 @@ int mtmd_helper_get_media_meta(const unsigned char * buf, size_t len, mtmd_helpe
         return 0;
     }
 
-    // ISO base media (mp4 family) and matroska/webm containers
+    // ISO base media (mp4 family) and matroska/webm containers. An ISO-BMFF file is not necessarily video: a phone
+    // voice memo is `.m4a`, whose major brand says so (`M4A `, `M4B `, `M4P `). `is_audio_file` only knows WAV/MP3/
+    // FLAC, so without this the memo reached `decision_order_media(..., allow_video=false)` and the user was told
+    // their audio was a video (engine#3866 review, cl-review 12-11).
     const bool is_ftyp = memcmp(buf + 4, "ftyp", 4) == 0;
     const bool is_matroska = buf[0] == 0x1A && buf[1] == 0x45 && buf[2] == 0xDF && buf[3] == 0xA3;
-    if (is_ftyp || is_matroska) {
+    if (is_ftyp) {
+        const unsigned char * brand = buf + 8;    // major_brand follows the 'ftyp' box type
+        if (memcmp(brand, "M4A ", 4) == 0 || memcmp(brand, "M4B ", 4) == 0 || memcmp(brand, "M4P ", 4) == 0) {
+            out->type = MTMD_HELPER_MEDIA_TYPE_AUDIO;
+            return 0;
+        }
+        out->type = MTMD_HELPER_MEDIA_TYPE_VIDEO;
+        return 0;
+    }
+    if (is_matroska) {
         out->type = MTMD_HELPER_MEDIA_TYPE_VIDEO;
         return 0;
     }

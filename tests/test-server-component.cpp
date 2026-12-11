@@ -695,10 +695,32 @@ static void test_decision_media_order(testing & t) {
     // init_opt.video_params.decoder, which the mtmd carried by this fork does not have yet (it has the older
     // video helpers), so the video ordering is exercised only once that API is backported. The ranking logic
     // itself is covered by the image/audio arms above.
-    const raw_buffer video = {'v', 'i', 'd', 'e', 'o'};
-    t.assert_true("video is not guessed as image or audio",
-                 mtmd_helper_get_media_meta(video.data(), video.size(), opt, &meta) != 0 ||
-                 (meta.type != MTMD_HELPER_MEDIA_TYPE_IMAGE && meta.type != MTMD_HELPER_MEDIA_TYPE_AUDIO));
+    // A real ISO-BMFF header, 12 bytes: the probe needs `len >= 12` to look at all, so the old 5-byte buffer was
+    // under the early return and asserted `-1` whatever the detector did (engine#3866 review). No video decoder is
+    // needed, because `decision_order_media` only probes the kind.
+    const raw_buffer video = {0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm'};
+    t.assert_equal("a 12-byte ftyp header is classified as video",
+                   (int) mtmd_helper_get_media_meta(video.data(), video.size(), opt, &meta), 0);
+    t.assert_true("... and its type is video", meta.type == MTMD_HELPER_MEDIA_TYPE_VIDEO);
+
+    // The same header with the major brand of a phone voice memo is audio, not video: `is_audio_file` knows only
+    // WAV/MP3/FLAC, so an `.m4a` used to be handed to the video branch and refused as "video input is not
+    // supported" by the one model here that takes audio.
+    const raw_buffer m4a = {0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'M', '4', 'A', ' '};
+    t.assert_equal("an m4a (major brand M4A) is classified as audio",
+                   (int) mtmd_helper_get_media_meta(m4a.data(), m4a.size(), opt, &meta), 0);
+    t.assert_true("... and its type is audio", meta.type == MTMD_HELPER_MEDIA_TYPE_AUDIO);
+
+    // Ordering: video ranks after audio and image when it is allowed, and throws when it is not.
+    t.assert_equal("video ranks after audio and image",
+                   (size_t) 3, decision_order_media({video, image, audio_a}, opt, true).size());
+    bool threw = false;
+    try {
+        decision_order_media({video, audio_a}, opt, false);
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    t.assert_true("clef-omni refuses video when the model has no video tower", threw);
 
     // clef-omni keeps the grouping and refuses video when the model has no video tower
     t.assert_equal("clef-omni order", (size_t) 2, decision_order_media({audio_a, image}, opt, false).size());
