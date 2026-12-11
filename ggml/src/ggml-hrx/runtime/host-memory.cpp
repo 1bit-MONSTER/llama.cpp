@@ -1537,6 +1537,30 @@ void HostWeightCache::end_execution() {
     }
 }
 
+size_t HostWeightCache::reclaim_unleased() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<SourceKey>      victims;
+    for (const auto & entry : entries_) {
+        if (entry.second.use_count() == 1) {
+            victims.push_back(entry.first);
+        }
+    }
+    size_t freed = 0;
+    for (const SourceKey & victim : victims) {
+        const auto found = entries_.find(victim);
+        if (found == entries_.end() || found->second.use_count() != 1) {
+            continue;
+        }
+        stats_.resident_bytes -= found->second->length;
+        resident_bytes_ -= found->second->length;
+        freed += found->second->length;
+        last_use_.erase(victim);
+        entries_.erase(found);   // ~Entry: hrx_buffer_release() + pool_tally::release()
+        ++stats_.evictions;
+    }
+    return freed;
+}
+
 void HostWeightCache::arena_reclaim_locked(size_t offset, size_t slot) {
     if (slot == 0) {
         return;
@@ -2075,7 +2099,22 @@ HostWeightAcquireResult HostWeightCache::acquire(hrx_device_t             device
         // engine#1823: this is the DEFAULT mode (no GGML_HRX_HOST_WEIGHT_LIMIT_MB), and until now it was the one
         // path that allocated device memory without asking the pool. Charge the weight before the allocation, so a
         // pool that cannot hold it is a refusal naming the weight rather than an over-commit that faults later.
-        if (!pool_tally::charge(pool_budget, materialized_length, entry->charged_bytes_, "a materialized host weight")) {
+        bool charged = pool_tally::charge(pool_budget, materialized_length, entry->charged_bytes_,
+                                          "a materialized host weight");
+        if (!charged) {
+            // engine#4088: this mode has no eviction, so without this the tally only ever grows: a 16.45 GiB model
+            // that streams at 232.5 MiB of residency (measured in the arena mode, evict=0) is refused weight by
+            // weight once the cumulative charge reaches the budget. Reclaim what nothing is bound to -- the same
+            // use_count()==1 lease test evict_for() uses, so a weight the running program still binds is never
+            // touched -- and charge once more. The Entry destructors release the buffers and the pool charges
+            // together, which is what keeps the tally equal to device memory in use.
+            const size_t freed = reclaim_unleased();
+            if (freed != 0) {
+                charged = pool_tally::charge(pool_budget, materialized_length, entry->charged_bytes_,
+                                             "a materialized host weight");
+            }
+        }
+        if (!charged) {
             result.status.log("refused: a %.1f MiB host weight does not fit the pool (%s)",
                               materialized_length / (1024.0 * 1024.0), kPoolRefusalToken);
             return result;
