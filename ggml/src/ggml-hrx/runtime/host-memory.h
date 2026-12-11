@@ -179,6 +179,14 @@ class HostWeightCache {
     void        begin_execution();
     void        end_execution();
 
+    // engine#4088: the default (unbounded) mode never evicts, so a weight's device buffer and its pool charge both
+    // live until the process ends and the tally climbs to whatever the run materialises. Measured on
+    // qwen3-coder-30b-a3b at GGML_HRX_POOL_LIMIT_MB=12000: 11,951.9 MiB charged and 84 weights refused, for a load
+    // whose per-program residency in the arena mode is 232.5 MiB with evict=0 -- i.e. the tally was counting device
+    // memory ever needed, not in use. Drop what nothing is bound to (the same lease test evict_for() uses) so the
+    // Entry destructors free the buffers and release the charges; called only when a charge would otherwise refuse.
+    size_t reclaim_unleased();
+
     size_t        limit() const;
     // The same budget without a cache instance, for the placement guard (host-weight-placement.cpp).
     static size_t residency_limit();

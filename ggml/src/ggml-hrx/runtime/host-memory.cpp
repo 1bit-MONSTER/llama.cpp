@@ -1520,6 +1520,7 @@ void HostWeightCache::begin_execution() {
 
 void HostWeightCache::end_execution() {
     std::vector<std::pair<size_t, size_t>> parked;
+    std::vector<SourceKey>                  reclaimed;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (executions_ == 0) {
@@ -1530,11 +1531,60 @@ void HostWeightCache::end_execution() {
             return;
         }
         parked.swap(arena_deferred_);
+        if (limit_ == 0) {
+            // engine#4088: the default (unbounded) mode never evicts, so a weight's device buffer and its pool
+            // charge both live until the process ends and the tally reaches whatever the run materialises --
+            // measured on qwen3-coder-30b-a3b at GGML_HRX_POOL_LIMIT_MB=12000, 11,951.9 MiB charged and 84 weights
+            // refused, for a load that streams at 232.5 MiB of residency in the arena mode (evict=0). Nothing can be
+            // bound here (executions_ is 0, which is why the arena parks its slots for exactly this moment), so drop
+            // the entries no one holds: their destructors release the buffers and the pool charges together, and the
+            // tally keeps meaning device memory in use. This is the arena's reclamation applied to the default mode.
+            for (const auto & entry : entries_) {
+                if (entry.second.use_count() == 1) {
+                    reclaimed.push_back(entry.first);
+                }
+            }
+            for (const SourceKey & key : reclaimed) {
+                const auto found = entries_.find(key);
+                if (found == entries_.end() || found->second.use_count() != 1) {
+                    continue;
+                }
+                stats_.resident_bytes -= found->second->length;
+                resident_bytes_ -= found->second->length;
+                last_use_.erase(key);
+                entries_.erase(found);   // ~Entry: hrx_buffer_release() + pool_tally::release()
+                ++stats_.evictions;
+            }
+        }
     }
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto & slot : parked) {
         arena_reclaim_locked(slot.first, slot.second);
     }
+}
+
+size_t HostWeightCache::reclaim_unleased() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<SourceKey>      victims;
+    for (const auto & entry : entries_) {
+        if (entry.second.use_count() == 1) {
+            victims.push_back(entry.first);
+        }
+    }
+    size_t freed = 0;
+    for (const SourceKey & victim : victims) {
+        const auto found = entries_.find(victim);
+        if (found == entries_.end() || found->second.use_count() != 1) {
+            continue;
+        }
+        stats_.resident_bytes -= found->second->length;
+        resident_bytes_ -= found->second->length;
+        freed += found->second->length;
+        last_use_.erase(victim);
+        entries_.erase(found);   // ~Entry: hrx_buffer_release() + pool_tally::release()
+        ++stats_.evictions;
+    }
+    return freed;
 }
 
 void HostWeightCache::arena_reclaim_locked(size_t offset, size_t slot) {
