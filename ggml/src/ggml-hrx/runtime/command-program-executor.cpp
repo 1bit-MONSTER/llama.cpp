@@ -20,6 +20,7 @@
 #include <map>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace ggml::hrx {
@@ -780,8 +781,32 @@ static CommandProgramBindings materialize_host_bindings(const CommandProgramExec
     const size_t working_set   = host_weight_working_set_bytes();
     if (const char * trace = std::getenv("GGML_HRX_HOST_WEIGHT_TRACE")) {
         if (std::atoi(trace) != 0) {
-            GGML_LOG_INFO("hrx host weight working set: %.1f MiB accumulated, %.1f MiB in this program\n",
-                          working_set / (1024.0 * 1024.0), program_bytes / (1024.0 * 1024.0));
+            // engine#4088: three numbers, because they are not the same number. `observed` sums
+            // resident_request_bytes() over every binding of this program; `planned` is the same figure deduped by
+            // weight identity, and it is the one pool_plan_fits() below refuses on. A load whose observed set is over
+            // budget while its planned set is not is exactly the case this issue reports (16.7 GiB observed against a
+            // 12 GiB budget that the judgement passed), and nothing printed both, so the two were not comparable from
+            // the outside. `llama-bench` discards GGML_LOG_* unless -v is passed (tools/llama-bench/llama-bench.cpp:
+            // llama_log_set(llama_null_log_callback, NULL)): this line needs -v to be visible at all.
+            // The dedup is the only difference between the two figures, so its two operands belong on the line: how
+            // many bindings this program has, and how many distinct weight identities they collapse to. Measured on
+            // the model in engine#4088: 578 bindings -> 2 identities, which is why `planned` came out at 375.4 MiB
+            // for a 16,674.4 MiB set.
+            std::unordered_set<uint64_t> distinct_identities;
+            size_t counted_bindings = 0;
+            for (const CommandProgramBinding & binding : bindings.bindings()) {
+                const auto found = access_by_value.find(binding.value.value);
+                if (found == access_by_value.end() || resident_request_bytes(binding, &found->second) == 0) {
+                    continue;
+                }
+                counted_bindings++;
+                distinct_identities.insert(binding.identity);
+            }
+            GGML_LOG_INFO("hrx host weight working set: %.1f MiB accumulated, %.1f MiB observed, %.1f MiB planned, "
+                          "%zu bindings -> %zu identities\n",
+                          working_set / (1024.0 * 1024.0), program_bytes / (1024.0 * 1024.0),
+                          planned_host_weight_bytes(bindings, access_by_value) / (1024.0 * 1024.0),
+                          counted_bindings, distinct_identities.size());
         }
     }
     const size_t residency_limit = HostWeightCache::residency_limit();
