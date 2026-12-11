@@ -1466,6 +1466,20 @@ size_t HostWeightCache::limit() const {
     return limit_;
 }
 
+// engine#4088, opt-in and off by default: in the default mode each weight gets its own device buffer, so the pool
+// budget is a sum of live buffers and a load whose binding set exceeds it can never fit. GGML_HRX_POOL_ARENA=1 lets
+// the pool budget stand in for GGML_HRX_HOST_WEIGHT_LIMIT_MB, i.e. makes the default path the one that multiplexes
+// slots the way the arena does (measured: 232.5 MiB of residency for a 16.67 GiB binding set). Off by default because
+// engine #669 measured the arena as not a default win ("a bound under that thrashes and a bound over it costs more
+// GTT than the churn it removes").
+static bool pool_arena_enabled() {
+    static const bool enabled = [] {
+        const char * env = std::getenv("GGML_HRX_POOL_ARENA");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 size_t HostWeightCache::residency_limit() {
     // OFF by default (engine #669). The bound is what this branch exists to make possible, but measured it is not a
     // default win: at -ngl 0 a 4B model materializes ~2030 MiB of weights, so a bound under that thrashes and a
@@ -1987,6 +2001,18 @@ HostWeightAcquireResult HostWeightCache::acquire(hrx_device_t             device
         }
     }
 
+    // engine#4088 opt-in: adopt the pool budget as the arena limit once, under the mutex (arena_budget_locked()
+    // reads limit_ while holding it).
+    if (limit_ == 0 && pool_budget != 0 && pool_arena_enabled()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (limit_ == 0) {
+            limit_ = pool_budget;
+            limit_from_pool_ = true;
+            GGML_LOG_INFO("hrx host weights: arena limit taken from the pool budget (%.1f MiB, engine#4088)\n",
+                          limit_ / (1024.0 * 1024.0));
+        }
+    }
+
     // Make room before materializing, so the peak is the budget plus this one weight rather than budget + weight.
     if (limit_ != 0) {
         evict_for(stream, materialized_length);
@@ -2041,7 +2067,12 @@ HostWeightAcquireResult HostWeightCache::acquire(hrx_device_t             device
             }
         }
         const bool reserved =
-            arena_reserve(device, stream, materialized_length, pool_budget, entry->buffer, entry->offset, entry->slot);
+            // engine#4088: when the arena limit *is* the pool budget, charging arena growth to the pool as well is a
+            // double count -- measured: the arena then asks the pool for its own budget and is refused
+            // ("the host-weight arena of 20000.0 MiB does not fit (142.0 MiB ... already in use)"). One accounting
+            // system must own the memory: the arena limit here, the pool for everything else.
+            arena_reserve(device, stream, materialized_length, limit_from_pool_ ? 0 : pool_budget, entry->buffer,
+                          entry->offset, entry->slot);
         if (!reserved) {
             size_t parked   = 0;
             size_t resident = 0;

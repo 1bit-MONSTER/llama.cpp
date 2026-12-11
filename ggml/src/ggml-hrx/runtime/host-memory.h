@@ -216,6 +216,9 @@ class HostWeightCache {
     std::unordered_map<SourceKey, uint64_t, SourceKeyHash>                                last_use_;
     HostWeightCacheStats                                                                  stats_;
     size_t                                                                                limit_          = 0;
+    // engine#4088: true when limit_ was adopted from the pool budget (GGML_HRX_POOL_ARENA), so arena growth must not
+    // be charged to the pool a second time.
+    bool                                                                                  limit_from_pool_ = false;
     size_t                                                                                resident_bytes_ = 0;
     // test hook (fail_cold_acquire_after_for_test): SIZE_MAX = off, otherwise the cold acquires left before one fails
     size_t fail_cold_after_ = SIZE_MAX;
