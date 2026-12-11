@@ -17,9 +17,14 @@
 
 #include <cstddef>
 
+#include "hrx_runtime.h"
+
 namespace ggml::hrx {
 
-// Export an HRX device allocation as a dma-buf through HSA, so another API (Vulkan) can map it with no copy.
-bool export_dmabuf(void * device_ptr, size_t size, int * fd, size_t * offset);
+// Export an HRX buffer as an independently owned dma-buf, so another device
+// (Vulkan, or the NPU through engine#753's importer) can map the same bytes
+// with no copy. |offset| locates the buffer's first byte in the exported
+// object, which may be larger than the buffer (a pooled suballocation).
+bool export_dmabuf(hrx_buffer_t buffer, int * fd, size_t * offset);
 
 }  // namespace ggml::hrx

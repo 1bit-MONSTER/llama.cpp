@@ -16,21 +16,14 @@
 #include "ggml-hrx-dmabuf.h"
 
 #include <cstdint>
-#include <cstdlib>
-#include <dlfcn.h>
 
 namespace ggml::hrx {
 
-bool export_dmabuf(void * device_ptr, size_t size, int * fd, size_t * offset) {
-    using export_fn = int (*)(const void *, size_t, int *, uint64_t *);
-    // libhsa is already loaded by the HRX runtime; look the symbol up in that copy
-    static export_fn hsa_export = []() -> export_fn {
-        const char * path = getenv("IREE_HAL_AMDGPU_LIBHSA_PATH");
-        void * lib = dlopen(path != nullptr ? path : "libhsa-runtime64.so.1", RTLD_NOW | RTLD_NOLOAD);
-        return lib != nullptr ? (export_fn) dlsym(lib, "hsa_amd_portable_export_dmabuf") : nullptr;
-    }();
+bool export_dmabuf(hrx_buffer_t buffer, int * fd, size_t * offset) {
     uint64_t off = 0;
-    if (hsa_export == nullptr || device_ptr == nullptr || hsa_export(device_ptr, size, fd, &off) != 0) {
+    const hrx_status_t status = hrx_buffer_export_dmabuf(buffer, fd, &off);
+    if (!hrx_status_is_ok(status)) {
+        hrx_status_ignore(status);
         return false;
     }
     *offset = (size_t) off;
