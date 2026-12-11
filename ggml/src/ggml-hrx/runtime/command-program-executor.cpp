@@ -635,7 +635,15 @@ static size_t planned_host_weight_bytes(const CommandProgramBindings &          
         if (bytes == 0) {
             continue;
         }
-        size_t & kept = per_weight[binding.identity];
+        // engine#4088: keyed by the binding's VALUE, not by `binding.identity`. `identity` is the host *buffer's*
+        // identity, and a model's weights share one backend buffer, so this map collapsed whole weight sets into a
+        // single entry: measured on qwen3-coder-30b-a3b at GGML_HRX_POOL_LIMIT_MB=12000, 578 weight bindings carried
+        // 2 distinct identities and this function returned 375.4 MiB for a set whose real requirement was
+        // 16,674.4 MiB (same function, summed per binding). The judgement above then passed a program four times over
+        // budget, and the per-program refusal this comment block promises -- one line, not one per weight -- became 84
+        // per-allocation refusals. A weight bound in several layouts is still one weight, which is what max-per-value
+        // keeps; per-value is also what the "one entry per distinct weight" comment above always meant.
+        size_t & kept = per_weight[static_cast<uint64_t>(binding.value.value)];
         kept          = std::max(kept, bytes);
     }
     size_t total = 0;
