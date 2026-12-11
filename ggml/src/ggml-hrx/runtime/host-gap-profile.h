@@ -16,7 +16,11 @@
 // Where a graph's host time goes (engine #572). GGML_HRX_HOST_GAP=1 turns on two cheap
 // steady_clock reads per phase and an atexit summary on stderr: the totals per phase and the
 // per-graph replay accounting the executor already computes (build, launch, dispatches). Device
-// kernel time is not in here; take it from rocprofv3 and subtract. Off, this compiles to an
+// kernel time is not in here. It CANNOT be taken from rocprofv3 on this route: the HRX runtime dlopens its own
+// ROCr and writes its own AQL packets, so rocprofv3 exits 0 and writes no trace at all (docs/hrx.md:994,
+// docs/bench.md:121). The per-dispatch device time that pairs with these host gaps comes from the backend's own CSV
+// instead -- `GGML_HRX_LOG_DISPATCH_CSV=...` with `GGML_HRX_DISABLE_GRAPH_REPLAY=1` -- and the two together are what
+// the host/device gap is measured from (BACKLOG, pi-recut 12-11). Off, this compiles to an
 // `if (enabled)` on a cached static and costs nothing.
 
 #ifndef GGML_HRX_HOST_GAP_PROFILE_H
