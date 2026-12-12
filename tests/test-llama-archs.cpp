@@ -7,6 +7,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "llama-archs-child-outcome.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -128,14 +129,20 @@ static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size
             }
             (*n_crashed)++;
             n_failed++;
-        } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            // the one skip the fleet asked for (engine#4083): a backend with no dispatch registry for this device is a
-            // known state, so it is counted and printed as a skip -- on this exact message only, never as a pass
-            if (child_err.find("no HRX dispatch registry for target ") != std::string::npos) {
-                LOG(" SKIPPED (no dispatch registry for this device): %s\n", llama_arch_name(arch));
-                (*n_skipped)++;
-            } else {
-                n_failed++;
+        } else {
+            // The classification lives in llama-archs-child-outcome.h so that a no-device arm can pin it: a non-zero
+            // exit is a failure whatever the child also printed, and the skip is counted only where the child's own
+            // exit code has already said nothing failed (BACKLOG 12-12, cl-review; raised on #636).
+            switch (llama_archs::classify_child_exit(WIFEXITED(status) != 0, WIFEXITED(status) ? WEXITSTATUS(status) : 0, child_err)) {
+                case llama_archs::ChildOutcome::SkippedRegistry:
+                    LOG(" SKIPPED (no dispatch registry for this device): %s\n", llama_arch_name(arch));
+                    (*n_skipped)++;
+                    break;
+                case llama_archs::ChildOutcome::Failed:
+                    n_failed++;
+                    break;
+                case llama_archs::ChildOutcome::Passed:
+                    break;
             }
         }
     }
