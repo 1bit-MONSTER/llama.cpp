@@ -23,6 +23,7 @@
 #include <cctype>
 #include <chrono>
 #include <mutex>
+#include <sstream>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdint>
@@ -334,6 +335,65 @@ bool pool_live_fits(size_t size, size_t total, size_t used, size_t margin, size_
     return wanted <= live_free;
 }
 
+namespace {
+
+// engine#4088: one wave of refusals, guarded because refusals can come from more than one thread (the host-weight
+// arena grows from whichever thread materializes first).
+struct PoolRefusalWave {
+    std::mutex mutex;
+    size_t     count     = 0;
+    size_t     largest   = 0;
+    size_t     since_log = 0;
+    size_t     last_used = 0;
+};
+
+PoolRefusalWave g_pool_refusal_wave;
+
+}  // namespace
+
+PoolRefusalSnapshot record_pool_refusal(size_t size) {
+    std::lock_guard<std::mutex> lock(g_pool_refusal_wave.mutex);
+    PoolRefusalWave &           wave = g_pool_refusal_wave;
+    ++wave.count;
+    ++wave.since_log;
+    const bool new_max = size > wave.largest;
+    if (new_max) wave.largest = size;
+    PoolRefusalSnapshot out;
+    out.count   = wave.count;
+    out.largest = wave.largest;
+    if (wave.count == 1 || new_max) {
+        wave.since_log = 0;
+        out.action = PoolRefusalLogAction::Full;
+        return out;
+    }
+    if (wave.since_log >= kPoolRefusalSummaryEvery) {
+        wave.since_log = 0;
+        out.action = PoolRefusalLogAction::Summary;
+        return out;
+    }
+    out.action = PoolRefusalLogAction::Silent;
+    return out;
+}
+
+void pool_refusal_reset() {
+    std::lock_guard<std::mutex> lock(g_pool_refusal_wave.mutex);
+    g_pool_refusal_wave.count = 0;
+    g_pool_refusal_wave.largest = 0;
+    g_pool_refusal_wave.since_log = 0;
+}
+
+std::string pool_refusal_summary(size_t count, size_t largest, size_t used, size_t budget) {
+    std::ostringstream out;
+    out.setf(std::ios::fixed);
+    out.precision(1);
+    out << "HRX pool limit: " << count << " refusal(s) so far in this program, largest " << largest / (double) kMiB
+        << " MiB, ledger " << used / (double) kMiB << " of " << budget / (double) kMiB
+        << " MiB -- these are the same wall, not " << count
+        << " problems: the program's weight set does not fit the budget, so every request in it is refused "
+           "(engine#4088). Set GGML_HRX_POOL_LIMIT_MB to change the budget, or offload fewer layers with -ngl.";
+    return out.str();
+}
+
 bool pool_reserve(size_t budget, size_t size, const char * what) {
     const size_t used = g_pool_allocated.load();
     if (pool_live_check_enabled()) {
@@ -358,11 +418,28 @@ bool pool_reserve(size_t budget, size_t size, const char * what) {
         return true;  // unknown device size: keep the unfettered behaviour
     }
     if (size > budget || used > budget - size) {
-        GGML_LOG_ERROR("%s: HRX pool limit: %s of %.1f MiB does not fit (%.1f MiB of %.1f MiB already in use); "
-                       "set GGML_HRX_POOL_LIMIT_MB to change the budget\n",
-                       __func__, what, size / (double) kMiB, used / (double) kMiB, budget / (double) kMiB);
+        // engine#4088: one line per weight made an 81-weight refusal read as 81 problems. The first request and any
+        // larger one print in full; the rest fold into a summary every kPoolRefusalSummaryEvery refusals.
+        const PoolRefusalSnapshot refusal = record_pool_refusal(size);
+        switch (refusal.action) {
+            case PoolRefusalLogAction::Full:
+                GGML_LOG_ERROR("%s: HRX pool limit: %s of %.1f MiB does not fit (%.1f MiB of %.1f MiB already in use); "
+                               "set GGML_HRX_POOL_LIMIT_MB to change the budget\n",
+                               __func__, what, size / (double) kMiB, used / (double) kMiB, budget / (double) kMiB);
+                break;
+            case PoolRefusalLogAction::Summary: {
+                const std::string summary = pool_refusal_summary(refusal.count, refusal.largest, used, budget);
+                GGML_LOG_ERROR("%s: %s\n", __func__, summary.c_str());
+                break;
+            }
+            case PoolRefusalLogAction::Silent:
+                break;
+        }
         return false;
     }
+    // A reserve that fit does NOT end the wave: the summary counts "so far in this program", and a program whose
+    // weights interleave fit/fail would otherwise print a fresh full line after every successful reserve. The only
+    // reset is the program start (command-program-executor.cpp).
     g_pool_allocated.fetch_add(size);
     return true;
 }

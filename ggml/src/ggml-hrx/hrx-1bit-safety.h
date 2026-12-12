@@ -178,6 +178,41 @@ bool pool_plan_fits(const pool_plan_t & plan, size_t budget);
 // a weight set larger than the budget cannot be fixed by shrinking the batch.
 std::string pool_plan_refusal_note(const pool_plan_t & plan, size_t budget);
 
+// engine#4088: a pool that cannot hold a program's weight set refuses once PER WEIGHT -- 81 near-identical lines in the
+// measured case (a 16.45 GiB MoE against a forced 12000 MiB budget: 108.0 MiB x31, 132.0 MiB x8, 243.4 MiB x1, the rest
+// smaller), every one carrying the ledger and none carrying the aggregate. The log has to stay bounded, and what a
+// reader needs is the count and the largest request, not the 81st copy of the same sentence.
+//
+// The policy: the FIRST refusal of a wave prints the full line unchanged (that is the shape every existing reader and
+// issue quote), a refusal of a LARGER weight prints in full because the new maximum is information, and the rest fold
+// into one summary every kPoolRefusalSummaryEvery refusals.
+enum class PoolRefusalLogAction {
+    Full,     // print the refusal line for this request
+    Summary,  // print the folded summary for the wave so far
+    Silent,   // neither: it is another copy of what the log already says
+};
+
+inline constexpr size_t kPoolRefusalSummaryEvery = 32;
+
+// What one refusal asks the caller to log, plus the wave counters read under the same lock that incremented them, so
+// the summary sentence ("these are the same wall") describes one instant instead of two reads taken apart.
+struct PoolRefusalSnapshot {
+    PoolRefusalLogAction action  = PoolRefusalLogAction::Silent;
+    size_t               count   = 0;
+    size_t               largest = 0;
+};
+
+// Record one refused request and say what to log. The wave ends where the wording says it does -- at program start
+// (pool_refusal_reset() from the command program executor), not at a successful reserve: a program whose weights
+// interleave fit/fail would otherwise restart the count, and the summary would claim "in this program" while
+// measuring "since the last reserve that fit".
+PoolRefusalSnapshot record_pool_refusal(size_t size);
+void                pool_refusal_reset();
+
+// The folded line: how many, how large, and where the ledger stood. Names the issue, because the number is only
+// meaningful next to the reason (one set that does not fit, not N problems).
+std::string pool_refusal_summary(size_t count, size_t largest, size_t used, size_t budget);
+
 // True once a device fault has made the device unusable; logs the reason on the first refusal only.
 bool device_poisoned(const char * what);
 
