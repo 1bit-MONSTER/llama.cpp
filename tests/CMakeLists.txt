@@ -218,6 +218,15 @@ if (NOT WIN32)
             ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-vocab-kv-drift.py
         )
         set_tests_properties(test-vocab-kv-drift PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+        # engine#4148: GPT2's attention-mask buffers are skipped, not emitted. The test builds a tiny
+        # checkpoint and runs convert_hf_to_gguf.py; torch/transformers are optional (exit 77).
+        llama_test_cmd(
+            ${Python3_EXECUTABLE}
+            NAME test-gpt2-convert
+            ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-gpt2-convert.py
+        )
+        set_tests_properties(test-gpt2-convert PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endif()
 
     llama_test_cmd(
