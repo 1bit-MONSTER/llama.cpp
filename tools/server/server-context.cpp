@@ -1460,6 +1460,15 @@ private:
                 params_base.n_cache_reuse = 0;
                 SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
             }
+        } else {
+            // clef-omni keeps its audio and vision towers in a separate projector, and the LM file
+            // cannot say so (no metadata key, no tensor): without --mmproj it would otherwise serve
+            // text-only without ever telling the user that audio and images are gone
+            char arch[128] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            if (std::string(arch) == "clef-omni") {
+                SRV_WRN("%s: audio and vision inputs come from a separate projector, but no --mmproj was given; only text will be accepted\n", arch);
+            }
         }
 
         mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
