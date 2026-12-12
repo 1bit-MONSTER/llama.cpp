@@ -194,8 +194,19 @@ enum class PoolRefusalLogAction {
 
 inline constexpr size_t kPoolRefusalSummaryEvery = 32;
 
-// Record one refused request and say what to log. A successful reserve ends the wave (pool_refusal_reset()).
-PoolRefusalLogAction record_pool_refusal(size_t size);
+// What one refusal asks the caller to log, plus the wave counters read under the same lock that incremented them, so
+// the summary sentence ("these are the same wall") describes one instant instead of two reads taken apart.
+struct PoolRefusalSnapshot {
+    PoolRefusalLogAction action  = PoolRefusalLogAction::Silent;
+    size_t               count   = 0;
+    size_t               largest = 0;
+};
+
+// Record one refused request and say what to log. The wave ends where the wording says it does -- at program start
+// (pool_refusal_reset() from the command program executor), not at a successful reserve: a program whose weights
+// interleave fit/fail would otherwise restart the count, and the summary would claim "in this program" while
+// measuring "since the last reserve that fit".
+PoolRefusalSnapshot record_pool_refusal(size_t size);
 void                pool_refusal_reset();
 
 // The folded line: how many, how large, and where the ledger stood. Names the issue, because the number is only

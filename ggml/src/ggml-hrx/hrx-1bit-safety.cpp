@@ -351,22 +351,28 @@ PoolRefusalWave g_pool_refusal_wave;
 
 }  // namespace
 
-PoolRefusalLogAction record_pool_refusal(size_t size) {
+PoolRefusalSnapshot record_pool_refusal(size_t size) {
     std::lock_guard<std::mutex> lock(g_pool_refusal_wave.mutex);
     PoolRefusalWave &           wave = g_pool_refusal_wave;
     ++wave.count;
     ++wave.since_log;
     const bool new_max = size > wave.largest;
     if (new_max) wave.largest = size;
+    PoolRefusalSnapshot out;
+    out.count   = wave.count;
+    out.largest = wave.largest;
     if (wave.count == 1 || new_max) {
         wave.since_log = 0;
-        return PoolRefusalLogAction::Full;
+        out.action = PoolRefusalLogAction::Full;
+        return out;
     }
     if (wave.since_log >= kPoolRefusalSummaryEvery) {
         wave.since_log = 0;
-        return PoolRefusalLogAction::Summary;
+        out.action = PoolRefusalLogAction::Summary;
+        return out;
     }
-    return PoolRefusalLogAction::Silent;
+    out.action = PoolRefusalLogAction::Silent;
+    return out;
 }
 
 void pool_refusal_reset() {
@@ -414,15 +420,15 @@ bool pool_reserve(size_t budget, size_t size, const char * what) {
     if (size > budget || used > budget - size) {
         // engine#4088: one line per weight made an 81-weight refusal read as 81 problems. The first request and any
         // larger one print in full; the rest fold into a summary every kPoolRefusalSummaryEvery refusals.
-        switch (record_pool_refusal(size)) {
+        const PoolRefusalSnapshot refusal = record_pool_refusal(size);
+        switch (refusal.action) {
             case PoolRefusalLogAction::Full:
                 GGML_LOG_ERROR("%s: HRX pool limit: %s of %.1f MiB does not fit (%.1f MiB of %.1f MiB already in use); "
                                "set GGML_HRX_POOL_LIMIT_MB to change the budget\n",
                                __func__, what, size / (double) kMiB, used / (double) kMiB, budget / (double) kMiB);
                 break;
             case PoolRefusalLogAction::Summary: {
-                const std::string summary = pool_refusal_summary(g_pool_refusal_wave.count,
-                                                                 g_pool_refusal_wave.largest, used, budget);
+                const std::string summary = pool_refusal_summary(refusal.count, refusal.largest, used, budget);
                 GGML_LOG_ERROR("%s: %s\n", __func__, summary.c_str());
                 break;
             }
@@ -431,8 +437,9 @@ bool pool_reserve(size_t budget, size_t size, const char * what) {
         }
         return false;
     }
-    // A reserve that fit ends the wave: the next refusal is a new program's first line again.
-    pool_refusal_reset();
+    // A reserve that fit does NOT end the wave: the summary counts "so far in this program", and a program whose
+    // weights interleave fit/fail would otherwise print a fresh full line after every successful reserve. The only
+    // reset is the program start (command-program-executor.cpp).
     g_pool_allocated.fetch_add(size);
     return true;
 }

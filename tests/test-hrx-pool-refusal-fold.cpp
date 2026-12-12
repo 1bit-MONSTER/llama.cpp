@@ -49,22 +49,22 @@ constexpr size_t kMiB = 1024 * 1024;
 int main() {
     // 1. The first refusal of a wave prints in full: the line the issues quote stays byte-identical.
     pool_refusal_reset();
-    REQUIRE(record_pool_refusal(108 * kMiB) == PoolRefusalLogAction::Full);
+    REQUIRE(record_pool_refusal(108 * kMiB).action == PoolRefusalLogAction::Full);
 
     // 2. A stream of same-or-smaller weights is silent, so 81 refusals do not become 81 lines...
-    for (int i = 0; i < 10; ++i) REQUIRE(record_pool_refusal(108 * kMiB) == PoolRefusalLogAction::Silent);
+    for (int i = 0; i < 10; ++i) REQUIRE(record_pool_refusal(108 * kMiB).action == PoolRefusalLogAction::Silent);
 
     // 3. ... but a LARGER request is new information and prints in full, and it clears the folding counter.
-    REQUIRE(record_pool_refusal(243 * kMiB) == PoolRefusalLogAction::Full);
-    REQUIRE(record_pool_refusal(108 * kMiB) == PoolRefusalLogAction::Silent);
+    REQUIRE(record_pool_refusal(243 * kMiB).action == PoolRefusalLogAction::Full);
+    REQUIRE(record_pool_refusal(108 * kMiB).action == PoolRefusalLogAction::Silent);
 
     // 4. After kPoolRefusalSummaryEvery silent refusals one summary appears, and the counter restarts.
     {
         pool_refusal_reset();
-        REQUIRE(record_pool_refusal(64 * kMiB) == PoolRefusalLogAction::Full);  // count 1, since_log 0
+        REQUIRE(record_pool_refusal(64 * kMiB).action == PoolRefusalLogAction::Full);  // count 1, since_log 0
         size_t silent = 0, summaries = 0;
         for (size_t i = 0; i < kPoolRefusalSummaryEvery * 2; ++i) {
-            switch (record_pool_refusal(64 * kMiB)) {
+            switch (record_pool_refusal(64 * kMiB).action) {
                 case PoolRefusalLogAction::Silent: ++silent; break;
                 case PoolRefusalLogAction::Summary: ++summaries; break;
                 case PoolRefusalLogAction::Full: REQUIRE(false); break;
@@ -75,13 +75,21 @@ int main() {
         REQUIRE(silent == kPoolRefusalSummaryEvery * 2 - 2);
     }
 
-    // 5. A reserve that fit ends the wave: the next program's first refusal prints in full again, not as a continuation
-    //    of the previous program's count.
+    // 5. The wave ends at program start, not at a successful reserve: the reset is what the executor does for a new
+    //    program, and after it the first refusal prints in full again instead of continuing the previous count.
     pool_refusal_reset();
-    REQUIRE(record_pool_refusal(128 * kMiB) == PoolRefusalLogAction::Full);
-    REQUIRE(record_pool_refusal(128 * kMiB) == PoolRefusalLogAction::Silent);
-    pool_refusal_reset();  // what a successful reserve does
-    REQUIRE(record_pool_refusal(16 * kMiB) == PoolRefusalLogAction::Full);
+    REQUIRE(record_pool_refusal(128 * kMiB).action == PoolRefusalLogAction::Full);
+    REQUIRE(record_pool_refusal(128 * kMiB).action == PoolRefusalLogAction::Silent);
+    pool_refusal_reset();  // what a new program's start does (command-program-executor.cpp)
+    REQUIRE(record_pool_refusal(16 * kMiB).action == PoolRefusalLogAction::Full);
+
+    // 5b. ...and a reserve that FIT must not end the wave: the summary says "so far in this program", so a program
+    //     whose weights interleave fit/fail keeps counting instead of restarting (the old behaviour printed a fresh
+    //     full line after every successful reserve and undercounted the wall).
+    pool_refusal_reset();
+    REQUIRE(record_pool_refusal(128 * kMiB).action == PoolRefusalLogAction::Full);          // count 1
+    REQUIRE(ggml::hrx::onebit::pool_reserve(4096 * kMiB, 64 * kMiB, "test-weight") == true);  // a small one fits
+    REQUIRE(record_pool_refusal(128 * kMiB).action == PoolRefusalLogAction::Silent);         // count 2, same wave
 
     // 6. The folded line carries the count, the largest request, the ledger and the issue: a reader must be able to tell
     //    one wall from N problems without the 81 lines it replaced.
