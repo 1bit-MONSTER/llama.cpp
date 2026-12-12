@@ -1813,9 +1813,12 @@ bool HostWeightCache::arena_reserve(hrx_device_t device,
     }
     if (const char * trace = std::getenv("GGML_HRX_HOST_WEIGHT_TRACE")) {
         if (std::atoi(trace) != 0) {
-            GGML_LOG_INFO("hrx host weights: arena grown to %.1f MiB for a %.1f MiB weight%s\n",
-                          target / (1024.0 * 1024.0), aligned / (1024.0 * 1024.0),
-                          previous_capacity != 0 ? " (all entries dropped)" : "");
+            // ERROR, not INFO: GGML_HRX_HOST_WEIGHT_TRACE is an operator's explicit request, and `llama-bench` without -v installs a log callback that keeps
+            // ERROR only (llama-bench.cpp llama_null_log_callback), so an INFO line here was silently dropped (BACKLOG, st-glm 12-12;
+            // the same fix #625 made for the host-weight trace).
+            GGML_LOG_ERROR("hrx host weights: arena grown to %.1f MiB for a %.1f MiB weight%s\n",
+                           target / (1024.0 * 1024.0), aligned / (1024.0 * 1024.0),
+                           previous_capacity != 0 ? " (all entries dropped)" : "");
         }
     }
     return true;
