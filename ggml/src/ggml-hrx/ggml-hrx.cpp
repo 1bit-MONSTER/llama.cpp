@@ -1765,7 +1765,14 @@ static bool supported_binary_f32_tensor(const ggml_tensor * op) {
 }
 
 static bool supported_scale_f32_tensor(const ggml_tensor * op) {
-    return op != nullptr && op->op == GGML_OP_SCALE && op->src[0] != nullptr && op->type == GGML_TYPE_F32 &&
+    // A VIEW source is not a matcher case: the scale kernel reads packed f32 only, and a view can be packed in its
+    // own shape while still being a slice of a larger tensor (the DeepSeek-V4-Flash `SCALE <- VIEW` node). Claiming
+    // it means graph_compute picks HRX and then finds no matcher (`unsupported HRX node 111: SCALE`); decline here so
+    // the node falls back to the CPU. (BACKLOG 12-12, cl-3849.)
+    if (op == nullptr || op->src[0] == nullptr || op->view_src != nullptr || op->src[0]->view_src != nullptr) {
+        return false;
+    }
+    return op->op == GGML_OP_SCALE && op->type == GGML_TYPE_F32 &&
            op->src[0]->type == GGML_TYPE_F32 && ggml_are_same_shape(op, op->src[0]) && tensor_has_positive_shape(op) &&
            ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]) && tensor_has_packed_f32_layout(op) &&
            tensor_has_packed_f32_layout(op->src[0]) && scale_storage_is_safe(op->src[0], op) &&

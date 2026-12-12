@@ -3854,6 +3854,9 @@ struct test_scale : public test_case {
             ne_a[2] *= 5;
             ne_a[3] *= 4;
         }
+        if (v & 2) {
+            ne_a[0] *= 3;  // a 1-D packed view of a larger tensor: packed in its own shape, still a view
+        }
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne_a.data());
         ggml_set_param(a);
         ggml_set_name(a, "a");
@@ -3861,6 +3864,10 @@ struct test_scale : public test_case {
         if (v & 1) {
             a = ggml_view_4d(ctx, a, ne[0], ne[1], ne[2], ne[3], a->nb[1], a->nb[2], a->nb[3], 0);
             ggml_set_name(a, "view_of_a");
+        }
+        if (v & 2) {
+            a = ggml_view_1d(ctx, a, ne[0], 0);
+            ggml_set_name(a, "view_1d_of_a");
         }
 
         ggml_tensor * out;
@@ -11592,6 +11599,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_scale(GGML_TYPE_BF16, {10, 10, 10, 10}, 2.0f, 1.0f, true)); // inplace test
     test_cases.emplace_back(new test_scale(GGML_TYPE_BF16, {100, 10, 10, 10}, 0.5f, 0.0f));
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 0.0f, false, 1)); // view test
+    // a 1-D packed VIEW of a larger tensor (the DeepSeek-V4-Flash HRX shape, BACKLOG 12-12): HRX must decline it
+    test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {1024, 1, 1, 1}, 2.0f, 0.0f, false, 2));
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f, false, 1)); // view test
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f, true, 1));  // view test, inplace
     test_cases.emplace_back(new test_scale(GGML_TYPE_BF16, {10, 10, 10, 10}, 2.0f, 1.0f, true, 1)); // view test, inplace
