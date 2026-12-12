@@ -1075,6 +1075,9 @@ struct llama_model {
     virtual void load_arch_tensors(llama_model_loader & ml) = 0;
     // after the generic per-tensor scale pass, e.g. to alias layers that share weights
     virtual void post_arch_tensors(llama_model_loader &) {}
+    // if false, the model does not use the LM head and builds its own output (a decision head)
+    virtual bool has_lm_head() const { return true; }
+
     virtual std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const = 0;
 
 protected:
