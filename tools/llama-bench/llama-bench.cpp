@@ -2239,9 +2239,22 @@ static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
 }
 
 static void llama_null_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
-    if (level == GGML_LOG_LEVEL_ERROR) {
-        fprintf(stderr, "%s", text);
+    // A tool whose own results are machine-readable installs this to keep stderr clean, but dropping ERROR *and*
+    // WARN together means a degraded path or a backend's refusal reaches the operator as a number with no reason:
+    // `llama-bench` discards every GGML_LOG_* from the device backends unless -v, which cost a lane two wrong
+    // hypotheses before it was found (BACKLOG, st-glm: "silences every GGML_LOG from HRX"). Errors and warnings
+    // are diagnoses, not noise, so they stay; INFO and DEBUG are dropped exactly as before. GGML_LOG_LEVEL_CONT
+    // continues the line before it, so it is printed only when that line was.
+    static bool keep_continuation = false;
+    if (level == GGML_LOG_LEVEL_CONT) {
+        if (keep_continuation) {
+            fprintf(stderr, "%s", text);
+        }
         return;
+    }
+    keep_continuation = level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN;
+    if (keep_continuation) {
+        fprintf(stderr, "%s", text);
     }
     (void) user_data;
 }
