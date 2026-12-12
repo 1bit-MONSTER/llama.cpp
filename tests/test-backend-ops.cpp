@@ -14868,6 +14868,21 @@ int main(int argc, char ** argv) {
     // match, so it matches nothing), `-o NO_SUCH_OP` or a params filter that matches nothing print OK and
     // exit 0, and a device verification that measured nothing looks green.
     if (n_cases_run == 0) {
+        // BACKLOG (st-glm 12-12): say WHICH case(s) declined instead of only that nothing ran. A `--test-file` case
+        // the backend declines printed its name, contributed 0 tests and was reported solely as "no test case ran" --
+        // an exported GATED_DELTA_NET at its real shape did exactly that on HRX0 (it is declined because the fused
+        // claim needs a producer, and an exported case's sources are leaves), and the counters were the only tell.
+        // The per-op tallies are already collected for every mode; only the -o report below ever printed them, and it
+        // runs after this return.
+        for (const auto & backend_tally : backend_tallies) {
+            for (const auto & op_tally : backend_tally.second) {
+                if (op_tally.second.ran != 0 || op_tally.second.declined == 0) {
+                    continue;
+                }
+                printf("  %s on %s: %zu case(s) declined as not supported, 0 ran\n", op_tally.first.c_str(),
+                       backend_tally.first.c_str(), op_tally.second.declined);
+            }
+        }
         fflush(stdout);
         fprintf(stderr, "error: no test case ran (check -b/-o/-p and --test-file): refusing to report a pass\n");
         return 1;
