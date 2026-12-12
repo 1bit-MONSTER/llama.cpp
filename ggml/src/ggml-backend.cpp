@@ -15,6 +15,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -420,8 +421,22 @@ void ggml_backend_tensor_set_async(ggml_backend_t backend, struct ggml_tensor * 
 void ggml_backend_tensor_get_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     GGML_ASSERT(backend);
     GGML_ASSERT(tensor);
-    GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
-    GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
+    if (tensor->data == NULL) {
+        // engine BACKLOG 12-11: a `llama-server` load died here with the sentence "tensor not allocated" and nothing
+        // else -- no tensor, no shape, no backend. WHICH tensor is the whole question, so name it.
+        GGML_ABORT("%s: tensor not allocated: %s (%s, %" PRId64 " bytes, offset %zu, size %zu) via backend %s\n",
+                   __func__, tensor->name, ggml_type_name(tensor->type), (int64_t) ggml_nbytes(tensor), offset, size,
+                   backend->iface.get_name ? backend->iface.get_name(backend) : "?");
+    }
+    if (offset + size > ggml_nbytes(tensor)) {
+        // …and the same for a read past the end: the numbers are what tell a caller whether its offset is wrong or the
+        // tensor is the wrong one (measured: clef-omni's warm-up encode read out of bounds and the report named only
+        // the line of the assert).
+        GGML_ABORT("%s: tensor read out of bounds: %s (%s, %" PRId64 " bytes): offset %zu + size %zu > %" PRId64 " bytes, via backend %s\n",
+                   __func__, tensor->name, ggml_type_name(tensor->type), (int64_t) ggml_nbytes(tensor), offset, size,
+                   (int64_t) ggml_nbytes(tensor),
+                   backend->iface.get_name ? backend->iface.get_name(backend) : "?");
+    }
 
     if (backend->iface.get_tensor_async == NULL) {
         ggml_backend_synchronize(backend);
