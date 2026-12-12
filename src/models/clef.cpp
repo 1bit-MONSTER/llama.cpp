@@ -310,7 +310,7 @@ llama_model_clef::graph::graph(const llama_model & model_base, const llm_graph_p
     cb(cur, "result_norm", -1);
 
     // the head is always evaluated, so that the graph has the same nodes for every batch
-    cur = model.head.build(*this, cur);
+    cur = model.head.build(*this, cur, model.head.output_lexical != nullptr ? model.head.output_lexical : model.tok_embd);
 
     res->t_embd = cur;
 }
@@ -538,7 +538,7 @@ ggml_tensor * llama_clef_head::build_head_ffn(const llm_graph_context & ctx, ggm
 }
 
 // ref: JointSchemaHead in joint_schema_py of the model repo
-ggml_tensor * llama_clef_head::build(const llm_graph_context & ctx, ggml_tensor * hidden) const {
+ggml_tensor * llama_clef_head::build(const llm_graph_context & ctx, ggml_tensor * hidden, ggml_tensor * lexical_table) const {
     ggml_context * ctx0 = ctx.ctx0;
 
     auto inp_ptr = std::make_unique<input_decision>(ctx.ubatch);
@@ -577,7 +577,8 @@ ggml_tensor * llama_clef_head::build(const llm_graph_context & ctx, ggml_tensor 
     ggml_tensor * opt_ctx  = ggml_mul_mat(ctx0, hidden_t, inp->pool_o); // [n_embd, n_options]
 
     // mean of the output embeddings of the tokens of each option
-    ggml_tensor * lexical = ggml_get_rows(ctx0, output_lexical, inp->tokens);
+    GGML_ASSERT(lexical_table != nullptr && "the lexical table is the head's own or the model's tok_embd");
+    ggml_tensor * lexical = ggml_get_rows(ctx0, lexical_table, inp->tokens);
     lexical = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, lexical)), inp->pool_o); // [n_embd, n_options]
 
     // one query per option

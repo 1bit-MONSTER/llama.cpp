@@ -3231,7 +3231,12 @@ struct llama_clef_head {
 
     // hidden: [n_embd, n_tokens]
     // returns [1, n_tokens], row i is the score of option i
-    ggml_tensor * build(const llm_graph_context & ctx, ggml_tensor * hidden) const;
+    // `lexical_table` is the embedding table the lexical branch gathers from: the head's own optional table when a
+    // checkpoint carries it (`output_lexical`), else the model's `tok_embd`. A parameter rather than a member
+    // fallback because only the caller has the model -- and the member is never assigned anywhere (grep
+    // `output_lexical` finds the declaration and this one read), so a checkpoint without that table dereferenced
+    // null at `ggml_get_rows` and died before generating a token.
+    ggml_tensor * build(const llm_graph_context & ctx, ggml_tensor * hidden, ggml_tensor * lexical_table) const;
 
 private:
     ggml_tensor * build_head_norm(const llm_graph_context & ctx, ggml_tensor * cur, const norm & n) const;
