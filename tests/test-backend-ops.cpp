@@ -14368,7 +14368,17 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
         test_cases = make_test_cases_from_file(test_file_path);
     }
 
+    // A case that -p drops from a --test-file is a request that measured nothing, and silence here is how a run
+    // reaches "0/0 tests passed" with no line saying a case was dropped (measured with an exported case, 2026-12-12).
+    // The declined-tally half of this belongs to #630, which reports it for every path, not just --test-file.
+    const size_t test_file_cases = test_file_path != nullptr ? test_cases.size() : 0;
+
     filter_test_cases(test_cases, params_filter);
+
+    if (test_file_path != nullptr && test_cases.size() < test_file_cases) {
+        printf("\n\033[1;33mDROPPED\033[0m: -p dropped %zu of %zu case(s) read from --test-file\n",
+               test_file_cases - test_cases.size(), test_file_cases);
+    }
 
     if (mode == MODE_TEST) {
         ggml_backend_ptr backend_cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL));
