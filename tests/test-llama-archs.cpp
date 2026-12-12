@@ -129,13 +129,16 @@ static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size
             (*n_crashed)++;
             n_failed++;
         } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            // the one skip the fleet asked for (engine#4083): a backend with no dispatch registry for this device is a
-            // known state, so it is counted and printed as a skip -- on this exact message only, never as a pass
+            // A NON-ZERO exit is a failure, whatever the child also printed on its way out. The registry skip is a
+            // child-side decision that exits 0 (`test-llama-archs` marks the row skipped and leaves `all_ok` alone,
+            // returning `all_ok ? 0 : 1`), so matching the message here could only ever convert a real failure into a
+            // skip -- the one case that must stay a failure (BACKLOG 12-12, cl-review; raised on #636).
+            n_failed++;
+        } else {
+            // ...and the skip is counted where it can only be a skip: the child exited 0 and said why.
             if (child_err.find("no HRX dispatch registry for target ") != std::string::npos) {
                 LOG(" SKIPPED (no dispatch registry for this device): %s\n", llama_arch_name(arch));
                 (*n_skipped)++;
-            } else {
-                n_failed++;
             }
         }
     }
