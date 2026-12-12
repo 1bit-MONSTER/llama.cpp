@@ -1485,7 +1485,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         for (int b = 0; b < sched->n_backends && *cur_backend_id == -1; b++) {
             ggml_backend_sched_set_if_supported(sched, node, b, cur_backend_id);
         }
-        GGML_ASSERT(*cur_backend_id != -1);
+        if (*cur_backend_id == -1) {
+            // name what could not be placed: a bare assert here left an unsupported-arch load with no clue (BACKLOG 12-11)
+            char tried[256] = "";
+            for (int b = 0, len = 0; b < sched->n_backends && len < (int) sizeof(tried); b++) {
+                len += snprintf(tried + len, sizeof(tried) - len, "%s%s", b ? ", " : "",
+                                ggml_backend_name(sched->backends[b]));
+            }
+            GGML_ABORT("%s: no backend supports node %s (op %s, type %s); tried: %s\n", __func__, node->name,
+                       ggml_op_desc(node), ggml_type_name(node->type), tried);
+        }
     }
 
     // pass 5: split graph, find tensors that need to be copied
