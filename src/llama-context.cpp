@@ -1759,7 +1759,17 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
                     const uint32_t n_embd_out = hparams.n_embd_out();
 
                     GGML_ASSERT(n_outputs*n_embd_out <= (int64_t) embd.size);
-                    ggml_backend_tensor_get_async(backend_embd, t_embd, embd.data, 0, n_outputs*n_embd_out*sizeof(float));
+                    // A decision model's graph output is one score per OPTION, not one row per token: `clef` and
+                    // `clef-omni` both return [1, n_options] (clef.cpp:663), while `n_outputs` counts the batch
+                    // entries marked for output. Reading n_outputs rows asked for 8 bytes out of a 4-byte tensor.
+                    // `n_options` is not on `llama_batch_ext` (the head derives it from the token spans), so size the
+                    // read from the tensor itself, which is what the graph actually produced.
+                    uint32_t n_read = n_outputs;
+                    const size_t have = ggml_nbytes(t_embd) / (size_t(n_embd_out) * sizeof(float));
+                    if (n_read > have) {
+                        n_read = (uint32_t) have;
+                    }
+                    ggml_backend_tensor_get_async(backend_embd, t_embd, embd.data, 0, n_read*n_embd_out*sizeof(float));
                 } break;
             case LLAMA_POOLING_TYPE_MEAN:
             case LLAMA_POOLING_TYPE_CLS:
