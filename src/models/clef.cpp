@@ -194,9 +194,16 @@ public:
     }
 
     void set_input(const llama_ubatch * ubatch) override {
-        // a batch of embeddings has no token ids, and no usable spans
-        const std::vector<llama_token> no_tokens(ubatch->token ? 0 : n_tokens, 0);
-        ggml_backend_tensor_set(tokens, ubatch->token ? ubatch->token : no_tokens.data(), 0, n_tokens * sizeof(llama_token));
+        // The token tensor is sized from the ubatch `build()` saw, which is not the ubatch being set: the reserve pass
+        // builds this graph at 4 and at 512 tokens, and a run whose length differs wrote past the tensor and aborted on
+        // "tensor read out of bounds" (ggml-backend.cpp:424). Copy what there is and zero-pad the rest, which is what
+        // the embeddings branch below already does.
+        std::vector<llama_token> tok_data(n_tokens, 0);
+        if (ubatch->token) {
+            const size_t n_write = std::min<size_t>(n_tokens, ubatch->n_tokens);
+            std::copy(ubatch->token, ubatch->token + n_write, tok_data.begin());
+        }
+        ggml_backend_tensor_set(tokens, tok_data.data(), 0, n_tokens * sizeof(llama_token));
 
         const auto spans = clef_get_spans(*ubatch);
         GGML_ASSERT(spans.questions.size() == n_questions && spans.options.size() == n_options);
