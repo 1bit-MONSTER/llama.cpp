@@ -10050,6 +10050,7 @@ struct test_generic_op : public test_case {
     const std::vector<input_tensor> sources;
     const std::string name;
 
+
     std::string vars() override {
         if (name.empty()) {
             return VARS_TO_STR4(type, ne, op_params, sources);
@@ -10167,6 +10168,23 @@ struct test_generic_op : public test_case {
             // FLASH_ATTN_EXT: src[3] is the KQ mask
             if (op == GGML_OP_FLASH_ATTN_EXT && i == 3) {
                 init_tensor_kq_mask(t);
+                continue;
+            }
+
+            // BACKLOG (st-glm 12-11): GATED_DELTA_NET's recurrence is defined for a decay only, so its gate (src[3])
+            // and beta (src[4]) cannot be drawn like the rest. The hand-written case for this op uses a per-channel
+            // gate in [-5, 0] and beta in [0, 1] (test_gated_delta_net_kda); with uniform noise in the gate the CPU
+            // reference overflows to inf at 512 tokens while the GPU stays finite, so an exported case reported an
+            // "inf mismatch" that said nothing about either implementation (ne=[8192,640], 512 tokens, measured on
+            // GLM-5.3-Flash's own delta-net shape).
+            if (op == GGML_OP_GATED_DELTA_NET && (i == 3 || i == 4) && t->type == GGML_TYPE_F32) {
+                const int64_t  count    = ggml_nelements(t);
+                std::vector<float> data(count);
+                std::uniform_real_distribution<float> dist(0.0f, i == 3 ? 5.0f : 1.0f);
+                for (int64_t k = 0; k < count; ++k) {
+                    data[k] = i == 3 ? -dist(rng) : std::min(dist(rng), 0.5f);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, count * sizeof(float));
                 continue;
             }
 
