@@ -29,6 +29,7 @@
 #ifndef _WIN32
 #include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -53,7 +54,7 @@ static bool arch_matches(const std::string & filter, llm_arch arch) {
 
 #ifndef _WIN32
 // run each matching architecture in a child; returns how many failed, and counts the ones that died on a signal
-static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size_t * n_crashed) {
+static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size_t * n_crashed, size_t * n_skipped) {
     size_t n_failed = 0;
     for (const llm_arch & arch : llama_arch_all()) {
         if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch)) {
@@ -70,8 +71,17 @@ static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size
         common_log_flush(common_log_main());
         fflush(stdout);
         fflush(stderr);
+        // the child's stderr goes to a file so the parent can tell *why* a row failed: a backend that has no dispatch
+        // registry for this device is a known fleet state and a skip, everything else stays a failure (engine#4083).
+        const std::string err_path = test_tmp_dir() + "/test-llama-archs-stderr-" + std::to_string((long) getpid());
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_addopen(&fa, 2, err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         pid_t pid = 0;
-        if (posix_spawn(&pid, argv[0], nullptr, nullptr, argv.data(), environ) != 0) {
+        const int spawn_rc = posix_spawn(&pid, argv[0], &fa, nullptr, argv.data(), environ);
+        posix_spawn_file_actions_destroy(&fa);
+        if (spawn_rc != 0) {
+            unlink(err_path.c_str());
             throw std::runtime_error(std::string("cannot start a child for ") + llama_arch_name(arch));
         }
         int status = 0;
@@ -81,6 +91,19 @@ static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size
                 // any other error (ECHILD, a bad pid) would spin here forever, and a status left at 0 reads as a pass
                 waited = false;
                 break;
+            }
+        }
+        std::string child_err;
+        {
+            std::ifstream f(err_path);
+            std::string line;
+            while (std::getline(f, line)) {
+                child_err += line;
+                child_err += '\n';
+            }
+            unlink(err_path.c_str());
+            if (!child_err.empty()) {
+                LOG_ERR("%s", child_err.c_str());  // same surface as before, now ordered after the row marker
             }
         }
         (*n_run)++;
@@ -105,7 +128,14 @@ static size_t run_isolated(const std::string & arch_filter, size_t * n_run, size
             (*n_crashed)++;
             n_failed++;
         } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            n_failed++;
+            // the one skip the fleet asked for (engine#4083): a backend with no dispatch registry for this device is a
+            // known state, so it is counted and printed as a skip -- on this exact message only, never as a pass
+            if (child_err.find("no HRX dispatch registry for target ") != std::string::npos) {
+                LOG(" SKIPPED (no dispatch registry for this device): %s\n", llama_arch_name(arch));
+                (*n_skipped)++;
+            } else {
+                n_failed++;
+            }
         }
     }
     return n_failed;
@@ -1400,10 +1430,11 @@ static bool arch_supported(const llm_arch arch) {
 static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir) {
 #ifndef _WIN32
     if (!g_child && !g_inline) {
-        size_t n_run = 0, n_crashed = 0;
-        const size_t n_bad = run_isolated(arch_filter, &n_run, &n_crashed);
+        size_t n_run = 0, n_crashed = 0, n_skipped = 0;
+        const size_t n_bad = run_isolated(arch_filter, &n_run, &n_crashed, &n_skipped);
         if (n_bad != 0) {
-            LOG_ERR("%s: %zu of %zu architecture(s) failed (%zu crashed)\n", __func__, n_bad, n_run, n_crashed);
+            LOG_ERR("%s: %zu of %zu architecture(s) failed (%zu crashed), %zu skipped (no dispatch registry for the target device)\n",
+                    __func__, n_bad, n_run, n_crashed, n_skipped);
         }
         return n_bad == 0 ? 0 : 1;
     }
@@ -1594,12 +1625,16 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     }
 #ifndef _WIN32
     if (!g_child && !g_inline) {
-        size_t n_run = 0, n_crashed = 0;
-        const size_t n_bad = run_isolated(arch_filter, &n_run, &n_crashed);
-        if (n_bad == 0) {
+        size_t n_run = 0, n_crashed = 0, n_skipped = 0;
+        const size_t n_bad = run_isolated(arch_filter, &n_run, &n_crashed, &n_skipped);
+        if (n_bad == 0 && n_skipped > 0) {
+            LOG("Summary: %zu architecture(s) run in their own processes, %zu skipped (no dispatch registry for the target device), %zu passed\n",
+                n_run, n_skipped, n_run - n_skipped);
+        } else if (n_bad == 0) {
             LOG("Summary: all %zu architecture(s) passed, each in its own process\n", n_run);
         } else {
-            LOG("Summary: %zu architecture(s) run, %zu failed (%zu crashed)\n", n_run, n_bad, n_crashed);
+            LOG("Summary: %zu architecture(s) run, %zu failed (%zu crashed), %zu skipped (no dispatch registry for the target device)\n",
+                n_run, n_bad, n_crashed, n_skipped);
         }
         llama_log_set(ud.log_old.callback, ud.log_old.user_data);
         return n_bad == 0 ? 0 : 1;
