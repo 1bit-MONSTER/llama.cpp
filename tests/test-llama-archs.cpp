@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <random>
 #include <regex>
 #include <stdexcept>
@@ -1416,6 +1417,10 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
 
         int verbosity;
 
+        // set by the log callback when the backend says it has no dispatch registry for the device, so a row that
+        // cannot run on this device is reported as a skip with a reason instead of as a failure (engine#4083)
+        std::string no_registry;
+
         user_data_t(int verbosity) : verbosity(verbosity) {
             llama_log_get(&log_old.callback, &log_old.user_data);
         }
@@ -1423,7 +1428,16 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
     user_data_t ud(verbosity);
 
     llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
-        const user_data_t * ud = (const user_data_t *) user_data;
+        user_data_t * ud = (user_data_t *) user_data;
+        // record the target name before the verbosity filter, so the reason survives even at a quiet verbosity
+        if (const char * p = strstr(text, "no HRX dispatch registry for target ")) {
+            p += strlen("no HRX dispatch registry for target ");
+            std::string target(p);
+            if (const size_t end = target.find_first_of(" \t\r\n\033"); end != std::string::npos) {
+                target.resize(end);
+            }
+            ud->no_registry = target;
+        }
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
             ud->log_old.callback(level, text, ud->log_old.user_data);
@@ -1488,6 +1502,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
         int verbosity;
 
+        // set by the log callback when the backend says it has no dispatch registry for the device, so a row that
+        // cannot run on this device is reported as a skip with a reason instead of as a failure (engine#4083)
+        std::string no_registry;
+
         user_data_t(int verbosity) : verbosity(verbosity) {
             llama_log_get(&log_old.callback, &log_old.user_data);
         }
@@ -1495,7 +1513,16 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     user_data_t ud(verbosity);
 
     llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
-        const user_data_t * ud = (const user_data_t *) user_data;
+        user_data_t * ud = (user_data_t *) user_data;
+        // record the target name before the verbosity filter, so the reason survives even at a quiet verbosity
+        if (const char * p = strstr(text, "no HRX dispatch registry for target ")) {
+            p += strlen("no HRX dispatch registry for target ");
+            std::string target(p);
+            if (const size_t end = target.find_first_of(" \t\r\n\033"); end != std::string::npos) {
+                target.resize(end);
+            }
+            ud->no_registry = target;
+        }
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
             ud->log_old.callback(level, text, ud->log_old.user_data);
@@ -1579,6 +1606,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     bool all_ok = true;
     size_t n_tests = 0;
     size_t n_failed = 0;
+    size_t n_skipped_registry = 0;
+    std::map<std::string, size_t> skipped_registry_per_arch;
+    // devices the HRX dispatch registry does not serve (per target arch, e.g. gfx1201). Marked on the first row that
+    // reports it, because the tensor-split configs then abort in the scheduler instead of returning an error.
+    std::vector<ggml_backend_dev_t> unserved_devs;
+    std::string unserved_target;
+    std::string unserved_first_arch; // the arch whose own row reported it: the rest are inferred from that
     common_log_flush(common_log_main());
     if (!g_child) {
         LOG(template_header.c_str(), "Model arch.", "Device", "Config", "NMSE vs. CPU", "Roundtrip", "Mixed batch");
@@ -1640,6 +1674,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 }
                 const llama_model_tensor_buft_override * overrides = dc.host_experts ? host_experts_overrides : nullptr;
 
+                ud.no_registry.clear();
+
                 // print test config first; should anything fail during model loading or inference, at least we know which test case caused it
                 LOG(template_row_cfg.c_str(), llama_arch_name(arch), dc.label.c_str(), config_name.c_str());
                 fflush(stdout);
@@ -1655,7 +1691,24 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty());
                 bool test_executed = false;
                 bool test_ok = true;
+                bool registry_skip = false;
                 if (!skip) {
+                    for (ggml_backend_dev_t dev : dc.devs) {
+                        if (std::find(unserved_devs.begin(), unserved_devs.end(), dev) == unserved_devs.end()) {
+                            continue;
+                        }
+                        // the device cannot run this arch at all, so the config is a skip with a reason rather than a
+                        // failure - printed and counted per arch so a device-wide hole stays visible (engine#4083)
+                        skip = true;
+                        registry_skip = true;
+                        n_skipped_registry++;
+                        skipped_registry_per_arch[llama_arch_name(arch)]++;
+                        LOG("\n%s: skipped, no HRX dispatch registry for target %s (device-wide, first seen on %s; config %s)\n",
+                            llama_arch_name(arch), unserved_target.c_str(), unserved_first_arch.c_str(), dc.label.c_str());
+                        break;
+                    }
+                }
+                if (!skip) try {
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
@@ -1749,6 +1802,30 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         fclose(file);
                         std::filesystem::remove(path);
                     }
+                } catch (const std::runtime_error & err) {
+                    if (ud.no_registry.empty()) {
+                        throw; // an ordinary failure - only the missing-registry case is a skip
+                    }
+                    // this device is not served by the HRX dispatch registry, so the row cannot run on it at all. Count it
+                    // as a skip and print the reason per arch: a device-wide hole must not hide behind the word "skip"
+                    // (engine#4083). Nothing else was checked for this row, so it must not count as executed.
+                    test_executed = false;
+                    test_ok = true;
+                    registry_skip = true;
+                    unserved_target     = ud.no_registry;
+                    if (unserved_first_arch.empty()) {
+                        unserved_first_arch = llama_arch_name(arch);
+                    }
+                    for (ggml_backend_dev_t dev : dc.devs) {
+                        unserved_devs.push_back(dev);
+                    }
+                    n_skipped_registry++;
+                    skipped_registry_per_arch[llama_arch_name(arch)]++;
+                    status_nmse      = "\033[1;33mSKIP\033[0m";
+                    status_roundtrip = "\033[1;33mSKIP\033[0m";
+                    status_mixed     = "\033[1;33mSKIP\033[0m";
+                    LOG("\n%s: skipped, no HRX dispatch registry for target %s (this row reported it)\n",
+                        llama_arch_name(arch), ud.no_registry.c_str());
                 }
 
                 if (test_executed) {
@@ -1773,6 +1850,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         LOG("Summary: all %zu test(s) passed\n", n_tests);
     } else {
         LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+    if (n_skipped_registry != 0) {
+        LOG("Summary: %zu test(s) skipped, the device is not served by the HRX dispatch registry:", n_skipped_registry);
+        for (const auto & [ name, n ] : skipped_registry_per_arch) {
+            LOG(" %s x%zu", name.c_str(), n);
+        }
+        LOG("\n");
     }
 
     llama_log_set(ud.log_old.callback, ud.log_old.user_data);
