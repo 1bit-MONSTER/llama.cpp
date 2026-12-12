@@ -1352,6 +1352,63 @@ static void run_unary_f32_long_span_cpu_reference_case(bool scale) {
     ggml_backend_free(hrx_backend);
 }
 
+// DeepSeek-V4's dsv4_append_zero_row (src/models/deepseek4.cpp) builds VIEW(row 0) -> scale_bias(0, -INF) -> RESHAPE.
+// HRX claimed that SCALE (device_supports_op) but every scale matcher declined a non-finite bias, so a split holding it
+// failed at compute with "unsupported HRX node ... SCALE". The CPU computes x*0 + -INF = -INF for finite x; HRX must
+// schedule the subgraph and give the same values. bias 0 (the kv_state arm) is the control.
+static void run_scale_bias_view_row_cpu_reference_case(float bias) {
+    constexpr int64_t ne0 = 1024, ne1 = 4;
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr && hrx_ctx != nullptr);
+    auto build = [&](ggml_context * ctx, ggml_tensor ** x) {
+        *x                = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+        ggml_tensor * row = ggml_view_1d(ctx, *x, ne0, 0);
+        row               = ggml_scale_bias(ctx, row, 0.0f, bias);
+        return ggml_reshape_2d(ctx, row, ne0, 1);
+    };
+    ggml_tensor * cpu_x      = nullptr;
+    ggml_tensor * hrx_x      = nullptr;
+    ggml_tensor * cpu_output = build(cpu_ctx, &cpu_x);
+    ggml_tensor * hrx_output = build(hrx_ctx, &hrx_x);
+    REQUIRE(ggml_backend_supports_op(hrx_backend, hrx_output->src[0]));
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_output);
+    ggml_build_forward_expand(hrx_graph, hrx_output);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { "loom_libs:ggml_scale_bias_f32" });
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr && hrx_buffer != nullptr);
+    {
+        const std::vector<float> x = make_pattern_f32(static_cast<size_t>(ggml_nelements(hrx_x)), 5, 0.125f);
+        set_tensor_pair_bytes(cpu_backend, cpu_x, hrx_backend, hrx_x, x.data(), x.size() * sizeof(float));
+    }
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    const std::vector<float> want = get_f32_tensor(cpu_backend, cpu_output);
+    const std::vector<float> got  = get_f32_tensor(hrx_backend, hrx_output);
+    REQUIRE(want.size() == static_cast<size_t>(ne0) && got.size() == want.size());
+    for (size_t i = 0; i < want.size(); ++i) {
+        // by value, not bits: for bias 0 the CPU keeps the sign of x*0 (-0.0 for a negative x) and HRX adds +0.0
+        REQUIRE(want[i] == bias && got[i] == want[i]);
+    }
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
 static void run_rmsnorm_binary_add_cpu_reference_case() {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
@@ -8175,6 +8232,10 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_qwen_add_span_cap_placement_case(); });
     add(suite, "elementwise_span_cap_placement",
         [=] { run_elementwise_span_cap_placement_case(); });
+    add(suite, "scale_bias_view_row_zero_cpu_reference",
+        [=] { run_scale_bias_view_row_cpu_reference_case(0.0f); });
+    add(suite, "scale_bias_view_row_neg_inf_cpu_reference",
+        [=] { run_scale_bias_view_row_cpu_reference_case(-INFINITY); });
     if (std::getenv("HRX_OPS_LONG") != nullptr) {   // ~6.6 GB each: opt-in, absent (not a silent pass) without it
         add(suite, "scale_f32_long_span_cpu_reference",
             [=] { run_unary_f32_long_span_cpu_reference_case(true); });
