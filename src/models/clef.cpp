@@ -668,5 +668,11 @@ ggml_tensor * llama_clef_head::build(const llm_graph_context & ctx, ggml_tensor 
 
     ggml_tensor * joint = ggml_add(ctx0, ggml_mul(ctx0, cosine, scale(1)), residual);
 
-    return ggml_add(ctx0, ggml_mul(ctx0, prior, scale(0)), ggml_mul(ctx0, joint, scale(2)));
+    ggml_tensor * scores = ggml_add(ctx0, ggml_mul(ctx0, prior, scale(0)), ggml_mul(ctx0, joint, scale(2)));
+
+    // `status` is 0.0, or NaN when the decision spans are invalid; adding it is what *makes* it invalid, and the
+    // field's own comment says so ("added to the scores"). Without this edge nothing consumes the tensor, the
+    // scheduler never allocates it, and the write in set_input aborted at graph reserve -- the fault that survived
+    // a spec-conforming checkpoint, the lexical fix and the deepstack bisect (engine#3866 review).
+    return ggml_add(ctx0, scores, inp->status);
 }
