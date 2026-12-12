@@ -558,7 +558,19 @@ ggml_tensor * llama_clef_head::build(const llm_graph_context & ctx, ggml_tensor 
     inp->option_question = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_options);
     inp->option_mask     = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_options, n_questions);
     inp->status          = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
-    for (ggml_tensor * t : { inp->tokens, inp->pool_q, inp->pool_o, inp->question_type, inp->option_question, inp->option_mask, inp->status }) {
+    // Named, so a scheduler that fails to allocate one says WHICH: an unnamed tensor in a "tensor buffer not set" abort
+    // is the difference between a one-line diagnosis and four experiments (engine#3866 review).
+    const std::pair<const char *, ggml_tensor *> decision_inputs[] = {
+        { "decision_tokens",          inp->tokens },
+        { "decision_pool_q",          inp->pool_q },
+        { "decision_pool_o",          inp->pool_o },
+        { "decision_question_type",   inp->question_type },
+        { "decision_option_question", inp->option_question },
+        { "decision_option_mask",     inp->option_mask },
+        { "decision_status",          inp->status },
+    };
+    for (const auto & [name, t] : decision_inputs) {
+        ggml_set_name(t, name);
         ggml_set_input(t);
     }
 
