@@ -652,7 +652,12 @@ void llm_graph_input_attn_k_dsa::set_input(const llama_ubatch * ubatch) {
 
     mctx->get_lid()->set_input_k_idxs(self_k_idxs_lid, ubatch);
 
-    mctx->get_lid()->set_input_kq_mask(self_kq_mask_lid, ubatch, cparams.causal_attn);
+    // the same "leave unallocated" case applies to the indexer's own mask: set_input_kq_mask asserts that the tensor
+    // has a host buffer (llama-kv-cache.cpp), and ggml_backend_buffer_is_host() aborts on a null one, so an arch whose
+    // graph drops this mask crashed instead of reporting (hy_v4_flash on HRX0, engine#4083)
+    if (self_kq_mask_lid->buffer) {
+        mctx->get_lid()->set_input_kq_mask(self_kq_mask_lid, ubatch, cparams.causal_attn);
+    }
 
     // left unallocated when the indexer does not use the rotation
     if (self_k_rot_lid && self_k_rot_lid->buffer) {
