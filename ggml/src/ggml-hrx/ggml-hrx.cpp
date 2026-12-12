@@ -947,17 +947,20 @@ static void placement_observer(ggml_backend_sched_t sched, ggml_cgraph * graph, 
         // printed -- so the hardware gate's placement row could only compare the raw off-HRX count and failed on a placement
         // this code documents as correct. With the two counts beside the total, the row decides on `unexplained` and a reader
         // of the log can see why: e.g. "2 off HRX (GET_ROWS x 2), 2 by design, 0 unexplained, 2 graph splits".
-        GGML_LOG_INFO("%s: placement: %d nodes, %" PRId64 " off HRX (%s), %" PRId64 " by design, %" PRId64
-                      " unexplained, %d graph splits, %" PRId64 " inactive-branch node(s) not counted (%s)\n", __func__,
-                      graph->n_nodes, off_nodes, off_detail.c_str(), off_by_design, off_nodes - off_by_design,
-                      ggml_backend_sched_get_n_splits(sched), off_inactive, inactive_detail.c_str());
+        // ERROR, not INFO: GGML_HRX_REPORT>=1 (or GGML_SCHED_DEBUG) is an operator's explicit request, and `llama-bench` without -v installs a log callback that keeps
+        // ERROR only (llama-bench.cpp llama_null_log_callback), so an INFO line here was silently dropped (BACKLOG, st-glm 12-12;
+        // the same fix #625 made for the host-weight trace).
+        GGML_LOG_ERROR("%s: placement: %d nodes, %" PRId64 " off HRX (%s), %" PRId64 " by design, %" PRId64
+                       " unexplained, %d graph splits, %" PRId64 " inactive-branch node(s) not counted (%s)\n", __func__,
+                       graph->n_nodes, off_nodes, off_detail.c_str(), off_by_design, off_nodes - off_by_design,
+                       ggml_backend_sched_get_n_splits(sched), off_inactive, inactive_detail.c_str());
     } else if (off_nodes > 0 && !placement_fallback_quiet() && !fallback_reported.exchange(true)) {
         // engine #991: a model whose hidden size is not a multiple of 256 loses its dense matmuls to the CPU by design, and
         // until this line existed the only way to know was GGML_HRX_STRICT=1. Say it once, at load, with the reason.
         // WARN, not INFO: losing nodes to the CPU is a degraded placement state, the same class as the residency guardrail,
-        // so it should survive a front-end that keeps warnings and drops info. Note that llama-bench without -v nulls the log
-        // callback entirely (llama_log_set -> ggml_log_set), so no ggml line of any severity reaches the terminal there;
-        // llama-server/llama-cli print it as usual, and llama-bench prints it with -v.
+        // so it should survive a front-end that keeps warnings and drops info. Note that llama-bench without -v replaces the
+        // log callback (llama_log_set -> ggml_log_set) with one that prints ERROR only, so this WARN does not reach the terminal
+        // there; llama-server/llama-cli print it as usual, and llama-bench prints it with -v.
         std::string reason;
         if (off_unaligned_matmuls > 0) {
             reason = " - " + std::to_string(unaligned_input_size) + " is not a multiple of 256, so " +
@@ -987,11 +990,14 @@ static void backend_free(ggml_backend_t backend) {
     if (environment_flag_enabled("GGML_HRX_LOG_WEIGHT_STATS")) {
         const ggml::hrx::HostWeightCacheStats weights = context->host_weights.stats();
         const ggml::hrx::HostTransferStats transfers = context->host_transfers.stats();
-        GGML_LOG_INFO("ggml_hrx: weight_stats materializations=%" PRIu64 " reused=%" PRIu64
-                      " uploaded_bytes=%zu live_allocations=%zu live_bytes=%zu"
-                      " host_uploads=%" PRIu64 " host_upload_bytes=%zu\n",
-                      weights.misses, weights.hits, weights.materialized_bytes, weights.allocation_count,
-                      weights.resident_bytes, transfers.uploads, transfers.upload_bytes);
+        // ERROR, not INFO: GGML_HRX_LOG_WEIGHT_STATS is an operator's explicit request, and `llama-bench` without -v installs a log callback that keeps
+        // ERROR only (llama-bench.cpp llama_null_log_callback), so an INFO line here was silently dropped (BACKLOG, st-glm 12-12;
+        // the same fix #625 made for the host-weight trace).
+        GGML_LOG_ERROR("ggml_hrx: weight_stats materializations=%" PRIu64 " reused=%" PRIu64
+                       " uploaded_bytes=%zu live_allocations=%zu live_bytes=%zu"
+                       " host_uploads=%" PRIu64 " host_upload_bytes=%zu\n",
+                       weights.misses, weights.hits, weights.materialized_bytes, weights.allocation_count,
+                       weights.resident_bytes, transfers.uploads, transfers.upload_bytes);
     }
     context->prepared_programs.clear();
     context->graph_programs.clear();
@@ -2156,8 +2162,11 @@ static std::unique_ptr<ggml_backend_hrx_reg_context> create_registry_context() {
     auto         context = std::make_unique<ggml_backend_hrx_reg_context>();
     // engine#3590: no GPU device was asked for, so do not open /dev/kfd. HRX stays registered with zero devices.
     if (environment_flag_enabled("GGML_HRX_DISABLE")) {
-        GGML_LOG_INFO("ggml_hrx: GGML_HRX_DISABLE is set (no GPU device requested): the HRX runtime is not "
-                      "initialised and /dev/kfd is not opened (engine#3590)\n");
+        // ERROR, not INFO: GGML_HRX_DISABLE is an operator's explicit request, and `llama-bench` without -v installs a log callback that keeps
+        // ERROR only (llama-bench.cpp llama_null_log_callback), so an INFO line here was silently dropped (BACKLOG, st-glm 12-12;
+        // the same fix #625 made for the host-weight trace).
+        GGML_LOG_ERROR("ggml_hrx: GGML_HRX_DISABLE is set (no GPU device requested): the HRX runtime is not "
+                       "initialised and /dev/kfd is not opened (engine#3590)\n");
         return context;
     }
     // Owned groups (hrx-system 5fbb30ba84): the runtime, its device group and the queues/streams under them replace the
@@ -2231,7 +2240,10 @@ static std::unique_ptr<ggml_backend_hrx_reg_context> create_registry_context() {
         device_ctx->name                     = "HRX" + std::to_string(i);
         device_ctx->use_direct_host_bindings = environment_flag_enabled("GGML_HRX_USE_UNIFIED_MEMORY");
         if (device_ctx->use_direct_host_bindings) {
-            GGML_LOG_INFO("ggml_hrx: direct coherent host bindings enabled by GGML_HRX_USE_UNIFIED_MEMORY\n");
+            // ERROR, not INFO: GGML_HRX_USE_UNIFIED_MEMORY is an operator's explicit request, and `llama-bench` without -v installs a log callback that keeps
+            // ERROR only (llama-bench.cpp llama_null_log_callback), so an INFO line here was silently dropped (BACKLOG, st-glm 12-12;
+            // the same fix #625 made for the host-weight trace).
+            GGML_LOG_ERROR("ggml_hrx: direct coherent host bindings enabled by GGML_HRX_USE_UNIFIED_MEMORY\n");
         }
         // The queue the streams are created on. Family 0 is the device's compute family (dispatch + transfer + host
         // call + atomic roles), and ordinal 0 of it is the provisioned queue libhrx's device->dispatch_queue used to

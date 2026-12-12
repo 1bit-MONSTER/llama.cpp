@@ -1293,12 +1293,15 @@ static Status rebind_prepared_host_weights(const CommandProgramExecutionContext 
     if (const char * trace = std::getenv("GGML_HRX_HOST_WEIGHT_TRACE")) {
         if (std::atoi(trace) != 0) {
             const HostWeightCacheStats stats = context.host_weights->stats();
-            GGML_LOG_INFO("hrx host weights: refilled=%zu of %zu | hit=%llu miss=%llu evict=%llu resident=%.1f MiB "
-                          "allocs=%zu limit=%.1f MiB\n",
-                          refilled, prepared.resident_host_weights.size(), (unsigned long long) stats.hits,
-                          (unsigned long long) stats.misses, (unsigned long long) stats.evictions,
-                          stats.resident_bytes / (1024.0 * 1024.0), stats.allocation_count,
-                          HostWeightCache::residency_limit() / (1024.0 * 1024.0));
+            // ERROR, not INFO: GGML_HRX_HOST_WEIGHT_TRACE is an operator's explicit request, and `llama-bench` without -v installs a log callback that keeps
+            // ERROR only (llama-bench.cpp llama_null_log_callback), so an INFO line here was silently dropped (BACKLOG, st-glm 12-12;
+            // the same fix #625 made for the host-weight trace).
+            GGML_LOG_ERROR("hrx host weights: refilled=%zu of %zu | hit=%llu miss=%llu evict=%llu resident=%.1f MiB "
+                           "allocs=%zu limit=%.1f MiB\n",
+                           refilled, prepared.resident_host_weights.size(), (unsigned long long) stats.hits,
+                           (unsigned long long) stats.misses, (unsigned long long) stats.evictions,
+                           stats.resident_bytes / (1024.0 * 1024.0), stats.allocation_count,
+                           HostWeightCache::residency_limit() / (1024.0 * 1024.0));
         }
     }
     return status;
