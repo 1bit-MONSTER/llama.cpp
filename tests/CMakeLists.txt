@@ -638,7 +638,11 @@ target_include_directories(test-ple-sidecar PRIVATE ../src ../vendor)
 target_link_libraries(test-ple-sidecar PRIVATE llama vendor::hash)
 add_test(NAME test-ple-sidecar COMMAND test-ple-sidecar)
 
-if (TARGET ggml-hrx)
+# Everything under this guard LINKS the HRX backend. With GGML_BACKEND_DL=ON `ggml-hrx` is a MODULE_LIBRARY (a
+# backend that is loaded, not linked) and CMake refuses to link a module into another target -- 22 test targets, the
+# first at the line the reviewer measured. So the HRX test block exists only when the backend is a normal library,
+# the same rule as the `ggml-hrx-analyze-graph` tool guard in ggml/src/ggml-hrx/CMakeLists.txt.
+if (TARGET ggml-hrx AND NOT GGML_BACKEND_DL)
     # engine#2774: every "<corpus>:<kernel>" literal hrx-ops-test.cpp expects must be one a GGML_HRX_KERNEL_REF
     # registers, and the old suppression table must not come back. From the source: no GPU, no build, ~1 s.
     find_package(Python3 COMPONENTS Interpreter QUIET)
