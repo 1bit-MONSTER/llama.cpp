@@ -12,6 +12,7 @@
 #include "ggml-cpu.h"
 
 #include <cstdio>
+#include <cstdlib>
 
 #if defined(_WIN32)
 int main() {
@@ -36,7 +37,6 @@ static void child_read_past_the_end() {
     ggml_backend_tensor_get_async(backend, t, data, ggml_nbytes(t) - 2, 8);   // 2 bytes past the end
     _exit(0);   // the parent fails the test if the child gets here
 }
-#endif
 
 int main() {
     fflush(stdout);
@@ -88,3 +88,5 @@ int main() {
     std::printf("test-backend-tensor-get-abort: %s\n", failed == 0 ? "ok" : "FAILED");
     return failed == 0 ? 0 : 1;
 }
+#endif   // !_WIN32 -- after main(), not before: a stub main() and the real one in the same TU is a redefinition on
+         // Windows, and the real one calls pipe/fork/waitpid (cl-review on #628, measured with g++ -fsyntax-only -D_WIN32)
