@@ -61,8 +61,11 @@ static bool match_scale_bias_f32_dispatch(const DispatchMatchContext & context, 
     const ScaleParams * params = op_params_as<ScaleParams>(node->params);
     const Value *       input  = graph_value(context.graph, node->inputs[0]);
     const Value *       output = graph_value(context.graph, node->output);
+    // an infinite bias is taken: the kernel computes x*scale + bias as the CPU does, and the config parser reads
+    // "-inf"/"inf" (strtod). DeepSeek-V4's dsv4_append_zero_row is scale_bias(0, -INF); declining it left HRX
+    // claiming a SCALE no matcher would schedule (test-hrx-ops scale_bias_view_row_neg_inf_cpu_reference)
     if (params == nullptr || input == nullptr || output == nullptr || !std::isfinite(params->scale) ||
-        !std::isfinite(params->bias) || input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 ||
+        std::isnan(params->bias) || input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 ||
         !input->contiguous || !output->contiguous || !same_shape(*input, *output) ||
         !scale_storage_is_safe(*input, *output) || output->element_count <= 0 ||
         static_cast<uint64_t>(output->element_count) > ggml::hrx::kElementwiseF32MaxElements) {   // engine#3521
