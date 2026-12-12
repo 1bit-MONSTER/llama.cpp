@@ -2245,7 +2245,7 @@ static void llama_null_log_callback(enum ggml_log_level level, const char * text
     // hypotheses before it was found (BACKLOG, st-glm: "silences every GGML_LOG from HRX"). Errors and warnings
     // are diagnoses, not noise, so they stay; INFO and DEBUG are dropped exactly as before. GGML_LOG_LEVEL_CONT
     // continues the line before it, so it is printed only when that line was.
-    static bool keep_continuation = false;
+    static thread_local bool keep_continuation = false;   // a CONT belongs to the same thread's previous line
     if (level == GGML_LOG_LEVEL_CONT) {
         if (keep_continuation) {
             fprintf(stderr, "%s", text);
