@@ -10694,11 +10694,14 @@ static bool hip_tensor_claim_test_predicate(const ggml_tensor * op) {
 }
 
 // The standalone answer must be no for this gather, and the reason has to survive unrelated changes: the refusal is
-// the IDS DTYPE, not the token count. It used to be the count one token above kUbatchMaxTokens, but #649 removed that
-// ceiling -- the plain get_rows_f32 dispatch now runs ANY count as token chunks of at most 2048 -- so a count above the
-// old bound is claimed and the assertion below went red on the trunk (BACKLOG 12-13, measured red at `0861d64e6`,
-// green at its parent `70690023f`). `match_get_rows_f32` requires `ids->type == GGML_TYPE_I32`, which nothing about
-// chunking changes, so I64 is a refusal that stays a refusal.
+// the WEIGHT'S PACKING, not the token count. It used to be the count one token above kUbatchMaxTokens, but #649 removed
+// that ceiling -- the plain get_rows_f32 dispatch now runs ANY count as token chunks of at most 2048 -- so a count above
+// the old bound is claimed and the assertion below went red on the trunk (BACKLOG 12-13, measured red at `0861d64e6`,
+// green at its parent `70690023f`). `get_rows_contiguous_form_supported` requires `src_contiguous`, which a padded row
+// stride makes false whatever the count or the chunking policy is.
+//
+// (The other suggestion on that line, an ids dtype the matcher rejects, cannot be used: `ggml_get_rows` itself requires
+// I32 ids and aborts in construction -- measured, rc 134 inside ggml_get_rows, before this test runs.)
 static constexpr int64_t kHipClaimTokens = ggml::hrx::kUbatchMaxTokens + 1;
 
 static void run_hip_tensor_claim_checks() {
@@ -10712,12 +10715,21 @@ static void run_hip_tensor_claim_checks() {
     REQUIRE(ctx != nullptr);
 
     // a NON-PACKED weight view: `get_rows_contiguous_form_supported` refuses it whatever the token count is, which is
-    // the durable refusal this arm needs (#649 made a count above the old ceiling claimable). I64 ids cannot be used -
-    // `ggml_get_rows` itself requires I32 and aborts in construction, measured.
-    const size_t  nb_row = 128 * sizeof(ggml_fp16_t) + sizeof(ggml_fp16_t);   // one f16 of padding per row
-    ggml_tensor * backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, kHipClaimTokens + 1);
+    // the durable refusal this arm needs (#649 made a count above the old ceiling claimable).
+    //
+    // The backing is sized from the STRIDE, not from the row count: a strided view of N rows needs
+    // nb_row*(N-1) + one row of bytes, so a backing with N+1 rows is ~130 KB short at this size and the view reads
+    // past it (review on #651 -- it passed before the fix only because the tail happened to be mapped).
+    const size_t  row_bytes = 128 * sizeof(ggml_fp16_t);
+    const size_t  nb_row = row_bytes + sizeof(ggml_fp16_t);   // one f16 of padding per row
+    const size_t  backing_bytes = nb_row * size_t(kHipClaimTokens - 1) + row_bytes;
+    const int64_t backing_rows = int64_t((backing_bytes + row_bytes - 1) / row_bytes);
+    ggml_tensor * backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, backing_rows);
     ggml_tensor * cache = ggml_view_2d(ctx, backing, 128, kHipClaimTokens, nb_row, 0);
     REQUIRE(cache != nullptr);
+    // the invariant the review computed by hand, as an assertion: the view's span (which includes the padding) must
+    // fit inside the backing. ggml_view_2d does not check it.
+    REQUIRE(ggml_nbytes(cache) <= ggml_nbytes(backing));
     ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kHipClaimTokens);
     ggml_tensor * named = ggml_get_rows(ctx, cache, cells);
     ggml_tensor * other = ggml_get_rows(ctx, cache, cells);
@@ -10752,18 +10764,18 @@ static void run_hip_tensor_claim_checks() {
         gp.no_alloc         = true;
         ggml_context * gctx = ggml_init(gp);
         REQUIRE(gctx != nullptr);
-        ggml_tensor * gbacking = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, 128, kHipClaimTokens + 1);
+        ggml_tensor * gbacking = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, 128, backing_rows);
         ggml_tensor * gcache   = ggml_view_2d(gctx, gbacking, 128, kHipClaimTokens, nb_row, 0);
         REQUIRE(gcache != nullptr);
         ggml_tensor * gcells = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, kHipClaimTokens);
         ggml_backend_buffer_t inputs = ggml_backend_alloc_ctx_tensors(gctx, backend);
         REQUIRE(inputs != nullptr);
-        std::vector<ggml_fp16_t> hv((size_t) ggml_nelements(gcache), ggml_fp32_to_fp16(1.0f));
+        std::vector<ggml_fp16_t> hv((size_t) ggml_nelements(gbacking), ggml_fp32_to_fp16(1.0f));   // the backing's size: the view is strided, its span is larger than nelements
         std::vector<int32_t>     iv((size_t) ggml_nelements(gcells));
         for (size_t i = 0; i < iv.size(); ++i) {
             iv[i] = (int32_t) i;
         }
-        ggml_backend_tensor_set(gbacking, hv.data(), 0, ggml_nbytes(gbacking));
+        ggml_backend_tensor_set(gbacking, hv.data(), 0, ggml_nbytes(gbacking));   // contiguous backing: nb == nelements*2
         ggml_backend_tensor_set(gcells, iv.data(), 0, ggml_nbytes(gcells));
 
         ggml_init_params cp = {};
