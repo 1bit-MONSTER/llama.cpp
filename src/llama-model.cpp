@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-hrx-admission.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1669,6 +1670,31 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const bool use_mmap_buffer = true;
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
+
+    // HRX routed-expert admission, decided here rather than in the graph: a pack whose expert weights libggml-hrx cannot
+    // place used to load (63 GB, 438 s, `model loaded`) and then die on the first decode with `ggml_abort` inside
+    // `ggml_backend_sched_alloc_graph` -> signal 6 (BACKLOG, pi-catalog 12-13 14:00 / CORRECTED 14:37). The facts are in
+    // the metadata this loader already holds, so the same answer costs nothing here and arrives while the user is still
+    // looking at the terminal. Refuse only when strict placement was actually asked for and an HRX device is in play;
+    // otherwise say it once as a warning, because "the experts run on the CPU" is the state a reader was missing.
+    {
+        bool has_hrx_device = false;
+        for (const auto & dev : devices) {
+            if (dev.dev != nullptr && std::strstr(ggml_backend_dev_name(dev.dev), "HRX") != nullptr) {
+                has_hrx_device = true;
+                break;
+            }
+        }
+        if (has_hrx_device) {
+            const std::string refusal = llama_hrx_expert_admission_refusal(ml);
+            if (!refusal.empty()) {
+                if (llama_hrx_strict_requested()) {
+                    throw std::runtime_error(refusal);
+                }
+                LLAMA_LOG_WARN("%s: %s\n", __func__, refusal.c_str());
+            }
+        }
+    }
 
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
         for (const auto & dev : devices) {

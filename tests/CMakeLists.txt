@@ -587,6 +587,18 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 endif()
 
 llama_build(test-export-graph-ops.cpp)
+# BACKLOG pi-catalog 12-13 14:00 / CORRECTED 14:37: a Q2_0 expert pack loaded 63 GB, printed `model loaded`, then aborted the
+# process on the first decode ("... is not placed on HRX", ggml_abort in ggml_backend_sched_alloc_graph). The decision the
+# scheduler makes is the same one; it only has to be made from metadata, before the weights load. Metadata-only GGUFs, no
+# device, so this builds and runs in a CPU-only tree -- the header it exercises carries no HIP.
+add_executable(test-hrx-mmid-admission test-hrx-mmid-admission.cpp)
+target_include_directories(test-hrx-mmid-admission PRIVATE ../ggml/include ../ggml/src . ../src)
+target_link_libraries(test-hrx-mmid-admission PRIVATE llama ggml)
+if (GGML_HRX_HIP_ADDON_DIR)
+    target_compile_definitions(test-hrx-mmid-admission PRIVATE GGML_HRX_HIP_ADDON)
+endif()
+add_test(NAME test-hrx-mmid-admission COMMAND test-hrx-mmid-admission)
+
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
