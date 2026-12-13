@@ -204,7 +204,8 @@ static bool add_common_compile_parameters(Dispatch & dispatch, const GetRowsMatc
 static void add_common_integer_parameters(Dispatch & dispatch, const GetRowsMatch & match);
 
 // max_token_count: the kernel range (2048) for every form that dispatches the gather in one launch; the plain
-// get_rows_f32 dispatch passes kUbatchMaxTokens and runs a longer gather as token chunks.
+// get_rows_f32 dispatch passes kChunkedGatherTokenCeiling and runs any longer gather as token chunks, because every
+// output row reads only its own id (BACKLOG line 35).
 static GetRowsMatch match_get_rows_f32(const Graph &     graph,
                                        const GraphNode * node,
                                        int64_t           max_token_count = kSetRowsKernelMaxTokens);
@@ -653,7 +654,7 @@ static bool append_alternate_metadata(DispatchMatch & dispatch_match,
 }
 
 static bool match_get_rows_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
-    const GetRowsMatch match = match_get_rows_f32(context.graph, context.root_node, kUbatchMaxTokens);
+    const GetRowsMatch match = match_get_rows_f32(context.graph, context.root_node, kChunkedGatherTokenCeiling);
     if (!match.matched()) {
         return false;
     }
