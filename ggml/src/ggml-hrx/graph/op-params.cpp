@@ -331,6 +331,7 @@ OpParams import_op_params(const ggml_tensor & tensor) {
                 ggml_get_op_params_i32(&tensor, 8),
             };
         case GGML_OP_ROPE:
+        case GGML_OP_ROPE_BACK:   // the same parameters (ggml_rope_impl); BACKLOG (#3849): common.rope_back.f32
             return RopeParams{
                 ggml_get_op_params_i32(&tensor, 1),
                 ggml_get_op_params_i32(&tensor, 2),
@@ -402,6 +403,7 @@ bool op_params_equivalent(ggml_op op, const OpParams & lhs, const OpParams & rhs
             return std::holds_alternative<FillParams>(lhs) && std::holds_alternative<FillParams>(rhs) &&
                    std::memcmp(&std::get<FillParams>(lhs).value, &std::get<FillParams>(rhs).value, sizeof(float)) == 0;
         case GGML_OP_ROPE:
+        case GGML_OP_ROPE_BACK:
             return rope_params_equivalent(lhs, rhs);
         case GGML_OP_UPSCALE:
             return std::holds_alternative<UpscaleParams>(lhs) && std::holds_alternative<UpscaleParams>(rhs) &&

@@ -2440,6 +2440,52 @@ static void run_dsv4_f16_concat_case(const dsv4_concat_shape & shape) {
     ggml_backend_free(backend);
 }
 
+// BACKLOG (#3849): DeepSeek-V4 rotates only the last n_rot = 64 channels of each head (ggml_rope_set_offset, deepseek4.cpp):
+// q [512, 64, T], kv [512, 1, T], the compressor's [512 | 128, 1, n] and the indexer's q [128, 64, T], plus the attention
+// output's de-rotation (ROPE_BACK, [512, 64, T]). No HRX matcher took an offset window or a ROPE_BACK, so strict placement
+// refused the model on 169 ROPEs and 43 ROPE_BACKs. Host side: the gfx1151 registry claims each, at both of DSV4's
+// parameter sets (plain layers: base 1e4, no YaRN; compressed layers: base 1.6e5, YaRN x16).
+static void run_dsv4_rope_offset_claim_checks() {
+    struct rope_case {
+        int64_t head_size;
+        int64_t head_count;
+        bool    back;
+    };
+    const rope_case cases[] = { { 512, 64, false }, { 512, 1, false }, { 128, 64, false }, { 128, 1, false },
+                                { 512, 64, true } };
+    for (bool compressed : { false, true }) {
+        const float freq_base  = compressed ? 160000.0f : 10000.0f;
+        const float freq_scale = compressed ? 1.0f / 16.0f : 1.0f;
+        const float ext_factor = compressed ? 1.0f : 0.0f;
+        const float beta_fast  = compressed ? 32.0f : 0.0f;
+        const float beta_slow  = compressed ? 1.0f : 0.0f;
+        const int   n_ctx_orig = compressed ? 65536 : 0;
+        for (const rope_case & c : cases) {
+            for (int64_t tokens : { int64_t{ 1 }, int64_t{ 2 }, int64_t{ 512 } }) {
+                ggml_init_params params = {};
+                params.mem_size         = 1024 * 1024;
+                params.no_alloc         = true;
+                ggml_context * ctx      = ggml_init(params);
+                REQUIRE(ctx != nullptr);
+                ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.head_size, c.head_count, tokens);
+                ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tokens);
+                ggml_tensor * rope =
+                    c.back ? ggml_rope_ext_back(ctx, x, pos, nullptr, 64, GGML_ROPE_TYPE_NORMAL, n_ctx_orig, freq_base,
+                                                freq_scale, ext_factor, 1.0f, beta_fast, beta_slow) :
+                             ggml_rope_ext(ctx, x, pos, nullptr, 64, GGML_ROPE_TYPE_NORMAL, n_ctx_orig, freq_base,
+                                           freq_scale, ext_factor, 1.0f, beta_fast, beta_slow);
+                rope               = ggml_rope_set_offset(rope, static_cast<int>(c.head_size - 64));
+                const bool claimed = ggml::hrx::can_execute_standalone_op_as_graph(rope, "gfx1151");
+                std::fprintf(stderr, "dsv4 %s [%" PRId64 ",%" PRId64 ",%" PRId64 "] offset %" PRId64 " %s claim: %d\n",
+                             c.back ? "ROPE_BACK" : "ROPE", c.head_size, c.head_count, tokens, c.head_size - 64,
+                             compressed ? "yarn" : "plain", claimed);
+                REQUIRE(claimed);
+                ggml_free(ctx);
+            }
+        }
+    }
+}
+
 // engine#3660, host side (no device: ryzen's gfx1201 has no dispatch registry, the box has gfx1151): the gfx1151 registry
 // executes ZAYA1-8B's tied 262,147 x 2048 F16 / BF16 head - mul_mat -> cast to F32 -> cont, zaya.cpp's tail - at one token
 // and at every multi-token count up to past the 2^29-element chunk boundary.
@@ -7359,6 +7405,7 @@ static void add_cases(test_runner::Suite & suite) {
     add(suite, "dsv4_f16_concat.k_all", [] { run_dsv4_f16_concat_case({ 2, { 64, 1, 96, 1 }, { 64, 1, 32, 1 } }); });
     add(suite, "dsv4_f16_concat.kq_mask.t1", [] { run_dsv4_f16_concat_case({ 0, { 96, 1, 1, 1 }, { 32, 1, 1, 1 } }); });
     add(suite, "dsv4_f16_concat.kq_mask.t5", [] { run_dsv4_f16_concat_case({ 0, { 96, 5, 1, 1 }, { 32, 5, 1, 1 } }); });
+    suite.host_case("dsv4_rope_offset_claim", run_dsv4_rope_offset_claim_checks);   // BACKLOG (#3849)
 
     for (int64_t tokens : { int64_t{ 2 }, int64_t{ 4 }, int64_t{ 512 } }) {   // engine#3660
         add(suite, "zaya_hidden_shift_concat.t" + std::to_string(tokens), [=] { run_zaya_hidden_shift_concat_case(tokens); });

@@ -1405,6 +1405,7 @@ static bool eager_capability_declared(enum ggml_op op) {
         case GGML_OP_RESHAPE:
         case GGML_OP_RMS_NORM:
         case GGML_OP_ROPE:
+        case GGML_OP_ROPE_BACK:   // BACKLOG (#3849): common.rope_back.f32
         case GGML_OP_SCALE:
         case GGML_OP_SET_ROWS:
         case GGML_OP_SOFT_MAX:
