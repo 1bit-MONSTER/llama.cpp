@@ -1,6 +1,8 @@
 #include "dispatch-get-rows.h"
 
 #include "dispatch-get-rows-support.h"
+#include "dispatch-query-chunks.h"
+#include "dispatch-token-chunks.h"
 
 #include "../qwen/dispatch-llm-profiles.h"
 #include "ubatch-token-limits.h"
@@ -201,7 +203,11 @@ struct GetRowsScaleMatch {
 static bool add_common_compile_parameters(Dispatch & dispatch, const GetRowsMatch & match, bool capacity_class);
 static void add_common_integer_parameters(Dispatch & dispatch, const GetRowsMatch & match);
 
-static GetRowsMatch match_get_rows_f32(const Graph & graph, const GraphNode * node);
+// max_token_count: the kernel range (2048) for every form that dispatches the gather in one launch; the plain
+// get_rows_f32 dispatch passes kUbatchMaxTokens and runs a longer gather as token chunks.
+static GetRowsMatch match_get_rows_f32(const Graph &     graph,
+                                       const GraphNode * node,
+                                       int64_t           max_token_count = kSetRowsKernelMaxTokens);
 
 static bool match_repeat_scalar_3d_f32_input(const Graph & graph, const GraphNode * node,
                                              const Value *& source, const Value *& repeated) {
@@ -554,7 +560,7 @@ static void add_primary_bindings(Dispatch & dispatch, const GetRowsMatch & match
     dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
 }
 
-static GetRowsMatch match_get_rows_f32(const Graph & graph, const GraphNode * node) {
+static GetRowsMatch match_get_rows_f32(const Graph & graph, const GraphNode * node, int64_t max_token_count) {
     GetRowsMatch match;
     if (node == nullptr || node->op != GGML_OP_GET_ROWS || node->inputs.size() != 2) {
         return match;
@@ -594,7 +600,7 @@ static GetRowsMatch match_get_rows_f32(const Graph & graph, const GraphNode * no
     const int64_t token_count = ids->ne[0];
     if (output->ne[0] != hidden_size || output->ne[1] != token_count ||
         !is_supported_hidden_size(weight->type, hidden_size) || !is_supported_row_count(row_count) ||
-        !is_supported_token_count(token_count)) {
+        token_count < 1 || token_count > max_token_count) {
         return {};
     }
 
@@ -647,16 +653,27 @@ static bool append_alternate_metadata(DispatchMatch & dispatch_match,
 }
 
 static bool match_get_rows_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
-    const GetRowsMatch match = match_get_rows_f32(context.graph, context.root_node);
+    const GetRowsMatch match = match_get_rows_f32(context.graph, context.root_node, kUbatchMaxTokens);
     if (!match.matched()) {
         return false;
     }
 
-    // engine#3126 review: `get_rows_f32.loom`'s token dim is `range(1, 2048)`; above the ceiling the dispatch keeps the
-    // exact count instead of being dropped here (see token_capacity_or_exact), so this matcher no longer refuses by width.
+    // `get_rows_f32.loom` declares `range(1, 2048)` for its token dim, so a longer gather (an encoder's out_ids over a
+    // 4096-token ubatch: Julia-1, BACKLOG cl-3741 12-12) runs as token chunks. Every output row reads only its own id,
+    // so a chunk binds its slice of the ids and of the output and shares the weight; each chunk takes the capacity
+    // class of its own count, as the whole gather does at or below the ceiling.
     dispatch_match.covered_nodes.push_back(context.root_index);
-    dispatch_match.dispatches.push_back(make_get_rows_dispatch(match));
-    return true;
+    const size_t                         out_row = static_cast<size_t>(match.hidden_size) * sizeof(float);
+    const std::vector<TokenChunkBinding> chunked = { { 0, sizeof(int32_t), sizeof(int32_t) }, { 2, out_row, out_row } };
+    return append_token_chunked_dispatches(
+        make_get_rows_dispatch(match), match.token_count, query_chunk_tokens(kSetRowsKernelMaxTokens), chunked,
+        "token_count",
+        [](Dispatch & part, int64_t count) {
+            part.kernel.compile_parameters["ggml.get_rows_f32.token_capacity"] =
+                to_config_value(token_capacity_class(count));
+            part.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
+        },
+        dispatch_match);
 }
 
 static bool match_get_rows_f32_next_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {

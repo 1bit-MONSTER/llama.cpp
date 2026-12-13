@@ -10693,6 +10693,10 @@ static bool hip_tensor_claim_test_predicate(const ggml_tensor * op) {
             std::strcmp(op->name, "hip_tensor_claim_test.sched_claimed") == 0);
 }
 
+// The standalone answer must be no for this gather. The plain get_rows_f32 dispatch runs any count up to
+// kUbatchMaxTokens as token chunks (BACKLOG cl-3741 12-12), so the shape sits one token above that ceiling.
+static constexpr int64_t kHipClaimTokens = ggml::hrx::kUbatchMaxTokens + 1;
+
 static void run_hip_tensor_claim_checks() {
     ggml_backend_t backend = ggml_backend_hrx_init(0);
     REQUIRE(backend != nullptr);
@@ -10703,8 +10707,8 @@ static void run_hip_tensor_claim_checks() {
     ggml_context * ctx      = ggml_init(params);
     REQUIRE(ctx != nullptr);
 
-    ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, 18944);
-    ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 18944);
+    ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, kHipClaimTokens);
+    ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kHipClaimTokens);
     ggml_tensor * named = ggml_get_rows(ctx, cache, cells);
     ggml_tensor * other = ggml_get_rows(ctx, cache, cells);
     REQUIRE(named != nullptr && other != nullptr);
@@ -10738,8 +10742,8 @@ static void run_hip_tensor_claim_checks() {
         gp.no_alloc         = true;
         ggml_context * gctx = ggml_init(gp);
         REQUIRE(gctx != nullptr);
-        ggml_tensor * gcache = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, 128, 18944);
-        ggml_tensor * gcells = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, 18944);
+        ggml_tensor * gcache = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, 128, kHipClaimTokens);
+        ggml_tensor * gcells = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, kHipClaimTokens);
         ggml_backend_buffer_t inputs = ggml_backend_alloc_ctx_tensors(gctx, backend);
         REQUIRE(inputs != nullptr);
         std::vector<ggml_fp16_t> hv((size_t) ggml_nelements(gcache), ggml_fp32_to_fp16(1.0f));
@@ -16179,6 +16183,58 @@ static void append_match_to_plan(ggml::hrx::CommandPlan &   plan,
 // passes `kSetRowsKernelMaxTokens` cannot carry a class. It must NOT be dropped, though: the ceiling falls back to the
 // EXACT count (`token_capacity_or_exact`), which is what ran before the class existed. The boundary is asserted here
 // because it is device-free: at 2049 and 4096 the dispatch exists with the exact capacity, not with a class.
+// Above the kernel's `range(1, 2048)` the plain gather runs as token chunks (BACKLOG cl-3741 12-12: Julia-1's out_ids
+// over a 4096-token ubatch fell to the CPU). Each chunk binds its own slice of the ids and of the output, shares the
+// weight, and takes the capacity class of its own count.
+struct GetRowsChunk {
+    int64_t     token_count;
+    const char *capacity;
+};
+
+static void require_get_rows_chunks(int64_t token_count, const std::vector<GetRowsChunk> & expected) {
+    constexpr int64_t hidden_size = 256;
+    ggml_init_params params = {};
+    params.mem_size         = 4 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden_size, 8);
+    ggml_tensor * ids    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, token_count);
+    ggml_tensor * output = ggml_get_rows(ctx, weight, ids);
+    ggml_cgraph * graph  = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler scheduler;
+    REQUIRE(scheduler.schedule_graph(imported.graph, test_dispatch_target()));
+    REQUIRE(scheduler.plan().valid());
+    std::vector<const ggml::hrx::Dispatch *> chunks;
+    for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
+        if (kernel_name_for_id(dispatch.kernel.kernel_id) == "loom_libs:ggml_get_rows_f32") {
+            chunks.push_back(&dispatch);
+        }
+    }
+    REQUIRE(chunks.size() == expected.size());
+    int64_t first = 0;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const ggml::hrx::Dispatch & chunk = *chunks[i];
+        const int64_t               count = expected[i].token_count;
+        REQUIRE(chunk.kernel.integer_parameters.at("token_count") == count);
+        require_compile_parameter(chunk, "ggml.get_rows_f32.token_capacity", expected[i].capacity);
+        REQUIRE(chunk.kernel.workload_specialization == ggml::hrx::WorkloadSpecialization::Dynamic);
+        REQUIRE(chunk.bindings.size() == 3);
+        REQUIRE(chunk.bindings[0].offset == static_cast<size_t>(first) * sizeof(int32_t));   // ids
+        REQUIRE(chunk.bindings[0].length == static_cast<size_t>(count) * sizeof(int32_t));
+        REQUIRE(chunk.bindings[1].offset == 0);                                                // weight: shared
+        REQUIRE(chunk.bindings[1].length == ggml_nbytes(weight));
+        REQUIRE(chunk.bindings[2].offset == static_cast<size_t>(first * hidden_size) * sizeof(float));   // output
+        REQUIRE(chunk.bindings[2].length == static_cast<size_t>(count * hidden_size) * sizeof(float));
+        first += count;
+    }
+    REQUIRE(first == token_count);
+    ggml_free(ctx);
+}
+
 static void require_get_rows_capacity(int64_t token_count, const char * expected_capacity, int64_t row_count = 8) {
     ggml_init_params params = {};
     params.mem_size         = 4 * 1024 * 1024;
@@ -16253,17 +16309,20 @@ static void run_get_rows_token_capacity_class_checks() {
 
     ggml_free(ctx);
 
-    // The ceiling, both sides, and the fallback that is NOT a refusal. 2048 is the kernel's declared maximum and takes the
-    // class; 2049's class (4096) is outside `range(1, 2048)`, so the dispatch must carry the EXACT count -- dropping the
-    // shape would turn a per-length compile into no dispatch at all, which is the regression the review named.
+    // The ceiling, both sides. 2048 is the kernel's declared maximum and takes the class. Above it the gather is never
+    // refused (that would turn a per-length compile into no dispatch at all, the regression the engine#3126 review named)
+    // and never carries a count outside `range(1, 2048)` either: it runs as chunks of at most 2048 tokens.
     REQUIRE(ggml::hrx::token_capacity_class(2048) == 2048);
     REQUIRE(ggml::hrx::token_capacity_class(2049) == 4096);
     REQUIRE(ggml::hrx::token_capacity_or_exact(6) == 8);
     REQUIRE(ggml::hrx::token_capacity_or_exact(2048) == 2048);
     REQUIRE(ggml::hrx::token_capacity_or_exact(2049) == 2049);   // class fits: exact count, not 4096 and not a refusal
     REQUIRE(ggml::hrx::token_capacity_or_exact(4096) == 4096);
-    require_get_rows_capacity(2049, "2049");
-    require_get_rows_capacity(4096, "4096");
+    require_get_rows_capacity(2048, "2048");
+    require_get_rows_chunks(2048, { { 2048, "2048" } });
+    require_get_rows_chunks(2049, { { 1025, "2048" }, { 1024, "1024" } });
+    require_get_rows_chunks(4096, { { 2048, "2048" }, { 2048, "2048" } });
+    require_get_rows_chunks(4097, { { 1366, "2048" }, { 1366, "2048" }, { 1365, "2048" } });
 }
 
 int main(int argc, char ** argv) {
