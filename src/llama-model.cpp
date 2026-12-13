@@ -2584,6 +2584,10 @@ llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
 }
 
+void llama_model::set_split_mode(llama_split_mode mode) {
+    params.split_mode = mode;
+}
+
 bool llama_model::no_alloc() const {
     return params.no_alloc;
 }

@@ -156,9 +156,41 @@ int64_t llama_time_us(void) {
 
 // returns true on success
 static bool llama_prepare_model_devices(const llama_model_params & params, llama_model * model) {
+    // A tensor split needs TWO devices to mean anything. With one, the Meta device below gets a graph whose
+    // views cannot be assigned to it, and the scheduler ABORTS rather than running: `-sm tensor` on a single GPU or on
+    // a CPU-only box reached `ggml-backend.cpp:1105: pre-allocated tensor (cache_k_l0 (view)) in a buffer (Meta()) that
+    // cannot run the operation (VIEW)` (measured 12-13 on HRX0+CPU -- rc 134 from `llama-completion -dev HRX0 -sm
+    // tensor`). llama.cpp used to warn ("not recommended") and then walk into that allocator anyway. Fall back to layer
+    // split, which for one device is the SAME assignment, and say why -- so the flag keeps working instead of dying.
+    llama_split_mode split_mode = params.split_mode;
+    if (split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        size_t n_split_devs = 0;
+        if (params.devices) {
+            while (params.devices[n_split_devs]) {
+                n_split_devs++;
+            }
+        } else {
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                if (ggml_backend_dev_buffer_type(ggml_backend_dev_get(i)) != ggml_backend_cpu_buffer_type()) {
+                    n_split_devs++;
+                }
+            }
+        }
+        if (n_split_devs == 1) {
+            LLAMA_LOG_WARN("%s: LLAMA_SPLIT_MODE_TENSOR needs >= 2 devices and this box offers %zu: using "
+                           "LLAMA_SPLIT_MODE_LAYER, which assigns every tensor to that device (a one-device tensor "
+                           "split is not a split, and it aborts in the scheduler)\n", __func__, n_split_devs);
+            split_mode = LLAMA_SPLIT_MODE_LAYER;
+            // llama_context() keys the tensor-split flash_attn requirement off model->split_mode(): keep the model's
+            // copy in step with the mode actually used, or the fallback would still demand flash_attn for a mode
+            // nobody is running.
+            model->set_split_mode(split_mode);
+        }
+    }
+
     // create list of devices to use with this model
     if (params.devices) {
-        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        if (split_mode == LLAMA_SPLIT_MODE_TENSOR) {
             size_t n_devs = 0;
             while (params.devices[n_devs]) {
                 n_devs++;
@@ -190,7 +222,7 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
         std::vector<llama_device> igpus;
         std::vector<llama_device> rpc_servers;
 
-        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        if (split_mode == LLAMA_SPLIT_MODE_TENSOR) {
             std::vector<ggml_backend_dev_t> devs;
             devs.reserve(ggml_backend_dev_count());
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {

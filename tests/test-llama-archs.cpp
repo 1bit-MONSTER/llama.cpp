@@ -1610,14 +1610,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             }
         }
 
-        // "Meta" is not a device: it is the TENSOR-split config over the non-CPU devices. A tensor split needs two
-        // devices to mean anything -- below that this config is either empty (a CPU-only build: every tensor lands in
-        // the no-backend Meta buffer, and the row reads as three SKIPs) or the same assignment as the single-device
-        // layer-split row already above it. On an HRX+CPU box the one-device version is the row that ABORTED for MoE
-        // archs on 8a8ee98e9 (`ggml-backend.cpp:1105: pre-allocated tensor (cache_k_l0 (view)) in a buffer (Meta())
-        // that cannot run the operation (VIEW)`): the test asked a configuration with nothing to split across to
-        // build a graph. Keep it only where a split is a real, distinct assignment.
-        if (target_backend == nullptr && devices_meta.size() >= 2) {
+        if (target_backend == nullptr) {
             dev_configs.emplace_back(devices_meta, "Meta", LLAMA_SPLIT_MODE_TENSOR);
         }
 

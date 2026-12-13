@@ -1038,6 +1038,10 @@ struct llama_model {
     // number of repeating layers that hold their own weights, i.e. the unit n_gpu_layers counts in
     uint32_t n_layer_offload() const;
     llama_split_mode split_mode() const;
+    // The load path may fall back from LLAMA_SPLIT_MODE_TENSOR when the box cannot host an actual split (one device,
+    // or none): llama_context() keys the tensor-split rules off split_mode(), so the model's copy has to say what
+    // really runs, not what was asked for.
+    void set_split_mode(llama_split_mode mode);
     bool no_alloc() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
