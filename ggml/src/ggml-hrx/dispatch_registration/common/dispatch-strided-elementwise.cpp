@@ -92,8 +92,9 @@ static bool match_scale_strided_f32(const DispatchMatchContext & context, Dispat
     const ScaleParams * params = op_params_as<ScaleParams>(context.root_node->params);
     const Value *       input  = nullptr;
     const Value *       output = nullptr;
-    if (params == nullptr || !std::isfinite(params->scale) || !std::isfinite(params->bias) ||
-        !strided_elementwise_values(context, input, output)) {
+    // any scale and bias, as common.scale_bias_f32 takes them: the kernel computes x*scale + bias as the CPU does
+    // (test-hrx-ops scale_bias_strided_{inf_scale,nan_bias}_cpu_reference)
+    if (params == nullptr || !strided_elementwise_values(context, input, output)) {
         return false;
     }
     DispatchBinding packed;
