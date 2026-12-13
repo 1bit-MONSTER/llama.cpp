@@ -1,0 +1,81 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// GGML_OP_LIGHTNING_INDEXER (DeepSeek-V4's sparse-attention indexer, ggml_lightning_indexer), one stream:
+//   output[token][key] = sum over heads h of max(query[token][h] . key[key], 0) * weights[token][h] + mask[token][key]
+// as ggml-cpu computes it (the ReLU before the weight, the mask added last, so a -inf mask entry stays -inf).
+// Layouts, all packed: query [tokens][heads][head_size] f32, key [keys][head_size] f16 (the indexer has one key head),
+// weights [tokens][heads] f32, mask [tokens][keys] f16, output [tokens][keys] f32. One workitem per (key, token).
+
+amdgpu.target<gfx11-generic> @ggml_lightning_indexer_gfx11_wave32 {subgroup_size = 32}
+
+config.decl @ggml.lightning_indexer.head_count : %value: index where [range(%value, 1, 256)]
+
+config.decl @ggml.lightning_indexer.head_size : %value: index where [range(%value, 4, 1024), multiple_of(%value, 4)]
+
+kernel.def target(@ggml_lightning_indexer_gfx11_wave32) export("ggml_lightning_indexer_f32") @ggml_lightning_indexer_f32(%tokens: index, %keys: index) {
+  %c1 = index.constant 1 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %rounded = index.add %keys, %c255 : index
+  %key_groups = index.div %rounded, %c256 : index
+  kernel.launch.config workgroups(%key_groups, %tokens, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%tokens: index, %keys: index, %query: buffer, %key: buffer, %weights: buffer, %mask: buffer, %output: buffer) where [range(%tokens, 1, 65536), range(%keys, 1, 1048576)] {
+  %head_count0 = config.get @ggml.lightning_indexer.head_count : index
+  %head_size0 = config.get @ggml.lightning_indexer.head_size : index
+  %head_count = index.assume %head_count0 [range(%head_count0, 1, 256)] : index
+  %head_size = index.assume %head_size0 [range(%head_size0, 4, 1024), multiple_of(%head_size0, 4)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  %c0_offset = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %group = kernel.workgroup.id<x> : index
+  %token0 = kernel.workgroup.id<y> : index
+  %workitem = kernel.workitem.id<x> : index
+  %token, %launch_tokens = index.assume %token0, %tokens [lt(%token0, %tokens)] : index, index
+  %group_base = index.mul %group, %c256 : index
+  %key0 = index.add %group_base, %workitem : index
+  %in_range = index.cmp ult, %key0, %keys : index
+  scf.if %in_range {
+    %key_row, %launch_keys = index.assume %key0, %keys [lt(%key0, %keys)] : index, index
+    %query_view = buffer.view %query[%c0_offset] : buffer -> view<[%launch_tokens]x[%head_count]x[%head_size]xf32>
+    %key_view = buffer.view %key[%c0_offset] : buffer -> view<[%launch_keys]x[%head_size]xf16>
+    %weights_view = buffer.view %weights[%c0_offset] : buffer -> view<[%launch_tokens]x[%head_count]xf32>
+    %mask_view = buffer.view %mask[%c0_offset] : buffer -> view<[%launch_tokens]x[%launch_keys]xf16>
+    %output_view = buffer.view %output[%c0_offset] : buffer -> view<[%launch_tokens]x[%launch_keys]xf32>
+    %score = scf.for %head = [%c0 to %head_count step %c1](%acc = %zero : f32) -> (f32) {
+      %dot = scf.for %channel = [%c0 to %head_size step %c4](%partial = %zero : f32) -> (f32) {
+        %q = vector.load %query_view[%token, %head, %channel] : view<[%launch_tokens]x[%head_count]x[%head_size]xf32> -> vector<4xf32>
+        %k16 = vector.load %key_view[%key_row, %channel] : view<[%launch_keys]x[%head_size]xf16> -> vector<4xf16>
+        %k = vector.extf %k16 : vector<4xf16> to vector<4xf32>
+        %qk = vector.mulf %q, %k : vector<4xf32>
+        %sum4 = vector.reduce<addf> %qk, %partial : vector<4xf32>, f32
+        scf.yield %sum4 : f32
+      }
+      %relu = scalar.maxnumf %dot, %zero : f32
+      %weight = view.load %weights_view[%token, %head] : view<[%launch_tokens]x[%head_count]xf32> -> f32
+      %weighted = scalar.mulf %relu, %weight : f32
+      %next = scalar.addf %acc, %weighted : f32
+      scf.yield %next : f32
+    }
+    %mask_f16 = view.load %mask_view[%token, %key_row] : view<[%launch_tokens]x[%launch_keys]xf16> -> f16
+    %mask_value = scalar.extf %mask_f16 : f16 to f32
+    %result = scalar.addf %score, %mask_value : f32
+    view.store %result, %output_view[%token, %key_row] : f32, view<[%launch_tokens]x[%launch_keys]xf32>
+  }
+  kernel.return
+}

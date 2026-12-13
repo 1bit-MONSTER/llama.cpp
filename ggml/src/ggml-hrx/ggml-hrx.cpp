@@ -1396,6 +1396,7 @@ static bool eager_capability_declared(enum ggml_op op) {
         case GGML_OP_GET_ROWS:
         case GGML_OP_GLU:
         case GGML_OP_L2_NORM:
+        case GGML_OP_LIGHTNING_INDEXER:   // BACKLOG (#3849): common.lightning_indexer_f32
         case GGML_OP_MUL:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:

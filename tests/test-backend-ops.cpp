@@ -13617,6 +13617,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
     }
+    // DeepSeek-V4's indexer at its served shape (deepseek4.cpp: 64 heads of 128, an f16 cache of 1024 compressed keys at a
+    // 4096 context), decode and a short prompt, one stream; and odd key counts at one stream.
+    for (int bs : { 1, 2, 7 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 64, 1024, bs, 1, 1, GGML_TYPE_F16));
+    }
+    for (int kv : { 1, 7, 255, 257 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 3, 1, 1, GGML_TYPE_F16));
+    }
 
     return test_cases;
 }

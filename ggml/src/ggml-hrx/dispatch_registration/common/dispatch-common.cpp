@@ -32,6 +32,7 @@
 #include "dispatch-unary.h"
 #include "dispatch-im2col.h"
 #include "dispatch-rope-vision.h"
+#include "dispatch-lightning-indexer.h"
 #include "dispatch-softmax-mask.h"
 #include "dispatch-upscale.h"
 #include "hip/hip-dispatches.h"
@@ -71,6 +72,7 @@ void register_common_dispatches(DispatchRegistryBuilder & registry) {
     register_upscale_dispatches(registry);
     register_im2col_dispatches(registry);
     register_rope_vision_dispatches(registry);
+    register_lightning_indexer_dispatches(registry);   // BACKLOG (#3849)
     register_softmax_mask_dispatches(registry);
     register_softmax_mask_sink_dispatches(registry);
     register_rmsnorm_dispatches(registry);
