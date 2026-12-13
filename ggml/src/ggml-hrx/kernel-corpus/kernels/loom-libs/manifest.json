@@ -375,6 +375,9 @@
    "path": "ops/attention_sink_f32.loom"
   },
   {
+   "path": "ops/lightning_indexer_f32.loom"
+  },
+  {
    "path": "ops/binary_bc_f32.loom"
   },
   {
@@ -15048,6 +15051,55 @@
     "mode": "direct",
     "primary_sources": [
      "ops/attention_sink_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "ggml_lightning_indexer_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_lightning_indexer_f32",
+   "source": "ops/lightning_indexer_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "tokens",
+     "type": "index"
+    },
+    {
+     "name": "keys",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "tokens",
+     "type": "index"
+    },
+    {
+     "name": "keys",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "query",
+    "key",
+    "weights",
+    "mask",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read",
+    "read",
+    "write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/lightning_indexer_f32.loom"
     ],
     "library_sources": []
    },

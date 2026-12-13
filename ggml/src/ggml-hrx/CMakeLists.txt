@@ -346,6 +346,8 @@ ggml_add_backend_library(ggml-hrx
     dispatch_registration/common/dispatch-im2col.h
     dispatch_registration/common/dispatch-rope-vision.cpp
     dispatch_registration/common/dispatch-rope-vision.h
+    dispatch_registration/common/dispatch-lightning-indexer.cpp
+    dispatch_registration/common/dispatch-lightning-indexer.h
     dispatch_registration/common/dispatch-softmax-mask.cpp
     dispatch_registration/common/dispatch-softmax-mask.h
     dispatch_registration/common/dispatch-softmax-mask-sink.cpp
