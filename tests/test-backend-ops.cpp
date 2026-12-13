@@ -12739,6 +12739,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rope(type, {128, 32, 2, 1}, 32, GGML_ROPE_TYPE_NEOX, 512, 1.4245f, 0.7465f, 1.4245f, false, 0, true, true, 32));
     }
 
+    // DeepSeek-V4 (deepseek4.cpp): the last 64 of 512 channels rotate (n_offs 448), forward and the attention output's
+    // ROPE_BACK, plain and YaRN (x16) layers. Positions stay under 4096 (the context it is served at here): far larger
+    // ones make the f32 angle coarse enough that a fast sin / cos misses this test's NMSE bound on any HRX rope.
+    for (bool fw : { true, false }) {
+        for (float fs : { 1.0f, 0.0625f }) {
+            const float ef = fs == 1.0f ? 0.0f : 1.0f;
+            test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {512, 64, 2, 1}, 64, GGML_ROPE_TYPE_NORMAL, 4096, fs, ef, 1.0f, false, 0, fw, false, 448));
+            test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {128, 64, 5, 1}, 64, GGML_ROPE_TYPE_NORMAL, 4096, fs, ef, 1.0f, false, 0, fw, false, 64));
+        }
+    }
+
     // Real-model RoPE: F32 forward, packed Q, 512-token prefill.
     test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {256,  8, 512, 1},  64, GGML_ROPE_TYPE_IMROPE, 512, 1.0f, 0.0f, 1.0f, false, 0, true)); // qwen3.5 0.8B
     test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {256, 16, 512, 1},  64, GGML_ROPE_TYPE_IMROPE, 512, 1.0f, 0.0f, 1.0f, false, 0, true)); // qwen3.5 4B

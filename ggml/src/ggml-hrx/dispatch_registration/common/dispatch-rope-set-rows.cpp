@@ -136,8 +136,14 @@ static bool is_supported_rope_input_layout(const Value & value, size_t & span_el
 
 // The condition itself lives in ggml/src/ggml-hrx/rope-claim-params.h, so the claim in
 // fused-context-claim.h cannot drift away from what this matcher accepts (engine #1467).
+// BACKLOG (#3849): the standalone rope_f32 kernel also rotates a window at an offset (ggml_rope_set_offset): whole
+// packets of four channels, inside the head. The fused callers (rope + concat, rope + SET_ROWS) still decline any offset
+// themselves, and the claim predicate keeps declining it, since no fusion applies one.
 static bool is_supported_rope_params(const RopeParams & params, int64_t head_size) {
-    return rope_params_supported_by_rope_set_rows(params, head_size);
+    RopeParams window = params;
+    window.n_offs     = 0;
+    return rope_params_supported_by_rope_set_rows(window, head_size) && params.n_offs >= 0 && params.n_offs % 4 == 0 &&
+           static_cast<int64_t>(params.n_offs) + params.n_dims <= head_size;
 }
 
 static bool build_rope_theta_table(const GraphNode &      rope,
@@ -247,6 +253,7 @@ struct RopeMatch {
     int64_t              head_size          = 0;
     int64_t              n_dims             = 0;
     int64_t              n_offs             = 0;
+    float                position_sign      = 1.0f;  // -1 for ROPE_BACK: the rotation of the negated position
     int64_t              input_stride1      = 0;
     int64_t              input_stride2      = 0;
     size_t               input_span         = 0;
@@ -311,7 +318,8 @@ struct RopeSetRowsMatch {
 
 static RopeMatch match_rope_f32(const Graph & graph, const GraphNode * node, Status * status = nullptr) {
     RopeMatch match;
-    if (node == nullptr || node->op != GGML_OP_ROPE || node->inputs.size() < 2 || node->inputs.size() > 3) {
+    if (node == nullptr || (node->op != GGML_OP_ROPE && node->op != GGML_OP_ROPE_BACK) || node->inputs.size() < 2 ||
+        node->inputs.size() > 3) {
         log_rope_reject(status, "root is not a supported ROPE arity", nullptr, nullptr, nullptr);
         return match;
     }
@@ -385,6 +393,7 @@ static RopeMatch match_rope_f32(const Graph & graph, const GraphNode * node, Sta
     match.head_size          = head_size;
     match.n_dims             = n_dims;
     match.n_offs             = params->n_offs;
+    match.position_sign      = node->op == GGML_OP_ROPE_BACK ? -1.0f : 1.0f;
     match.input_stride1      = static_cast<int64_t>(input->nb[1] / sizeof(float));
     match.input_stride2      = static_cast<int64_t>(input->nb[2] / sizeof(float));
     match.input_span         = input_span;
@@ -512,6 +521,8 @@ static void add_rope_compile_parameters(Dispatch & dispatch, const RopeMatch & m
     dispatch.kernel.compile_parameters.emplace("ggml.rope_f32.section_w3", to_config_value(match.section_w3));
     dispatch.kernel.compile_parameters.emplace("ggml.rope_f32.section_stride", to_config_value(match.token_count));
     dispatch.kernel.compile_parameters.emplace("ggml.rope_f32.token_base", to_config_value(int64_t(0)));
+    dispatch.kernel.compile_parameters.emplace("ggml.rope_f32.n_offs", to_config_value(match.n_offs));
+    dispatch.kernel.compile_parameters.emplace("ggml.rope_f32.position_sign", rope_mscale_config_value(match.position_sign));
 }
 
 static void add_set_rows_compile_parameters(Dispatch & dispatch, const SetRowsMatch & match) {
@@ -688,7 +699,7 @@ static Dispatch make_rope_concat_dispatch(const DispatchMatchContext & context,
 static RopeConcatMatch match_rope_concat_f32(const Graph & graph, const GraphNode * node) {
     RopeConcatMatch match;
     match.rope = match_rope_f32(graph, node);
-    if (match.rope.n_offs != 0) {
+    if (match.rope.n_offs != 0 || match.rope.position_sign != 1.0f) {
         return {};
     }
     if (!match.rope.matched() || match.rope.mode != GGML_ROPE_TYPE_NEOX || !graph.has_index() ||
@@ -780,8 +791,9 @@ static bool find_rope_set_rows_consumer(const Graph & graph, const GraphNode & r
 static RopeSetRowsMatch match_rope_set_rows_f32(const Graph & graph, const GraphNode * node) {
     RopeSetRowsMatch match;
     match.rope = match_rope_f32(graph, node);
-    // AMD: the rotation offset is declined (the rope kernel has no n_offs); ours: the kernel's token cap
-    if (match.rope.n_offs != 0) {
+    // AMD: the rotation offset is declined (the rope kernel has no n_offs); ours: the kernel's token cap. The fused
+    // rope_set_rows kernel takes neither an offset nor ROPE_BACK's sign (BACKLOG #3849 added both to rope_f32 only).
+    if (match.rope.n_offs != 0 || match.rope.position_sign != 1.0f) {
         return {};
     }
     if (!match.rope.matched() || match.rope.token_count > kRopeKernelMaxTokens ||
@@ -981,6 +993,14 @@ void register_rope_set_rows_dispatches(DispatchRegistryBuilder & registry) {
     registry.add({
         "common.rope.f32",
         GGML_OP_ROPE,
+        DispatchMatchKind::SingleOp,
+        100,
+        DispatchSource::Common,
+        match_rope_f32_dispatch,
+    });
+    registry.add({
+        "common.rope_back.f32",   // BACKLOG (#3849): DeepSeek-V4's attention-output de-rotation
+        GGML_OP_ROPE_BACK,
         DispatchMatchKind::SingleOp,
         100,
         DispatchSource::Common,
