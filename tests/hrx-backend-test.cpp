@@ -16394,6 +16394,10 @@ static void run_get_rows_token_capacity_class_checks() {
     // makes 33 (the chunks stay equal, so a token longer means one more chunk, not a bigger last one).
     require_get_rows_chunk_total(ggml::hrx::kUbatchMaxTokens, 32);
     require_get_rows_chunk_total(ggml::hrx::kUbatchMaxTokens + 1, 33);
+    // ... and the far end, because "no ceiling" is a claim about a plan size nobody has measured here: 262144 tokens is
+    // 128 chunks, four times the old bound and still a plan, not a refusal. It gives the next reader a number instead of
+    // the word "unbounded", and it is the arm that would fail if a chunk cap ever appears in the scheduler.
+    require_get_rows_chunk_total(262144, 128);
 }
 
 int main(int argc, char ** argv) {
