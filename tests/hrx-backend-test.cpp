@@ -10693,8 +10693,12 @@ static bool hip_tensor_claim_test_predicate(const ggml_tensor * op) {
             std::strcmp(op->name, "hip_tensor_claim_test.sched_claimed") == 0);
 }
 
-// The standalone answer must be no for this gather. The plain get_rows_f32 dispatch runs any count up to
-// kUbatchMaxTokens as token chunks (BACKLOG cl-3741 12-12), so the shape sits one token above that ceiling.
+// The standalone answer must be no for this gather, and the reason has to survive unrelated changes: the refusal is
+// the IDS DTYPE, not the token count. It used to be the count one token above kUbatchMaxTokens, but #649 removed that
+// ceiling -- the plain get_rows_f32 dispatch now runs ANY count as token chunks of at most 2048 -- so a count above the
+// old bound is claimed and the assertion below went red on the trunk (BACKLOG 12-13, measured red at `0861d64e6`,
+// green at its parent `70690023f`). `match_get_rows_f32` requires `ids->type == GGML_TYPE_I32`, which nothing about
+// chunking changes, so I64 is a refusal that stays a refusal.
 static constexpr int64_t kHipClaimTokens = ggml::hrx::kUbatchMaxTokens + 1;
 
 static void run_hip_tensor_claim_checks() {
@@ -10707,7 +10711,13 @@ static void run_hip_tensor_claim_checks() {
     ggml_context * ctx      = ggml_init(params);
     REQUIRE(ctx != nullptr);
 
-    ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, kHipClaimTokens);
+    // a NON-PACKED weight view: `get_rows_contiguous_form_supported` refuses it whatever the token count is, which is
+    // the durable refusal this arm needs (#649 made a count above the old ceiling claimable). I64 ids cannot be used -
+    // `ggml_get_rows` itself requires I32 and aborts in construction, measured.
+    const size_t  nb_row = 128 * sizeof(ggml_fp16_t) + sizeof(ggml_fp16_t);   // one f16 of padding per row
+    ggml_tensor * backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, kHipClaimTokens + 1);
+    ggml_tensor * cache = ggml_view_2d(ctx, backing, 128, kHipClaimTokens, nb_row, 0);
+    REQUIRE(cache != nullptr);
     ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kHipClaimTokens);
     ggml_tensor * named = ggml_get_rows(ctx, cache, cells);
     ggml_tensor * other = ggml_get_rows(ctx, cache, cells);
@@ -10742,7 +10752,9 @@ static void run_hip_tensor_claim_checks() {
         gp.no_alloc         = true;
         ggml_context * gctx = ggml_init(gp);
         REQUIRE(gctx != nullptr);
-        ggml_tensor * gcache = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, 128, kHipClaimTokens);
+        ggml_tensor * gbacking = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, 128, kHipClaimTokens + 1);
+        ggml_tensor * gcache   = ggml_view_2d(gctx, gbacking, 128, kHipClaimTokens, nb_row, 0);
+        REQUIRE(gcache != nullptr);
         ggml_tensor * gcells = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, kHipClaimTokens);
         ggml_backend_buffer_t inputs = ggml_backend_alloc_ctx_tensors(gctx, backend);
         REQUIRE(inputs != nullptr);
@@ -10751,7 +10763,7 @@ static void run_hip_tensor_claim_checks() {
         for (size_t i = 0; i < iv.size(); ++i) {
             iv[i] = (int32_t) i;
         }
-        ggml_backend_tensor_set(gcache, hv.data(), 0, ggml_nbytes(gcache));
+        ggml_backend_tensor_set(gbacking, hv.data(), 0, ggml_nbytes(gbacking));
         ggml_backend_tensor_set(gcells, iv.data(), 0, ggml_nbytes(gcells));
 
         ggml_init_params cp = {};
