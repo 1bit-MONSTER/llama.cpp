@@ -22,7 +22,6 @@
 // "unsupported HRX node 2: L2_NORM ... f32[128,16,1024,1]").
 
 #include <cstdint>
-#include <limits>
 
 namespace ggml::hrx {
 
@@ -45,8 +44,17 @@ inline constexpr int64_t kUbatchMaxTokens = 65536;
 // The plain get_rows_f32 gather has no token ceiling of its own: it runs ANY count as token chunks of at most
 // kSetRowsKernelMaxTokens (dispatch-get-rows.cpp), so a long ubatch costs chunk count, not a bound. kUbatchMaxTokens used
 // to bound it here, which put an encoder whose ubatch exceeds the cap back on the CPU while its matcher and its claim
-// shared the same refusal (BACKLOG line 35: the only ceiling left, and no model reaches it yet).
-inline constexpr int64_t kChunkedGatherTokenCeiling = std::numeric_limits<int64_t>::max();
+// shared the same refusal (BACKLOG line 35).
+//
+// The trade that replaced the ceiling, stated rather than implied: chunk count is ceil(tokens / kSetRowsKernelMaxTokens)
+// and every chunk is a dispatch in the plan (1e6 tokens = 489 of them), and nothing in ggml-hrx caps a plan's dispatch
+// count. So the failure mode moved from "refused, falls back to the CPU" to "schedules, at a plan size that grows with
+// the ubatch" - which is what the ceiling was hiding, and it is the chunk count that carries it.
+//
+// A finite sentinel, not INT64_MAX: nothing does arithmetic on this today (it is only compared against token_count), but
+// a max value is one addition away from UB and "no bound" is better said by a number no ubatch reaches than by the
+// largest number there is. 2^40 tokens is a thousand times any context llama.cpp can build here.
+inline constexpr int64_t kChunkedGatherTokenCeiling = int64_t(1) << 40;
 
 // Largest number of gated-delta-net rollback snapshots one node may carry. Nothing is allocated for this
 // number: llama_memory_recurrent sizes (1 + n_rs_seq) state planes, and
