@@ -444,7 +444,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     } else if (arch == LLM_ARCH_LIMITE) {
         n_head_kv = 2; // GQA coverage
     } else if (arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_AFMOE || arch == LLM_ARCH_MAION_CODER ||
-            arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_MINICPM5_MOE || arch == LLM_ARCH_GEMMA4 ||
+            arch == LLM_ARCH_BIENENELFE1 || arch == LLM_ARCH_MINICPM5_MOE || arch == LLM_ARCH_GEMMA4 ||
             arch == LLM_ARCH_RICURSIVE || arch == LLM_ARCH_ZAYA1) {
         n_head_kv = 2; // GQA coverage
     }
@@ -647,7 +647,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(5));
     } else if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_SPARK2_5 ||
             arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_DOTS3NOTE ||
-            arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_ERGO ||
+            arch == LLM_ARCH_BIENENELFE1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_ERGO ||
             arch == LLM_ARCH_BEAM || arch == LLM_ARCH_RICURSIVE) {
         std::vector<uint32_t> pattern;
         pattern.reserve(n_layer);
@@ -686,7 +686,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,     true);
     }
 
-    if (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_LIMITE) {
+    if (arch == LLM_ARCH_BIENENELFE1 || arch == LLM_ARCH_LIMITE) {
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, false);
     }
 
@@ -1344,7 +1344,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_MAPLE:
         case LLM_ARCH_MUSE_SPARK:
-        case LLM_ARCH_KOLIBRI1:
+        case LLM_ARCH_BIENENELFE1:
         case LLM_ARCH_ZAYA:       // every layer has CCA attention and the MoE
         case LLM_ARCH_BLACKMAMBA: // every layer is a Mamba mixer + routed MoE: blackmamba.cpp reads expert_feed_forward_length unconditionally
         case LLM_ARCH_INKLING2:
@@ -1414,6 +1414,10 @@ static bool arch_supported(const llm_arch arch) {
         return false; // TODO decision head tensors
     }
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
+        return false;
+    }
+    // the alias is the same model under its old name; test it once, as bienenelfe1
+    if (arch == LLM_ARCH_KOLIBRI1) {
         return false;
     }
     // FIXME: these hit scheduler/view-backed-output issues with WebGPU on CI.

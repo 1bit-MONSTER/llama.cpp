@@ -792,7 +792,7 @@ class MODEL_ARCH(IntEnum):
     QWEN3TTS         = auto()
     POCKETTTS        = auto()
     K2HORIZON        = auto()
-    KOLIBRI1         = auto()
+    BIENENELFE1      = auto()
     LIMITE           = auto()
     DOMYN_EDGE       = auto()
 
@@ -1786,7 +1786,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.ZAYA:             "zaya",
     MODEL_ARCH.INKLING2:         "inkling2",
     MODEL_ARCH.INKLING2_LOOP:    "inkling2_loop",
-    MODEL_ARCH.KOLIBRI1:         "kolibri1",
+    MODEL_ARCH.BIENENELFE1:      "bienenelfe1",
     MODEL_ARCH.LIMITE:           "limite",
     MODEL_ARCH.DOMYN_EDGE:       "domynedge",
 }
@@ -7319,7 +7319,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_GATE_UP_EXP,
         MODEL_TENSOR.FFN_DOWN_EXP,
     ],
-    MODEL_ARCH.KOLIBRI1: [
+    MODEL_ARCH.BIENENELFE1: [
         MODEL_TENSOR.TOKEN_EMBD,
         MODEL_TENSOR.OUTPUT_NORM,
         MODEL_TENSOR.OUTPUT,
