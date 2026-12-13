@@ -1398,8 +1398,13 @@ static void run_scale_bias_view_row_cpu_reference_case(float bias) {
     const std::vector<float> got  = get_f32_tensor(hrx_backend, hrx_output);
     REQUIRE(want.size() == static_cast<size_t>(ne0) && got.size() == want.size());
     for (size_t i = 0; i < want.size(); ++i) {
-        // by value, not bits: for bias 0 the CPU keeps the sign of x*0 (-0.0 for a negative x) and HRX adds +0.0
-        REQUIRE(want[i] == bias && got[i] == want[i]);
+        // by value, not bits: for bias 0 the CPU keeps the sign of x*0 (-0.0 for a negative x) and HRX adds +0.0;
+        // a NaN bias compares unequal to itself, so both sides must be NaN
+        if (std::isnan(bias)) {
+            REQUIRE(std::isnan(want[i]) && std::isnan(got[i]));
+        } else {
+            REQUIRE(want[i] == bias && got[i] == want[i]);
+        }
     }
     ggml_backend_buffer_free(cpu_buffer);
     ggml_backend_buffer_free(hrx_buffer);
@@ -8236,6 +8241,8 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_scale_bias_view_row_cpu_reference_case(0.0f); });
     add(suite, "scale_bias_view_row_neg_inf_cpu_reference",
         [=] { run_scale_bias_view_row_cpu_reference_case(-INFINITY); });
+    add(suite, "scale_bias_view_row_nan_cpu_reference",
+        [=] { run_scale_bias_view_row_cpu_reference_case(NAN); });
     if (std::getenv("HRX_OPS_LONG") != nullptr) {   // ~6.6 GB each: opt-in, absent (not a silent pass) without it
         add(suite, "scale_f32_long_span_cpu_reference",
             [=] { run_unary_f32_long_span_cpu_reference_case(true); });

@@ -9,7 +9,10 @@ namespace ggml::hrx {
 namespace {
 
 static bool nearly_equal(float lhs, float rhs) {
-    if (lhs == rhs) {
+    // two NaNs are the same parameter: NaN != NaN, so without this a graph cached with a NaN (e.g. a SCALE bias)
+    // never matches itself and graph_compute fails "cached op params do not match" (test-hrx-ops
+    // scale_bias_view_row_nan_cpu_reference)
+    if (lhs == rhs || (std::isnan(lhs) && std::isnan(rhs))) {
         return true;
     }
     return std::fabs(lhs - rhs) <= 1.0e-12f;
