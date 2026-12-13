@@ -338,6 +338,7 @@ set(LLAMA_CONTEXT_TEST_SRC
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
 llama_build_and_test(test-speculative-width.cpp)   # engine#4036 draft width
 llama_build_and_test(test-sched-unplaced.cpp  LINK ggml)   # BACKLOG 12-11: name the node no backend can place
+llama_build_and_test(test-rms-eps-loaded.cpp)   # BACKLOG 12-12: the GGUF's RMS eps reaches every RMS_NORM (qwen2vl built eps 0)
 llama_build_and_test(test-backend-tensor-get-abort.cpp  LINK ggml)   # BACKLOG 12-11: name the tensor an OOB read was on
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
