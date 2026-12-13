@@ -24,6 +24,8 @@
 
 #include "graph/op-params.h"
 
+#include "mul-mat-id-admission.h"
+
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -134,18 +136,12 @@ inline int rope_generic_kernel_mode(const RopeParams & params) {
 //   * IQ2_S   -- no HRX MUL_MAT_ID path dequantizes IQ2_S at all.
 // Verified by real-model KLD/PPL (test-backend-ops does not exercise MUL_MAT_ID).
 inline bool mul_mat_id_weight_type_requires_cpu(ggml_type type) {
-#ifdef GGML_HRX_HIP_ADDON
-    // With the HIP kernel add-on (gpu-kernels addons/hip-hrx) built in, routed-expert MUL_MAT_ID runs on
-    // HRX via the add-on's decode + prefill mmid, which carry the real GGUF code books for IQ4_NL / IQ3_S
-    // / Q5_1 / Q8_0 (and Q4_K/Q5_K/Q6_K/MXFP4/NVFP4/Q2_0). IQ2_S runs on the add-on prefill GEMM when the
-    // code object carries it (mul_mat_id_iq2s_on_hip below), else on the CPU. (The historical IQ4_NL XOR-12 garbage was the Loom shared-f16-dequant path, which the add-on
-    // mmid replaces.)
-    return type == GGML_TYPE_IQ2_S;
-#else
-    // Without the add-on, the only HRX MUL_MAT_ID is the Loom WMMA path: it mis-applies the IQ4_NL XOR-12
-    // nibble remap (garbage) and has no IQ2_S path, so both stay on CPU.
-    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ2_S;
-#endif
+    // One body, two callers: the scheduler asks this per node, and the loader asks it from GGUF metadata before the
+    // weights load -- `ggml::hrx::mul_mat_id_weight_type_refused`, in mul-mat-id-admission.h, carries the table and its
+    // two `#ifdef GGML_HRX_HIP_ADDON` forms. The table used to exist twice; a type added to one copy and not the other
+    // would have made the loader say "placeable" and sent the same pack to ggml_abort 438 s later, which is the bug the
+    // admission header exists to prevent. The include at the top of this file is what makes that a shared body.
+    return ggml::hrx::mul_mat_id_weight_type_refused(type);
 }
 
 #ifdef GGML_HRX_HIP_ADDON

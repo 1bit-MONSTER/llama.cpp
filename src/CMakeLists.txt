@@ -35,6 +35,7 @@ set(LLAMA_CORE_SOURCES
     llama-memory-hybrid-idx.cpp
     llama-memory-recurrent.cpp
     llama-mmap.cpp
+    llama-hrx-admission.cpp
     llama-model-loader.cpp
     llama-model-saver.cpp
     llama-model.cpp
@@ -70,7 +71,14 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
 
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 
-target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR} ../ggml/src)
+# The routed-expert admission (llama-hrx-admission.cpp) asks the same rule the HRX backend asks, and that rule has two
+# forms: with the HIP add-on a Q2_0 expert GEMM is placeable and the 256-multiple contraction clause does not exist. The
+# backend decides its form with this definition, so the loader has to be compiled with the same answer or it refuses a
+# pack the device serves. Keep the two in step here rather than by convention.
+if (GGML_HRX_HIP_ADDON_DIR)
+    target_compile_definitions(llama PRIVATE GGML_HRX_HIP_ADDON)
+endif()
 target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
