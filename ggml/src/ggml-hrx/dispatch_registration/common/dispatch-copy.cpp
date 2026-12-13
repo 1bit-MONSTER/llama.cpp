@@ -231,16 +231,59 @@ static bool match_cont_or_dup_f32_dispatch(const DispatchMatchContext & context,
     return true;
 }
 
+// BACKLOG (#3849): a concat only moves bits, so an F16 concat is the F32 concat of its 32-bit words when no word straddles
+// the two inputs: every value's innermost axis is an even number of packed halves and every other stride and offset is
+// whole words. DeepSeek-V4 builds two per compressed layer (deepseek4.cpp, k_all on dim 2 and kq_mask on dim 0), and
+// strict placement refused the model on them. The copy and concat kernels load and store each word unchanged.
+static bool f32_words(const Value & value, Value & words) {
+    words = value;
+    if (value.type == GGML_TYPE_F32) {
+        return true;
+    }
+    if (value.type != GGML_TYPE_F16 || value.ne[0] <= 0 || value.ne[0] % 2 != 0 || value.nb[0] != sizeof(ggml_fp16_t) ||
+        value.storage_offset % sizeof(float) != 0) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (value.nb[i] % sizeof(float) != 0) {
+            return false;
+        }
+    }
+    words.type = GGML_TYPE_F32;
+    words.ne[0] /= 2;
+    words.nb[0]          = sizeof(float);
+    words.element_count /= 2;
+    return true;
+}
+
+// the concat's inputs and output as F32 values: all F32, or all F16 read as words (f32_words)
+static bool concat_operands_as_f32(const Graph & graph, const GraphNode & node, Value & lhs, Value & rhs, Value & output) {
+    const Value * lhs_value    = graph_value(graph, node.inputs[0]);
+    const Value * rhs_value    = graph_value(graph, node.inputs[1]);
+    const Value * output_value = graph_value(graph, node.output);
+    if (lhs_value == nullptr || rhs_value == nullptr || output_value == nullptr ||
+        lhs_value->type != output_value->type || rhs_value->type != output_value->type) {
+        return false;
+    }
+    return f32_words(*lhs_value, lhs) && f32_words(*rhs_value, rhs) && f32_words(*output_value, output);
+}
+
 static bool match_concat_dim0_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_CONCAT || node->inputs.size() != 2) {
         return false;
     }
 
-    const Value * lhs    = graph_value(context.graph, node->inputs[0]);
-    const Value * rhs    = graph_value(context.graph, node->inputs[1]);
-    const Value * output = graph_value(context.graph, node->output);
-    if (lhs == nullptr || rhs == nullptr || output == nullptr || lhs->type != GGML_TYPE_F32 ||
+    Value lhs_words;
+    Value rhs_words;
+    Value output_words;
+    if (!concat_operands_as_f32(context.graph, *node, lhs_words, rhs_words, output_words)) {
+        return false;
+    }
+    const Value * lhs    = &lhs_words;
+    const Value * rhs    = &rhs_words;
+    const Value * output = &output_words;
+    if (lhs->type != GGML_TYPE_F32 ||
         rhs->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 || !output->contiguous ||
         !packed_f32_layout(*output) || !f32_element_strides(*lhs) || !f32_element_strides(*rhs) || lhs->ne[0] <= 0 ||
         lhs->ne[0] > 65536 || rhs->ne[0] <= 0 || rhs->ne[0] > 65536 || output->ne[0] != lhs->ne[0] + rhs->ne[0] ||
@@ -285,37 +328,50 @@ static bool match_concat_dim0_f32_dispatch(const DispatchMatchContext & context,
 
 // engine#3660: ZAYA's previous-hidden-state shift is concat(prev_hs [n_embd, 1], cur[:, :T-1] [n_embd, T-1], dim 1) in
 // every multi-token graph (zaya.cpp), 40 per graph, and no HRX matcher took a dim-1 concat, so strict placement refused
-// every ZAYA file. With one plane and the output's rows packed, a dim-1 concat is the two inputs' rows back to back: two
-// copies, the second written at the first's byte length. Only one plane (ne2 = ne3 = 1, the shape ZAYA builds per
-// sequence); several planes would interleave and are left to the CPU.
+// every ZAYA file. With the output packed and every axis above the concat's of extent 1, a concat is the two inputs back
+// to back: two copies, the second written at the first's byte length. BACKLOG (#3849): any dim from 1 up (DeepSeek-V4's
+// k_all is a dim-2 concat of [512, 1, n] F16 key planes), F16 as words (f32_words). Several outer planes would interleave
+// and are left to the CPU.
 static bool match_concat_dim1_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_CONCAT || node->inputs.size() != 2) {
         return false;
     }
-    const Value * lhs    = graph_value(context.graph, node->inputs[0]);
-    const Value * rhs    = graph_value(context.graph, node->inputs[1]);
-    const Value * output = graph_value(context.graph, node->output);
-    if (lhs == nullptr || rhs == nullptr || output == nullptr || output->tensor == nullptr ||
-        ggml_get_op_params_i32(output->tensor, 0) != 1 || lhs->type != GGML_TYPE_F32 || rhs->type != GGML_TYPE_F32 ||
-        output->type != GGML_TYPE_F32 || !output->contiguous || !packed_f32_layout(*output)) {
+    const Value * output_value = graph_value(context.graph, node->output);
+    if (output_value == nullptr || output_value->tensor == nullptr) {
         return false;
     }
-    for (const Value * value : { lhs, rhs, output }) {
-        if (value->ne[2] != 1 || value->ne[3] != 1) {
+    const int dim = ggml_get_op_params_i32(output_value->tensor, 0);
+    Value     lhs_words;
+    Value     rhs_words;
+    Value     output_words;
+    if (dim < 1 || dim >= GGML_MAX_DIMS ||
+        !concat_operands_as_f32(context.graph, *node, lhs_words, rhs_words, output_words)) {
+        return false;
+    }
+    const Value * lhs    = &lhs_words;
+    const Value * rhs    = &rhs_words;
+    const Value * output = &output_words;
+    if (!output->contiguous || !packed_f32_layout(*output)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (i > dim && (lhs->ne[i] != 1 || rhs->ne[i] != 1 || output->ne[i] != 1)) {
+            return false;
+        }
+        if (i < dim && (lhs->ne[i] <= 0 || lhs->ne[i] != rhs->ne[i] || lhs->ne[i] != output->ne[i])) {
             return false;
         }
     }
-    if (lhs->ne[0] <= 0 || lhs->ne[0] != rhs->ne[0] || lhs->ne[0] != output->ne[0] || lhs->ne[1] <= 0 ||
-        rhs->ne[1] <= 0 || output->ne[1] != lhs->ne[1] + rhs->ne[1]) {
+    if (lhs->ne[dim] <= 0 || rhs->ne[dim] <= 0 || output->ne[dim] != lhs->ne[dim] + rhs->ne[dim]) {
         return false;
     }
 
-    // the output rows each input fills, as a Value of that input's shape over the output's storage
+    // the part of the output each input fills, as a Value of that input's shape over the output's storage
     auto part_of_output = [&](const Value & input) {
         Value part         = *output;
-        part.ne[1]         = input.ne[1];
-        part.element_count = input.ne[0] * input.ne[1];
+        part.ne[dim]       = input.ne[dim];
+        part.element_count = input.element_count;
         part.byte_count    = static_cast<size_t>(part.element_count) * sizeof(float);
         return part;
     };
@@ -374,7 +430,7 @@ void register_copy_dispatch(DispatchRegistryBuilder & registry) {
         match_concat_dim0_f32_dispatch,
     });
     registry.add({
-        "common.concat_dim1_f32",   // engine#3660
+        "common.concat_dim1_f32",   // engine#3660; dims 2 and 3 and F16 too since BACKLOG (#3849)
         GGML_OP_CONCAT,
         DispatchMatchKind::SingleOp,
         0,
