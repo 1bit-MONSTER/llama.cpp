@@ -2324,6 +2324,122 @@ static void run_zaya_hidden_shift_concat_case(int64_t tokens) {
     ggml_backend_free(backend);
 }
 
+// BACKLOG (#3849): DeepSeek-V4's compressed-attention layers (deepseek4.cpp) build two F16 concats that no HRX matcher
+// took, so strict placement refused the model on 82 CONCATs (two per CSA / HCA layer): k_all = concat(raw_k, comp_k, 2),
+// f16 [512, 1, 4096] + [512, 1, 1024 | 256], and kq_mask = concat(raw_mask, comp_mask, 0), f16 [4096, T] + [1024 | 256, T].
+// A concat moves bits, so an F16 one with even widths is the F32 concat of its 32-bit words.
+struct dsv4_concat_shape {
+    int     dim;
+    int64_t lhs[4];
+    int64_t rhs[4];
+};
+
+static ggml_tensor * build_dsv4_concat(ggml_context * ctx, const dsv4_concat_shape & shape, ggml_tensor ** lhs,
+                                       ggml_tensor ** rhs) {
+    *lhs = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, shape.lhs[0], shape.lhs[1], shape.lhs[2], shape.lhs[3]);
+    *rhs = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, shape.rhs[0], shape.rhs[1], shape.rhs[2], shape.rhs[3]);
+    return ggml_concat(ctx, *lhs, *rhs, shape.dim);
+}
+
+static void run_dsv4_f16_concat_claim_checks() {
+    std::vector<dsv4_concat_shape> shapes;
+    for (int64_t comp : { int64_t{ 1024 }, int64_t{ 256 } }) {   // CSA (ratio 4), HCA (ratio 128) at a 4096 context
+        shapes.push_back({ 2, { 512, 1, 4096, 1 }, { 512, 1, comp, 1 } });
+        for (int64_t tokens : { int64_t{ 1 }, int64_t{ 2 }, int64_t{ 512 } }) {
+            shapes.push_back({ 0, { 4096, tokens, 1, 1 }, { comp, tokens, 1, 1 } });
+        }
+    }
+    for (const dsv4_concat_shape & shape : shapes) {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * lhs     = nullptr;
+        ggml_tensor * rhs     = nullptr;
+        ggml_tensor * cat     = build_dsv4_concat(ctx, shape, &lhs, &rhs);
+        const bool    claimed = ggml::hrx::can_execute_standalone_op_as_graph(cat, "gfx1151");
+        std::fprintf(stderr, "dsv4 f16 concat dim %d [%" PRId64 ",%" PRId64 ",%" PRId64 "] + [%" PRId64 ",%" PRId64 ",%" PRId64
+                             "] claim: %d\n", shape.dim, shape.lhs[0], shape.lhs[1], shape.lhs[2], shape.rhs[0], shape.rhs[1],
+                     shape.rhs[2], claimed);
+        REQUIRE(claimed);
+        ggml_free(ctx);
+    }
+    // an odd width splits a 32-bit word between the inputs: left to the CPU
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * lhs = nullptr;
+    ggml_tensor * rhs = nullptr;
+    REQUIRE(!ggml::hrx::can_execute_standalone_op_as_graph(
+        build_dsv4_concat(ctx, { 0, { 7, 2, 1, 1 }, { 4, 2, 1, 1 } }, &lhs, &rhs), "gfx1151"));
+    ggml_free(ctx);
+}
+
+// BACKLOG (#3849), device: the same two concats at small shapes, bit-exact (-inf mask entries included).
+static void run_dsv4_f16_concat_case(const dsv4_concat_shape & shape) {
+    ggml_backend_t backend = ggml_backend_hrx_init(0);
+    REQUIRE(backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * lhs = nullptr;
+    ggml_tensor * rhs = nullptr;
+    ggml_tensor * cat = build_dsv4_concat(ctx, shape, &lhs, &rhs);
+    REQUIRE(ggml_backend_dev_supports_op(ggml_backend_get_device(backend), cat));
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, cat);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    REQUIRE(buffer != nullptr);
+    auto fill = [](ggml_tensor * t, float base) {
+        std::vector<ggml_fp16_t> data(static_cast<size_t>(ggml_nelements(t)));
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = ggml_fp32_to_fp16(i % 5 == 3 ? -INFINITY : base + static_cast<float>(i % 1000) * 0.25f);
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        return data;
+    };
+    const std::vector<ggml_fp16_t> lhs_data = fill(lhs, 1.0f);
+    const std::vector<ggml_fp16_t> rhs_data = fill(rhs, -500.0f);
+    REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+    std::vector<ggml_fp16_t> actual(static_cast<size_t>(ggml_nelements(cat)));
+    ggml_backend_tensor_get(cat, actual.data(), 0, ggml_nbytes(cat));
+    size_t mismatches = 0;
+    for (int64_t i3 = 0; i3 < cat->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < cat->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < cat->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < cat->ne[0]; ++i0) {
+                    const int64_t at[4]   = { i0, i1, i2, i3 };
+                    const bool    from_lhs = at[shape.dim] < lhs->ne[shape.dim];
+                    const ggml_tensor * src = from_lhs ? lhs : rhs;
+                    int64_t s[4] = { i0, i1, i2, i3 };
+                    if (!from_lhs) {
+                        s[shape.dim] -= lhs->ne[shape.dim];
+                    }
+                    const size_t src_index =
+                        static_cast<size_t>(((s[3] * src->ne[2] + s[2]) * src->ne[1] + s[1]) * src->ne[0] + s[0]);
+                    const size_t out_index =
+                        static_cast<size_t>(((i3 * cat->ne[2] + i2) * cat->ne[1] + i1) * cat->ne[0] + i0);
+                    const ggml_fp16_t expected = (from_lhs ? lhs_data : rhs_data)[src_index];
+                    if (actual[out_index] != expected && mismatches++ < 4) {
+                        std::fprintf(stderr, "dsv4 f16 concat dim %d: [%zu] = 0x%04x, expected 0x%04x\n", shape.dim, out_index,
+                                     actual[out_index], expected);
+                    }
+                }
+            }
+        }
+    }
+    REQUIRE(mismatches == 0);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
 // engine#3660, host side (no device: ryzen's gfx1201 has no dispatch registry, the box has gfx1151): the gfx1151 registry
 // executes ZAYA1-8B's tied 262,147 x 2048 F16 / BF16 head - mul_mat -> cast to F32 -> cont, zaya.cpp's tail - at one token
 // and at every multi-token count up to past the 2^29-element chunk boundary.
@@ -7239,6 +7355,10 @@ static void add_cases(test_runner::Suite & suite) {
     suite.host_case("alternate_value_alias_lookup", run_alternate_value_alias_lookup_checks);
     suite.host_case("tied_lm_head_262147_claim", run_tied_lm_head_claim_checks);
     suite.host_case("zaya_hidden_shift_concat_claim", run_zaya_hidden_shift_concat_claim_checks);
+    suite.host_case("dsv4_f16_concat_claim", run_dsv4_f16_concat_claim_checks);   // BACKLOG (#3849)
+    add(suite, "dsv4_f16_concat.k_all", [] { run_dsv4_f16_concat_case({ 2, { 64, 1, 96, 1 }, { 64, 1, 32, 1 } }); });
+    add(suite, "dsv4_f16_concat.kq_mask.t1", [] { run_dsv4_f16_concat_case({ 0, { 96, 1, 1, 1 }, { 32, 1, 1, 1 } }); });
+    add(suite, "dsv4_f16_concat.kq_mask.t5", [] { run_dsv4_f16_concat_case({ 0, { 96, 5, 1, 1 }, { 32, 5, 1, 1 } }); });
 
     for (int64_t tokens : { int64_t{ 2 }, int64_t{ 4 }, int64_t{ 512 } }) {   // engine#3660
         add(suite, "zaya_hidden_shift_concat.t" + std::to_string(tokens), [=] { run_zaya_hidden_shift_concat_case(tokens); });
