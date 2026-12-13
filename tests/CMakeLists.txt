@@ -417,6 +417,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_SETUP generate-models
     )
 
+    # a tensor split over a single non-CPU device is refused with a reason instead of aborting later in
+    # ggml-backend.cpp; a layer split over the same device still works (BACKLOG 12-13, cl-review)
+    llama_build_and_test(test-split-tensor-single-device.cpp ARGS -m "${MODEL_DIR}/llama-dense.gguf")
+    set_tests_properties(test-split-tensor-single-device PROPERTIES FIXTURES_REQUIRED generate-models
+        SKIP_RETURN_CODE 77 TIMEOUT 600)  # 77 = no non-CPU device to test the split on
+
 endif()
 
 

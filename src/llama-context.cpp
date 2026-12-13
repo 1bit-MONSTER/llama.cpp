@@ -4176,7 +4176,28 @@ llama_context * llama_init_from_model(
             LLAMA_LOG_ERROR("%s: SPLIT_MODE_TENSOR requires flash_attn to be enabled\n", __func__);
             return nullptr;
         }
-        if (model->get_split_state_ud.n_devices == 1) {
+        if (model->get_split_state_ud.n_devices < 2) {
+            // a tensor split over one device pre-allocates the weights in that device's buffer, and the first
+            // tensor whose operation the backend cannot run aborts the whole process from ggml-backend.cpp
+            // ("pre-allocated tensor (...) in a buffer (...) that cannot run the operation (...)"). measured on
+            // the HRX backend as `llama-completion -dev HRX0 -ngl 99 -sm tensor` -> rc 134, `-sm layer` -> rc 0
+            // (BACKLOG 12-13); the warning this replaces did not stop the run, so the failure came later with no
+            // way for the caller to see the cause. a CPU-only split does not pre-allocate into a backend that
+            // cannot serve it and keeps working, so only a non-CPU split is refused here.
+            const char * dev_name = nullptr;
+            for (uint32_t il = 0; il < model->hparams.n_layer() && dev_name == nullptr; ++il) {
+                ggml_backend_dev_t dev = model->dev_layer(il);
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    dev_name = ggml_backend_dev_name(dev);
+                }
+            }
+            if (dev_name != nullptr) {
+                LLAMA_LOG_ERROR("%s: -sm tensor needs at least two devices, but the split was built over %zu (%s); "
+                                "a one-device tensor split pre-allocates the weights in that device's buffer and "
+                                "aborts on the first tensor the backend cannot run. use -sm layer, or select a "
+                                "second device\n", __func__, model->get_split_state_ud.n_devices, dev_name);
+                return nullptr;
+            }
             LLAMA_LOG_WARN("%s: SPLIT_MODE_TENSOR being used for a single device is not recommended\n", __func__);
         }
     }
