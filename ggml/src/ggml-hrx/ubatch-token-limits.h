@@ -22,6 +22,7 @@
 // "unsupported HRX node 2: L2_NORM ... f32[128,16,1024,1]").
 
 #include <cstdint>
+#include <limits>
 
 namespace ggml::hrx {
 
@@ -40,6 +41,12 @@ inline constexpr int64_t kSetRowsKernelMaxTokens = 2048;
 // (llm.gated_delta_net.token_count range [1, 1048576]); the chained SSM_CONV and SET_ROWS have no
 // bound of their own. 65536 is above any ubatch llama.cpp builds here.
 inline constexpr int64_t kUbatchMaxTokens = 65536;
+
+// The plain get_rows_f32 gather has no token ceiling of its own: it runs ANY count as token chunks of at most
+// kSetRowsKernelMaxTokens (dispatch-get-rows.cpp), so a long ubatch costs chunk count, not a bound. kUbatchMaxTokens used
+// to bound it here, which put an encoder whose ubatch exceeds the cap back on the CPU while its matcher and its claim
+// shared the same refusal (BACKLOG line 35: the only ceiling left, and no model reaches it yet).
+inline constexpr int64_t kChunkedGatherTokenCeiling = std::numeric_limits<int64_t>::max();
 
 // Largest number of gated-delta-net rollback snapshots one node may carry. Nothing is allocated for this
 // number: llama_memory_recurrent sizes (1 + n_rs_seq) state planes, and

@@ -16191,6 +16191,48 @@ struct GetRowsChunk {
     const char *capacity;
 };
 
+// The same plan check by totals, for counts whose exact chunk list would be 33 lines: the gather is split into
+// `expected_chunks` dispatches that cover the whole token range in order, none above the kernel's 2048, and each takes
+// the capacity class of its own count. BACKLOG line 35: above kUbatchMaxTokens the plain gather used to be refused
+// outright, so this count produced no dispatch at all and the node fell to the CPU.
+static void require_get_rows_chunk_total(int64_t token_count, size_t expected_chunks) {
+    constexpr int64_t hidden_size = 256;
+    ggml_init_params params = {};
+    params.mem_size         = 4 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden_size, 8);
+    ggml_tensor * ids    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, token_count);
+    ggml_tensor * output = ggml_get_rows(ctx, weight, ids);
+    ggml_cgraph * graph  = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler scheduler;
+    REQUIRE(scheduler.schedule_graph(imported.graph, test_dispatch_target()));
+    REQUIRE(scheduler.plan().valid());
+    int64_t covered = 0;
+    size_t  chunks  = 0;
+    for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
+        if (kernel_name_for_id(dispatch.kernel.kernel_id) != "loom_libs:ggml_get_rows_f32") {
+            continue;
+        }
+        ++chunks;
+        const int64_t count = dispatch.kernel.integer_parameters.at("token_count");
+        REQUIRE(count >= 1 && count <= ggml::hrx::kSetRowsKernelMaxTokens);
+        REQUIRE(dispatch.bindings.size() == 3);
+        REQUIRE(dispatch.bindings[0].offset == static_cast<size_t>(covered) * sizeof(int32_t));          // ids slice
+        REQUIRE(dispatch.bindings[1].offset == 0);                                                       // weight shared
+        REQUIRE(dispatch.bindings[2].offset ==
+                static_cast<size_t>(covered * hidden_size) * sizeof(float));                             // output slice
+        covered += count;
+    }
+    REQUIRE(chunks == expected_chunks);
+    REQUIRE(covered == token_count);
+    ggml_free(ctx);
+}
+
 static void require_get_rows_chunks(int64_t token_count, const std::vector<GetRowsChunk> & expected) {
     constexpr int64_t hidden_size = 256;
     ggml_init_params params = {};
@@ -16323,6 +16365,11 @@ static void run_get_rows_token_capacity_class_checks() {
     require_get_rows_chunks(2049, { { 1025, "2048" }, { 1024, "1024" } });
     require_get_rows_chunks(4096, { { 2048, "2048" }, { 2048, "2048" } });
     require_get_rows_chunks(4097, { { 1366, "2048" }, { 1366, "2048" }, { 1365, "2048" } });
+    // BACKLOG line 35: the ceiling that used to sit at kUbatchMaxTokens is gone, because the chunk count carries any
+    // length. Both sides of the old bound, and the chunk count is what it costs: 65536 / 2048 = 32, and one more token
+    // makes 33 (the chunks stay equal, so a token longer means one more chunk, not a bigger last one).
+    require_get_rows_chunk_total(ggml::hrx::kUbatchMaxTokens, 32);
+    require_get_rows_chunk_total(ggml::hrx::kUbatchMaxTokens + 1, 33);
 }
 
 int main(int argc, char ** argv) {
