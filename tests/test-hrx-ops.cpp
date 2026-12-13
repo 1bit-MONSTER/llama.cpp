@@ -1356,7 +1356,9 @@ static void run_unary_f32_long_span_cpu_reference_case(bool scale) {
 // HRX claimed that SCALE (device_supports_op) but every scale matcher declined a non-finite bias, so a split holding it
 // failed at compute with "unsupported HRX node ... SCALE". The CPU computes x*0 + -INF = -INF for finite x; HRX must
 // schedule the subgraph and give the same values. bias 0 (the kv_state arm) is the control.
-static void run_scale_bias_view_row_cpu_reference_case(float bias) {
+// strided=false: a VIEW of one row (an alias, so only common.scale_bias_f32 takes it); strided=true: the first half
+// of every row, non-contiguous with contiguous rows as ggml_scale requires (common.scale_strided_f32). Every SCALE HRX claims must schedule, whatever scale and bias are.
+static void run_scale_bias_cpu_reference_case(float scale, float bias, bool strided) {
     constexpr int64_t ne0 = 1024, ne1 = 4;
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
@@ -1368,16 +1370,19 @@ static void run_scale_bias_view_row_cpu_reference_case(float bias) {
     ggml_context * hrx_ctx  = ggml_init(params);
     REQUIRE(cpu_ctx != nullptr && hrx_ctx != nullptr);
     auto build = [&](ggml_context * ctx, ggml_tensor ** x) {
-        *x                = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+        *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, ne1);
+        if (strided) {
+            return ggml_scale_bias(ctx, ggml_view_2d(ctx, *x, ne0 / 2, ne1, (*x)->nb[1], 0), scale, bias);
+        }
         ggml_tensor * row = ggml_view_1d(ctx, *x, ne0, 0);
-        row               = ggml_scale_bias(ctx, row, 0.0f, bias);
+        row               = ggml_scale_bias(ctx, row, scale, bias);
         return ggml_reshape_2d(ctx, row, ne0, 1);
     };
     ggml_tensor * cpu_x      = nullptr;
     ggml_tensor * hrx_x      = nullptr;
     ggml_tensor * cpu_output = build(cpu_ctx, &cpu_x);
     ggml_tensor * hrx_output = build(hrx_ctx, &hrx_x);
-    REQUIRE(ggml_backend_supports_op(hrx_backend, hrx_output->src[0]));
+    REQUIRE(ggml_backend_supports_op(hrx_backend, strided ? hrx_output : hrx_output->src[0]));
     ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
     ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
     ggml_build_forward_expand(cpu_graph, cpu_output);
@@ -1396,14 +1401,17 @@ static void run_scale_bias_view_row_cpu_reference_case(float bias) {
     ggml_backend_synchronize(hrx_backend);
     const std::vector<float> want = get_f32_tensor(cpu_backend, cpu_output);
     const std::vector<float> got  = get_f32_tensor(hrx_backend, hrx_output);
-    REQUIRE(want.size() == static_cast<size_t>(ne0) && got.size() == want.size());
+    REQUIRE(want.size() == static_cast<size_t>(strided ? ne0 / 2 * ne1 : ne0) && got.size() == want.size());
     for (size_t i = 0; i < want.size(); ++i) {
-        // by value, not bits: for bias 0 the CPU keeps the sign of x*0 (-0.0 for a negative x) and HRX adds +0.0;
-        // a NaN bias compares unequal to itself, so both sides must be NaN
-        if (std::isnan(bias)) {
-            REQUIRE(std::isnan(want[i]) && std::isnan(got[i]));
+        // by value, not bits: for scale 0 the CPU keeps the sign of x*0 (-0.0 for a negative x) and HRX adds +0.0;
+        // NaN compares unequal to itself, so a NaN must be NaN on both sides (x*inf is NaN where x is 0)
+        if (std::isnan(want[i])) {
+            REQUIRE(std::isnan(got[i]));
         } else {
-            REQUIRE(want[i] == bias && got[i] == want[i]);
+            REQUIRE(got[i] == want[i]);
+        }
+        if (scale == 0.0f && !std::isnan(bias)) {
+            REQUIRE(want[i] == bias);
         }
     }
     ggml_backend_buffer_free(cpu_buffer);
@@ -8238,11 +8246,21 @@ static void add_cases(test_runner::Suite & suite) {
     add(suite, "elementwise_span_cap_placement",
         [=] { run_elementwise_span_cap_placement_case(); });
     add(suite, "scale_bias_view_row_zero_cpu_reference",
-        [=] { run_scale_bias_view_row_cpu_reference_case(0.0f); });
+        [=] { run_scale_bias_cpu_reference_case(0.0f, 0.0f, false); });
     add(suite, "scale_bias_view_row_neg_inf_cpu_reference",
-        [=] { run_scale_bias_view_row_cpu_reference_case(-INFINITY); });
+        [=] { run_scale_bias_cpu_reference_case(0.0f, -INFINITY, false); });
     add(suite, "scale_bias_view_row_nan_cpu_reference",
-        [=] { run_scale_bias_view_row_cpu_reference_case(NAN); });
+        [=] { run_scale_bias_cpu_reference_case(0.0f, NAN, false); });
+    add(suite, "scale_bias_view_row_nan_scale_cpu_reference",
+        [=] { run_scale_bias_cpu_reference_case(NAN, 0.0f, false); });
+    add(suite, "scale_bias_view_row_inf_scale_cpu_reference",
+        [=] { run_scale_bias_cpu_reference_case(INFINITY, 0.0f, false); });
+    add(suite, "scale_bias_strided_cpu_reference",
+        [=] { run_scale_bias_cpu_reference_case(0.5f, 0.25f, true); });
+    add(suite, "scale_bias_strided_inf_scale_cpu_reference",
+        [=] { run_scale_bias_cpu_reference_case(INFINITY, 0.0f, true); });
+    add(suite, "scale_bias_strided_nan_bias_cpu_reference",
+        [=] { run_scale_bias_cpu_reference_case(1.0f, NAN, true); });
     if (std::getenv("HRX_OPS_LONG") != nullptr) {   // ~6.6 GB each: opt-in, absent (not a silent pass) without it
         add(suite, "scale_f32_long_span_cpu_reference",
             [=] { run_unary_f32_long_span_cpu_reference_case(true); });
