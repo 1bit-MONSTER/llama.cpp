@@ -400,14 +400,20 @@ static RopeMatch match_rope_f32(const Graph & graph, const GraphNode * node, Sta
     match.input_span_bytes   = input_span * sizeof(float);
     match.rope_mscale        = rope_mscale;
     match.mode               = rope_generic_kernel_mode(*params);
-    // Mode 3 reads the position section each pair selects (qwen4exp-hrx-support.h); the other modes ignore these, and
-    // the kernels declare section_dims >= 1.
-    if (match.mode == kRopeKernelModeSectioned) {
-        match.section_dims = static_cast<int64_t>(params->sections[0]) + params->sections[1] + params->sections[2] +
-                             params->sections[3];
-        match.section_t3   = 3 * static_cast<int64_t>(params->sections[0]);
-        match.section_h3   = 3 * static_cast<int64_t>(params->sections[1]);
-        match.section_w3   = 3 * static_cast<int64_t>(params->sections[2]);
+    // Modes 3 and 4 read the position section each pair selects (qwen4exp-hrx-support.h); the other modes ignore these,
+    // and the kernels declare section_dims >= 1. Mode 3 takes three times each section's size, mode 4 the block ends.
+    if (rope_kernel_mode_is_sectioned(match.mode)) {
+        const int64_t s0 = params->sections[0], s1 = params->sections[1], s2 = params->sections[2];
+        match.section_dims = s0 + s1 + s2 + params->sections[3];
+        if (match.mode == kRopeKernelModeSectionedBlocks) {
+            match.section_t3 = s0;
+            match.section_h3 = s0 + s1;
+            match.section_w3 = s0 + s1 + s2;
+        } else {
+            match.section_t3 = 3 * s0;
+            match.section_h3 = 3 * s1;
+            match.section_w3 = 3 * s2;
+        }
     }
     match.theta_bytes        = theta_data.size();
     match.freq_factors_bytes = freq_factors_bytes;
@@ -843,9 +849,9 @@ static bool match_rope_f32_dispatch(const DispatchMatchContext & context, Dispat
     const size_t head_span = static_cast<size_t>(match.head_count - 1) * static_cast<size_t>(match.input_stride1) +
                              static_cast<size_t>(match.head_size);
     const size_t out_row   = static_cast<size_t>(match.head_count * match.head_size) * sizeof(float);
-    // Mode 3 reads four position sections of the WHOLE token count, so a chunk keeps the whole positions buffer and is
-    // told where its tokens start; the other modes take their own slice of the one position per token.
-    const bool                     sectioned = match.mode == kRopeKernelModeSectioned;
+    // Modes 3 and 4 read four position sections of the WHOLE token count, so a chunk keeps the whole positions buffer and
+    // is told where its tokens start; the other modes take their own slice of the one position per token.
+    const bool                     sectioned = rope_kernel_mode_is_sectioned(match.mode);
     std::vector<TokenChunkBinding> chunked   = { { 1, static_cast<size_t>(match.input_stride2) * sizeof(float),
                                                    head_span * sizeof(float) },
                                                  { 4, out_row, out_row } };

@@ -2326,6 +2326,65 @@ static void run_graph_index_checks() {
     ggml_free(ctx);
 }
 
+// A standalone ROPE with position sections picks its kernel mode from how ggml_mrope_cache_init reads the sections:
+// IMROPE interleaves them (mode 3, three times each size), MROPE takes them in blocks (mode 4, the block ends), and an
+// MROPE whose every pair reads p_t is a plain NEOX rotation (mode 2). Qwen2.5-Omni's text layers are the mode 4 case
+// (sections {16, 24, 24, 0}); before mode 4 they had no matcher and strict placement refused 72 ROPEs.
+static void run_rope_sectioned_mode_checks() {
+    struct Case {
+        int          mode;
+        int          sections[4];
+        const char * kernel_mode;
+        const char * t3;
+        const char * h3;
+        const char * w3;
+    };
+    const Case cases[] = {
+        { GGML_ROPE_TYPE_MROPE, { 1, 1, 2, 0 }, "4", "1", "2", "4" },
+        { GGML_ROPE_TYPE_MROPE, { 2, 1, 1, 0 }, "4", "2", "3", "4" },
+        { GGML_ROPE_TYPE_IMROPE, { 1, 1, 2, 0 }, "3", "3", "3", "6" },
+        { GGML_ROPE_TYPE_MROPE, { 4, 0, 0, 0 }, "2", nullptr, nullptr, nullptr },
+    };
+    constexpr int64_t head_size   = 8;
+    constexpr int64_t head_count  = 2;
+    constexpr int64_t token_count = 3;
+    for (const Case & c : cases) {
+        ggml_init_params params = { 16 * 1024 * 1024, nullptr, true };
+        ggml_context *   ctx    = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        int           sections[4] = { c.sections[0], c.sections[1], c.sections[2], c.sections[3] };
+        ggml_tensor * input       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_size, head_count, token_count);
+        ggml_tensor * pos         = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * token_count);
+        ggml_tensor * output = ggml_rope_multi(ctx, input, pos, nullptr, head_size, sections, c.mode, 0, 10000.0f, 1.0f,
+                                               0.0f, 1.0f, 0.0f, 0.0f);
+        REQUIRE(output != nullptr);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, output);
+
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        REQUIRE(imported.graph.nodes().size() == 1);
+        ggml::hrx::DispatchScheduler scheduler;
+        REQUIRE(scheduler.schedule_graph(imported.graph, test_dispatch_target()));
+        REQUIRE(scheduler.plan().valid());
+        REQUIRE(scheduler.plan().dispatches.size() == 1);
+        const ggml::hrx::Dispatch & dispatch = scheduler.plan().dispatches.front();
+        REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) == "loom_libs:ggml_rope_f32");
+        require_compile_parameter(dispatch, "ggml.rope_f32.mode", c.kernel_mode);
+        if (c.t3 != nullptr) {
+            require_compile_parameter(dispatch, "ggml.rope_f32.section_dims", "4");
+            require_compile_parameter(dispatch, "ggml.rope_f32.section_t3", c.t3);
+            require_compile_parameter(dispatch, "ggml.rope_f32.section_h3", c.h3);
+            require_compile_parameter(dispatch, "ggml.rope_f32.section_w3", c.w3);
+        }
+        const ggml::hrx::CommandProgram commands = ggml::hrx::build_command_program(
+            imported.graph, scheduler.plan(), ggml::hrx::get_qwen_kernel_corpus(), "gfx1151");
+        REQUIRE(commands.valid());
+        REQUIRE(command_program_verifies(commands));
+        ggml_free(ctx);
+    }
+}
+
 static void run_rope_set_rows_dispatch_checks() {
     ggml_init_params params = {};
     params.mem_size         = 1024 * 1024;
@@ -16441,6 +16500,7 @@ int main(int argc, char ** argv) {
         { "external_write_retarget_offset", [] { run_external_write_retarget_offset_checks(); } },
         { "graph_index", [] { run_graph_index_checks(); } },
         { "rope_set_rows_dispatch", [] { run_rope_set_rows_dispatch_checks(); } },
+        { "rope_sectioned_mode", [] { run_rope_sectioned_mode_checks(); } },
         { "get_rows_token_capacity_class", [] { run_get_rows_token_capacity_class_checks(); } },
         { "graph_traversal", [] { run_graph_traversal_checks(); } },
         { "qwen_token_embedding_dispatch", [] { run_qwen_token_embedding_dispatch_checks(); } },

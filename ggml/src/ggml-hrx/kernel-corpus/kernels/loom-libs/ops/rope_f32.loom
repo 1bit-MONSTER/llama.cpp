@@ -30,7 +30,10 @@ config.decl @ggml.rope_f32.position_sign : f32
 // positions buffer holds four sections of token_count values (t, h, w, e) and each rotated pair reads the section
 // its index selects, as ggml_mrope_cache_init does: sector = pair rem section_dims; sector rem 3 picks h (1), w (2)
 // or t (0) while sector < 3 x that section's size, and e otherwise. The pairing is mode 2's.
-config.decl @ggml.rope_f32.mode : %value: index where [range(%value, 0, 3)]
+// mode 4: the same with the sections in blocks (GGML_ROPE_TYPE_MROPE, Qwen2-VL / Qwen2.5-Omni): section_t3, section_h3
+// and section_w3 then hold where the t, h and w blocks end (s0, s0 + s1, s0 + s1 + s2); a sector before the first end
+// reads t, before the second h, before the third w, and e otherwise.
+config.decl @ggml.rope_f32.mode : %value: index where [range(%value, 0, 4)]
 
 config.decl @ggml.rope_f32.section_dims : %value: index where [range(%value, 1, 1024)]
 
@@ -88,7 +91,10 @@ template.def<@ggml.rope_f32.body> device @ggml_rope_f32_body(%token_count: index
   %is_neox = index.cmp eq, %mode, %mode_neox : index
   %is_normal = index.cmp eq, %mode, %c0 : index
   %mode_sectioned = index.constant 3 : index
-  %is_sectioned = index.cmp eq, %mode, %mode_sectioned : index
+  %is_interleaved = index.cmp eq, %mode, %mode_sectioned : index
+  %mode_blocks = index.constant 4 : index
+  %is_blocks = index.cmp eq, %mode, %mode_blocks : index
+  %is_sectioned = scalar.ori %is_interleaved, %is_blocks : i1
   %section_dims0 = config.get @ggml.rope_f32.section_dims : index
   %section_dims = index.assume %section_dims0 [range(%section_dims0, 1, 1024)] : index
   %section_t3 = config.get @ggml.rope_f32.section_t3 : index
@@ -156,7 +162,11 @@ template.def<@ggml.rope_f32.body> device @ggml_rope_f32_body(%token_count: index
       %is_t_a = scalar.andi %kind_t_a, %in_t_a : i1
       %section_te_a = scf.select %is_t_a, %sc0, %sc3 : index
       %section_wte_a = scf.select %is_w_a, %sc2, %section_te_a : index
-      %section_a = scf.select %is_h_a, %sc1, %section_wte_a : index
+      %section_i_a = scf.select %is_h_a, %sc1, %section_wte_a : index
+      %section_wb_a = scf.select %in_w_a, %sc2, %sc3 : index
+      %section_hb_a = scf.select %in_h_a, %sc1, %section_wb_a : index
+      %section_tb_a = scf.select %in_t_a, %sc0, %section_hb_a : index
+      %section_a = scf.select %is_blocks, %section_tb_a, %section_i_a : index
       %section_base_a = index.mul %section_a, %section_stride : index
       %position_index_a0 = index.add %section_base_a, %section_token : index
       %sector_b = index.rem %next_pair, %section_dims : index
@@ -172,7 +182,11 @@ template.def<@ggml.rope_f32.body> device @ggml_rope_f32_body(%token_count: index
       %is_t_b = scalar.andi %kind_t_b, %in_t_b : i1
       %section_te_b = scf.select %is_t_b, %sc0, %sc3 : index
       %section_wte_b = scf.select %is_w_b, %sc2, %section_te_b : index
-      %section_b = scf.select %is_h_b, %sc1, %section_wte_b : index
+      %section_i_b = scf.select %is_h_b, %sc1, %section_wte_b : index
+      %section_wb_b = scf.select %in_w_b, %sc2, %sc3 : index
+      %section_hb_b = scf.select %in_h_b, %sc1, %section_wb_b : index
+      %section_tb_b = scf.select %in_t_b, %sc0, %section_hb_b : index
+      %section_b = scf.select %is_blocks, %section_tb_b, %section_i_b : index
       %section_base_b = index.mul %section_b, %section_stride : index
       %position_index_b0 = index.add %section_base_b, %section_token : index
       %section_positions0 = index.mul %section_stride, %sc4 : index

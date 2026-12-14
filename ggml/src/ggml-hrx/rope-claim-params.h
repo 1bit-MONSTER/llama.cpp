@@ -28,7 +28,7 @@
 //
 //   * the attention fusion (llm/dispatch-attention-qkv.cpp): n_dims == head_size, mode NORMAL;
 //   * the ROPE + SET_ROWS registration (common/dispatch-rope-set-rows.cpp): 4 <= n_dims <= head_size,
-//     n_dims a multiple of 4, mode NORMAL / NEOX / a collapsible IMROPE.
+//     n_dims a multiple of 4, mode NORMAL / NEOX / an IMROPE or MROPE (collapsible or sectioned).
 //
 // Their union is what the claim may assert. Both predicates live here, the two matchers call them and
 // the claim calls the union, so a matcher can be narrowed without the claim silently going stale -
@@ -60,7 +60,7 @@ inline bool rope_params_supported_by_rope_set_rows(const RopeParams & params, in
     if (params.n_offs != 0) { return false; }
     const bool supported_mode = params.mode == GGML_ROPE_TYPE_NORMAL || params.mode == GGML_ROPE_TYPE_NEOX ||
                                 rope_mode_is_collapsible_imrope(params) || rope_mode_is_sectioned_imrope(params) ||
-                                rope_mode_is_collapsible_mrope(params);
+                                rope_mode_is_collapsible_mrope(params) || rope_mode_is_sectioned_mrope(params);
     return params.n_dims >= 4 && params.n_dims <= head_size && params.n_dims % 4 == 0 && supported_mode &&
            std::isfinite(params.freq_base) && params.freq_base > 0.0f && std::isfinite(params.freq_scale) &&
            params.freq_scale > 0.0f && std::isfinite(params.ext_factor) && std::isfinite(params.attn_factor);

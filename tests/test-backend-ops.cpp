@@ -6916,6 +6916,14 @@ struct test_rope : public test_case {
                     // every rotated pair reads p_t: the sections of a DFlash draft for an M-RoPE target ({64,0,0,0} at n_dims 128)
                     rope_sections[0] = n_dims/2; rope_sections[1] = 0; rope_sections[2] = 0;
                 }
+                if (v & 16) {
+                    // Qwen2-VL / Qwen2.5-Omni text layers ({16,24,24,0} at n_dims 128): the pairs reach the w block
+                    rope_sections[0] = n_dims/8; rope_sections[1] = 3*n_dims/16; rope_sections[2] = 3*n_dims/16;
+                }
+                if (v & 32) {
+                    // four equal blocks: the last quarter of the pairs reads p_e
+                    rope_sections[0] = rope_sections[1] = rope_sections[2] = rope_sections[3] = n_dims/8;
+                }
                 if (forward) {
                     if (inplace) {
                         out = ggml_rope_multi_inplace(ctx, a, pos, freq, n_dims, rope_sections, mode, 0, 10000.0f, fs, ef, af, 1.0f, 1.0f);
@@ -10965,6 +10973,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t ne1 : {32, 8}) {
         for (int64_t ne2 : {2, 512}) {
             test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {128, ne1, ne2, 1}, 128, GGML_ROPE_TYPE_MROPE, 512, 1.0f, 0.0f, 1.0f, false, 8));
+        }
+    }
+    // M-RoPE with its sections in blocks, every block reached (Qwen2.5-Omni-3B: 16 q / 2 kv heads; v & 32 reaches p_e)
+    for (int v : {16, 32}) {
+        for (int64_t ne1 : {16, 2}) {
+            for (int64_t ne2 : {2, 512}) {
+                for (bool ff : {false, true}) {
+                    test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {128, ne1, ne2, 1}, 128, GGML_ROPE_TYPE_MROPE, 512, 1.0f, 0.0f, 1.0f, ff, v));
+                }
+            }
         }
     }
     // partial rotation
