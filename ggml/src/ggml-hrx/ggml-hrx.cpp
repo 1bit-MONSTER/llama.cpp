@@ -754,6 +754,11 @@ static void placement_observer(ggml_backend_sched_t sched, ggml_cgraph * graph, 
         facts.is_matmul   = node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID;
         facts.src0_present = node->src[0] != nullptr;
         facts.src0_ne0     = node->src[0] != nullptr ? node->src[0]->ne[0] : 0;
+        if (node->op == GGML_OP_SOFT_MAX) {
+            float max_bias = 0.0f;   // op_params: scale, max_bias (ggml_soft_max_ext)
+            std::memcpy(&max_bias, (const char *) node->op_params + sizeof(float), sizeof(float));
+            facts.alibi_softmax = max_bias != 0.0f;
+        }
         for (int s = 0; s < GGML_MAX_SRC && !facts.src_host_weight; ++s) {
             const ggml_tensor * src = node->src[s];
             if (src != nullptr && ggml::hrx::host_weight_is_host_resident(src->view_src != nullptr ? src->view_src : src)) {
