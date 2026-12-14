@@ -59,11 +59,27 @@ int main() {
     }
     // 6. Default-constructed facts: nothing named, nothing excused.
     expect(placement_node_is_by_design(placement_node_facts{}), false, "empty facts are unexplained");
+    // 7. An ALiBi softmax (SOFT_MAX, max_bias != 0): every HRX softmax/attention matcher refuses max_bias
+    //    (dispatch-softmax-mask, -mask-sink, small-rows, flash-attention), so no HRX schedule exists -- the #991 kind.
+    //    jina-reranker-v1-tiny-en's 4 kq_soft_max nodes are this, and strict aborted the model at load on them
+    //    (Lemonade LLM suite test_018_reranking, 500; BACKLOG cl-review 12-14).
+    {
+        placement_node_facts f;
+        f.src0_present = true, f.src0_ne0 = 256, f.alibi_softmax = true;
+        expect(placement_node_is_by_design(f), true, "an ALiBi softmax is by design");
+    }
+    // 8. THE OTHER SIDE for softmax: one with no ALiBi and no other reason stays unexplained, so a plain softmax that
+    //    loses its matcher still aborts under strict.
+    {
+        placement_node_facts f;
+        f.src0_present = true, f.src0_ne0 = 256;
+        expect(placement_node_is_by_design(f), false, "a softmax with max_bias 0 stays unexplained");
+    }
 
     if (failures != 0) {
         std::printf("test-hrx-placement-classification: %d failure(s)\n", failures);
         return 1;
     }
-    std::printf("test-hrx-placement-classification: all cases ok (6 arms, both sides of STRICT)\n");
+    std::printf("test-hrx-placement-classification: all cases ok (8 arms, both sides of STRICT)\n");
     return 0;
 }
