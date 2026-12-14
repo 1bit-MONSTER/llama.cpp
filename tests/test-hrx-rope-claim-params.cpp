@@ -181,19 +181,36 @@ int main() {
     }
     {
         // An MROPE whose sections send pairs to p_h/p_w (test-backend-ops' {n/3, n/3, n/3, 0}, or {32,32,0,0}:
-        // pairs 32..63 read p_h) is not a NEOX rotation, so it stays unclaimed.
+        // pairs 32..63 read p_h) is not a NEOX rotation -- it is the block-sectioned M-ROPE of fork #655 (kernel mode 4),
+        // which rope_set_rows DOES serve. Before #655 these were "unclaimed"; the shapes stayed, the expectation moved.
         RopeParams params  = text_rotation(128, 128);
         params.mode        = GGML_ROPE_TYPE_MROPE;
         params.sections[0] = 42;
         params.sections[1] = 42;
         params.sections[2] = 42;
         REQUIRE(!rope_mode_is_collapsible_mrope(params));
-        REQUIRE(!rope_params_supported_by_rope_set_rows(params, 128));
+        REQUIRE(rope_mode_is_sectioned_mrope(params));
+        REQUIRE(rope_params_supported_by_rope_set_rows(params, 128));
+        REQUIRE(rope_generic_kernel_mode(params) == kRopeKernelModeSectionedBlocks);
         params.sections[0] = 32;
         params.sections[1] = 32;
         params.sections[2] = 0;
         REQUIRE(!rope_mode_is_collapsible_mrope(params));
-        REQUIRE(!rope_params_supported_by_rope_set_rows(params, 128));
+        REQUIRE(rope_mode_is_sectioned_mrope(params));
+        REQUIRE(rope_params_supported_by_rope_set_rows(params, 128));
+        REQUIRE(rope_generic_kernel_mode(params) == kRopeKernelModeSectionedBlocks);
+        // ... and a section sum that neither collapses nor fits the block kernel's range (n_dims/2 .. n_dims) is
+        // still refused: the positive above must not have become a blanket "any MROPE is fine".
+        {
+            RopeParams wide   = text_rotation(128, 128);
+            wide.mode         = GGML_ROPE_TYPE_MROPE;
+            wide.sections[0]  = 64;
+            wide.sections[1]  = 64;
+            wide.sections[2]  = 64;
+            REQUIRE(!rope_mode_is_collapsible_mrope(wide));
+            REQUIRE(!rope_mode_is_sectioned_mrope(wide));
+            REQUIRE(!rope_params_supported_by_rope_set_rows(wide, 128));
+        }
         // the vision rotation carries the MROPE bit (24 & 8) but is its own mode: still refused
         params.mode        = GGML_ROPE_TYPE_VISION;
         params.sections[0] = 64;
