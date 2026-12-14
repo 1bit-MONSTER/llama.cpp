@@ -124,9 +124,31 @@ inline bool rope_mode_is_sectioned_imrope(const RopeParams & params) {
            sect_dims >= 1 && sect_dims <= 1024 && sect_dims >= params.n_dims / 2 && sect_dims <= params.n_dims;
 }
 
-// The mode for the two generic kernels, which have the sectioned path; the fused kernels keep rope_kernel_mode().
+// Mode 4 of the same two kernels: a non-interleaved M-RoPE (GGML_ROPE_TYPE_MROPE, Qwen2-VL / Qwen2.5-Omni text layers,
+// sections {16, 24, 24, 0} at n_dims 128) that does not collapse to NEOX. ggml_mrope_cache_init gives each pair the
+// section of the block its sector falls in: [0, s0) t, [s0, s0 + s1) h, [s0 + s1, s0 + s1 + s2) w, then e. The kernels
+// read those three block ends from section_t3 / section_h3 / section_w3. Claimed over the same section sums as mode 3.
+constexpr int kRopeKernelModeSectionedBlocks = 4;
+
+inline bool rope_mode_is_sectioned_mrope(const RopeParams & params) {
+    if (params.mode != GGML_ROPE_TYPE_MROPE || rope_mode_is_collapsible_mrope(params)) {
+        return false;
+    }
+    const int64_t sect_dims = static_cast<int64_t>(params.sections[0]) + params.sections[1] + params.sections[2] + params.sections[3];
+    return params.sections[0] >= 0 && params.sections[1] >= 0 && params.sections[2] >= 0 && params.sections[3] >= 0 &&
+           sect_dims >= 1 && sect_dims <= 1024 && sect_dims >= params.n_dims / 2 && sect_dims <= params.n_dims;
+}
+
+inline bool rope_kernel_mode_is_sectioned(int64_t mode) {
+    return mode == kRopeKernelModeSectioned || mode == kRopeKernelModeSectionedBlocks;
+}
+
+// The mode for the two generic kernels, which have the sectioned paths; the fused kernels keep rope_kernel_mode().
 inline int rope_generic_kernel_mode(const RopeParams & params) {
-    return rope_mode_is_sectioned_imrope(params) ? kRopeKernelModeSectioned : rope_kernel_mode(params);
+    if (rope_mode_is_sectioned_imrope(params)) {
+        return kRopeKernelModeSectioned;
+    }
+    return rope_mode_is_sectioned_mrope(params) ? kRopeKernelModeSectionedBlocks : rope_kernel_mode(params);
 }
 
 // Routed-expert weight types that the HRX MUL_MAT_ID kernels cannot execute
