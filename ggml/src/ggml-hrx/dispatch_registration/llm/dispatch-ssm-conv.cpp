@@ -2,7 +2,6 @@
 #include "dispatch-ssm-conv-chunked.h"
 #include "ubatch-token-limits.h"
 
-#include "../common/dispatch-binary-common.h"
 #include "../common/dispatch-mul-mat-common.h"
 #include "../common/dispatch-q4k-packed-tail.h"
 
@@ -34,11 +33,12 @@ static constexpr KernelCatalogRef kSsmConvDecodeKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "llm_ssm_conv_dconv4_silu_decode_f32");
 static constexpr KernelCatalogRef kSsmConvRollbackKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "llm_ssm_conv_dconv4_silu_rollback_f32");
+static constexpr KernelCatalogRef kLfmDconv3Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "llm_ssm_conv_lfm_dconv3_state_f32");
+
 static constexpr KernelCatalogRef kSsmConvGenericKernel = GGML_HRX_KERNEL_REF("loom_libs", "llm_ssm_conv_f32");
 static constexpr KernelCatalogRef kSsmConvGenericBinaryKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "llm_ssm_conv_binary_f32");
-static constexpr KernelCatalogRef kLfmDconv3Kernel =
-    GGML_HRX_KERNEL_REF("loom_libs", "llm_ssm_conv_lfm_dconv3_state_f32");
 
 static const Value * graph_value(const Graph & graph, ValueId id) {
     return graph.values().find(id);
@@ -543,13 +543,18 @@ static bool try_match_binary_fusion(const Graph & graph, SsmConvCoreMatch & matc
     }
 
     const GraphNode *    binary = consumers.front();
-    const CommonBinaryMatch binary_match =
-        common_match_binary_consumer(binary, match.conv_output->id, kCommonArithmeticBinaryKinds);
-    if (!binary_match.matched()) {
+    const BinaryParams * params = op_params_as<BinaryParams>(binary->params);
+    if (params == nullptr || params->op != BinaryKind::Mul) {
         return false;
     }
 
-    const Value * operand = graph_value(graph, binary_match.operand);
+    const bool conv_is_lhs = binary->inputs[0] == match.conv_output->id;
+    const bool conv_is_rhs = binary->inputs[1] == match.conv_output->id;
+    if (conv_is_lhs == conv_is_rhs) {
+        return false;
+    }
+
+    const Value * operand = graph_value(graph, conv_is_lhs ? binary->inputs[1] : binary->inputs[0]);
     const Value * output  = graph_value(graph, binary->output);
     if (!is_f32(operand) || output == nullptr || output->type != GGML_TYPE_F32 || !packed_f32_layout(*operand) ||
         !packed_f32_layout(*output) || !same_shape(*operand, *match.conv_output) ||
@@ -561,17 +566,16 @@ static bool try_match_binary_fusion(const Graph & graph, SsmConvCoreMatch & matc
     match.binary         = binary;
     match.binary_operand = operand;
     match.output         = output;
-    match.binary_op      = binary_match.kind;
-    match.binary_lhs     = binary_match.producer_is_lhs;
+    match.binary_op      = params->op;
+    match.binary_lhs     = conv_is_lhs;
     return true;
 }
 
 static void set_generic_ssm_conv_parameters(KernelSpecialization & kernel, const SsmConvCoreMatch & match) {
     set_compile_parameter(kernel, "llm.ssm_conv.generic.d_conv", match.d_conv);
     set_compile_parameter(kernel, "llm.ssm_conv.generic.d_inner", match.d_inner);
-    kernel.integer_parameters.emplace("n_t", match.token_count);
-    kernel.integer_parameters.emplace("n_s", match.sequence_count);
-    kernel.workload_specialization = WorkloadSpecialization::Dynamic;
+    set_compile_parameter(kernel, "llm.ssm_conv.generic.n_t", match.token_count);
+    set_compile_parameter(kernel, "llm.ssm_conv.generic.n_s", match.sequence_count);
     set_compile_parameter(kernel, "llm.ssm_conv.generic.unary_op", unary_kind_config_value(match.unary_op));
     set_compile_parameter(kernel, "llm.ssm_conv.generic.workgroup_size", 256);
 }
@@ -734,8 +738,9 @@ static bool match_ssm_conv_generic_dispatch(const DispatchMatchContext & context
     dispatch.bindings.push_back({ match.window->id, 0, match.window->byte_count });
     dispatch.bindings.push_back({ match.filter->id, 0, match.filter->byte_count });
     if (match.has_binary_fusion()) {
-        common_set_binary_compile_parameters(dispatch.kernel, "llm.ssm_conv.generic.binary_op",
-                                             "llm.ssm_conv.generic.binary_lhs", match.binary_op, match.binary_lhs);
+        dispatch.kernel.compile_parameters.emplace("llm.ssm_conv.generic.binary_op",
+                                                   std::to_string(binary_kind_config_value(match.binary_op)));
+        dispatch.kernel.compile_parameters.emplace("llm.ssm_conv.generic.binary_lhs", match.binary_lhs ? "1" : "0");
         dispatch.bindings.push_back({ match.binary_operand->id, 0, match.binary_operand->byte_count });
     }
     dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
@@ -744,12 +749,12 @@ static bool match_ssm_conv_generic_dispatch(const DispatchMatchContext & context
 }
 
 static bool match_mul_mat_conv4_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
-    const CommonMulMatMatch mat =
-        common_match_mul_mat_any_format(context.graph, context.root_node, kMulMatConv4Kernel, false);
+    const CommonMulMatMatch mat = common_match_mul_mat_any_format(
+        context.graph, context.root_node, kMulMatConv4Kernel, false);
     if (!mat.matched() || !context.graph.has_index() || mat.token_count != 512 ||
         (mat.weight->type != GGML_TYPE_Q4_K && mat.weight->type != GGML_TYPE_Q6_K) ||
-        mat.weight->alias_source.value >= 0 || mat.input_size % 256 != 0 || mat.output_size % 64 != 0 ||
-        mat.output_size / 64 < 32 ||
+        mat.weight->alias_source.value >= 0 || mat.input_size % 256 != 0 ||
+        mat.output_size % 64 != 0 || mat.output_size / 64 < 32 ||
         !common_mul_mat_uses_k16_major_f16(mat.weight_format, mat.input_size, mat.output_size, mat.token_count)) {
         return false;
     }
@@ -780,8 +785,8 @@ static bool match_mul_mat_conv4_dispatch(const DispatchMatchContext & context, D
         value = graph_value(context.graph, consumer->output);
     }
     const SsmConvPrefillMatch conv = match_ssm_conv_prefill(context.graph, concat);
-    if (!conv.matched() || conv.x->id != mat.output->id || conv.sequence_count != 1 || conv.token_count != 512 ||
-        conv.cache_updates.size() != 1) {
+    if (!conv.matched() || conv.x->id != mat.output->id || conv.sequence_count != 1 ||
+        conv.token_count != 512 || conv.cache_updates.size() != 1) {
         return false;
     }
     const Value * window = graph_value(context.graph, conv.concat->output);
@@ -793,8 +798,7 @@ static bool match_mul_mat_conv4_dispatch(const DispatchMatchContext & context, D
     for (const Value * input : {conv.state, conv.filter}) {
         const GraphNode * producer = context.graph.index().producer(input->id);
         size_t index = 0;
-        if (producer != nullptr &&
-            (!context.graph.index().node_index(producer, index) || !context.covered_nodes[index])) {
+        if (producer != nullptr && (!context.graph.index().node_index(producer, index) || !context.covered_nodes[index])) {
             if (input == conv.filter) {
                 return false;
             }
@@ -834,24 +838,21 @@ static bool match_mul_mat_conv4_dispatch(const DispatchMatchContext & context, D
     set_compile_parameter(dispatch.kernel, "ggml.mul_mat.output_size", mat.output_size);
     // engine #2137: Q6_K in the packed rows (format 46) where prefill reads this weight packed elsewhere, so the fused
     // kernel shares that copy instead of adding a stored one. Not for a weight a GET_ROWS also reads stored.
-    // b148 #181: the row64 policy for Q6_K, and Q4_K conv4 binds row64 even when the model policy is off.
-    const bool q4_weight = mat.weight->type == GGML_TYPE_Q4_K;
-    const bool q6_weight = mat.weight->type == GGML_TYPE_Q6_K;
-    const bool q6_row64  = context.row64_weight_policy && q6_weight && dispatch_weight_layout_eligible(*mat.weight);
-    bool q6_packed = q6_weight && q6k_packed_rows_weight_ok(*mat.weight, mat.input_size, mat.output_size) &&
+    bool q6_packed = mat.weight->type == GGML_TYPE_Q6_K &&
+                     q6k_packed_rows_weight_ok(*mat.weight, mat.input_size, mat.output_size) &&
                      q6k_packed_rows_enabled(*mat.weight);
     for (const GraphNode * consumer : context.graph.index().consumers(mat.weight->id)) {
         if (consumer != nullptr && consumer->op == GGML_OP_GET_ROWS) {
             q6_packed = false;
         }
     }
-    set_compile_parameter(dispatch.kernel, "ggml.mul_mat.weight_format",
-                          q4_weight ? 44 : ((q6_row64 || q6_packed) ? 46 : 6));
+    const int64_t weight_format = mat.weight->type == GGML_TYPE_Q4_K ? 4 : q6_packed ? 46 : 6;
+    set_compile_parameter(dispatch.kernel, "ggml.mul_mat.weight_format", weight_format);
     dispatch.bindings.push_back(activation);
-    if (q4_weight) {
+    if (mat.weight->type == GGML_TYPE_Q4_K) {
         dispatch.bindings.push_back({mat.weight->id, 0, mat.weight->byte_count, kQ4KPackedK256Row64Layout,
                                      mat.weight->type, mat.input_size, mat.output_size, mat.weight->byte_count});
-    } else if (q6_packed || q6_row64) {
+    } else if (q6_packed) {
         dispatch.bindings.push_back({mat.weight->id, 0, mat.weight->byte_count, kQ6KPackedK256Row64ScaleRowLayout,
                                      mat.weight->type, mat.input_size, mat.output_size, mat.weight->byte_count});
     } else {
