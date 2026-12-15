@@ -1,16 +1,20 @@
 #include "dispatch-get-rows.h"
 
+#include "dispatch-get-rows-support.h"
+#include "dispatch-query-chunks.h"
+#include "dispatch-token-chunks.h"
+
 #include "../qwen/dispatch-llm-profiles.h"
+#include "ubatch-token-limits.h"
 #include "dispatch-activation-publication.h"
 #include "dispatch-mul-mat-common.h"
 #include "dispatch-mul-mat-weight-format.h"
 #include "ggml.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
 
-#include <array>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,18 +23,25 @@ namespace ggml::hrx {
 namespace {
 
 static constexpr KernelCatalogRef kGetRowsF32Kernel     = GGML_HRX_KERNEL_REF("loom_libs", "ggml_get_rows_f32");
+static constexpr KernelCatalogRef kGetRowsScaleF32Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_get_rows_scale_f32");
+static constexpr KernelCatalogRef kGetRowsRmsNormBinaryQ8_1X4F16Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_get_rows_rmsnorm_binary_q8_1_x4_f16");
 static constexpr KernelCatalogRef kGetRowsScalar3dF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_get_rows_scalar_3d_f32");
 static constexpr KernelCatalogRef kRepeatScalar3dF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_repeat_scalar_3d_f32");
 static constexpr KernelCatalogRef kGetRowsF32NextKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_get_rows_f32_next");
-static constexpr KernelCatalogRef kGetRowsScaleF32Kernel =
-    GGML_HRX_KERNEL_REF("loom_libs", "ggml_get_rows_scale_f32");
-static constexpr KernelCatalogRef kGetRowsRmsNormBinaryQ8_1X4F16Kernel =
-    GGML_HRX_KERNEL_REF("loom_libs", "ggml_get_rows_rmsnorm_binary_q8_1_x4_f16");
 static constexpr int64_t          kMaximumHiddenElements = int64_t{ 1 } << 30;
 static constexpr int64_t          kQ1_0GetRowsFormat    = 10;
-static constexpr int64_t          kMaxGetRowsRowCount   = 262208;
+static constexpr int64_t          kQwenHiddenSize       = kQwen30BMoeDispatchProfile.hidden_size;
+static constexpr int64_t          kQwenVocabularyCount  = 151936;
+// 2^18 + 64 was the Qwen vocabulary bound; a per-layer token embedding table is 320,001,536 rows
+// (Qwen3.8-Flash-Next), so the cap follows the kernel's own id range (engine #572). DeepSeek-V4.1's Engram
+// table is 768,022,850 rows (256 x 768,022,850, IQ4_NL), which is past 2^29: the id range is 2^30 now. The ids
+// are I32, so this keeps a 2x margin to INT32_MAX, and the row byte offset is computed in `offset` (64 bit):
+// worst case here is 2^30 * 144 B = 155 GB, far past 32-bit.
+static constexpr int64_t          kMaxGetRowsRowCount   = 1073741824;
 
 static const Value * graph_value(const Graph & graph, ValueId id) {
     return graph.values().find(id);
@@ -57,14 +68,6 @@ static bool is_supported_token_count(int64_t token_count) {
     return token_count >= 1 && token_count <= 2048;
 }
 
-static int64_t token_capacity_class(int64_t token_count) {
-    int64_t capacity = 1;
-    while (capacity < token_count) {
-        capacity *= 2;
-    }
-    return capacity;
-}
-
 static bool is_supported_row_count(int64_t row_count) {
     return row_count >= 1 && row_count <= kMaxGetRowsRowCount;
 }
@@ -73,11 +76,71 @@ static std::string to_config_value(int64_t value) {
     return std::to_string(value);
 }
 
+// engine#3340: the float configs (get_rows_scale's scale and bias, get_rows_rmsnorm's epsilon) used to reach the
+// int64_t overload above and were truncated: residual_scale 0.2475 compiled as 0, so the fused get_rows + scale wrote
+// zeros and MiniCPM4-8B's last layer lost its attention term. Nine significant digits round-trip an f32.
 static std::string to_config_value(float value) {
-    std::ostringstream out;
-    out.precision(9);
-    out << value;
-    return out.str();
+    return common_to_config_value(value);
+}
+
+static size_t row_byte_count(ggml_type type, int64_t token_count, int64_t hidden_size) {
+    if (token_count <= 0 || hidden_size <= 0) {
+        return 0;
+    }
+    return static_cast<size_t>(token_count) * ggml_row_size(type, hidden_size);
+}
+
+static bool is_qwen_q6k_q8_consumer(const Graph & graph, const GraphNode * consumer, const Value & input) {
+    if (consumer == nullptr || consumer->op != GGML_OP_MUL_MAT || consumer->inputs.size() != 2 ||
+        consumer->inputs[1] != input.id) {
+        return false;
+    }
+
+    const Value * weight = graph_value(graph, consumer->inputs[0]);
+    const Value * output = graph_value(graph, consumer->output);
+    if (weight == nullptr || output == nullptr || weight->type != GGML_TYPE_Q6_K || output->type != GGML_TYPE_F32 ||
+        !weight->contiguous || !output->contiguous) {
+        return false;
+    }
+
+    return input.ne[0] == kQwenHiddenSize && input.ne[1] == 1 && input.ne[2] == 1 && input.ne[3] == 1 &&
+           weight->ne[0] == kQwenHiddenSize && weight->ne[1] == kQwenVocabularyCount && weight->ne[2] == 1 &&
+           weight->ne[3] == 1 && output->ne[0] == kQwenVocabularyCount && output->ne[1] == 1 && output->ne[2] == 1 &&
+           output->ne[3] == 1;
+}
+
+static void append_unique_demand(std::vector<ggml_type> & demands, ggml_type type) {
+    if (std::find(demands.begin(), demands.end(), type) == demands.end()) {
+        demands.push_back(type);
+    }
+}
+
+static std::vector<ggml_type> collect_alternate_demands(const Graph & graph, const Value & value) {
+    std::vector<ggml_type> demands;
+    if (!graph.has_index()) {
+        return demands;
+    }
+
+    const std::vector<const GraphNode *> & consumers = graph.index().consumers(value.id);
+    for (const GraphNode * consumer : consumers) {
+        if (is_qwen_q6k_q8_consumer(graph, consumer, value)) {
+            append_unique_demand(demands, GGML_TYPE_Q8_1);
+        }
+    }
+    return demands;
+}
+
+static const char * alternate_name(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q8_1:
+            return "common.get_rows.q8_1_x4";
+        case GGML_TYPE_F16:
+            return "common.get_rows.f16";
+        case GGML_TYPE_F32:
+            return "common.get_rows.f32";
+        default:
+            return "common.get_rows.next";
+    }
 }
 
 static bool get_rows_format_for_type(ggml_type type, int64_t & format) {
@@ -137,25 +200,15 @@ struct GetRowsScaleMatch {
         return rows.matched() && scale_node != nullptr && output != nullptr;
     }
 };
+static bool add_common_compile_parameters(Dispatch & dispatch, const GetRowsMatch & match, bool capacity_class);
+static void add_common_integer_parameters(Dispatch & dispatch, const GetRowsMatch & match);
 
-static void add_common_compile_parameters(Dispatch & dispatch, const GetRowsMatch & match) {
-    dispatch.kernel.compile_parameters.emplace("ggml.get_rows_f32.token_capacity", to_config_value(match.token_count));
-    dispatch.kernel.compile_parameters.emplace("ggml.get_rows_f32.hidden_capacity", to_config_value(match.hidden_size));
-    dispatch.kernel.compile_parameters.emplace("ggml.get_rows_f32.weight_format",
-                                               to_config_value(match.weight_format_value));
-}
-
-static void add_common_integer_parameters(Dispatch & dispatch, const GetRowsMatch & match) {
-    dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
-    dispatch.kernel.integer_parameters.emplace("row_count", match.row_count);
-    dispatch.kernel.integer_parameters.emplace("hidden_size", match.hidden_size);
-}
-
-static void add_primary_bindings(Dispatch & dispatch, const GetRowsMatch & match) {
-    dispatch.bindings.push_back({ match.ids->id, 0, match.ids->byte_count });
-    dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count });
-    dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
-}
+// max_token_count: the kernel range (2048) for every form that dispatches the gather in one launch; the plain
+// get_rows_f32 dispatch passes kChunkedGatherTokenCeiling and runs any longer gather as token chunks, because every
+// output row reads only its own id (BACKLOG line 35).
+static GetRowsMatch match_get_rows_f32(const Graph &     graph,
+                                       const GraphNode * node,
+                                       int64_t           max_token_count = kSetRowsKernelMaxTokens);
 
 static bool match_repeat_scalar_3d_f32_input(const Graph & graph, const GraphNode * node,
                                              const Value *& source, const Value *& repeated) {
@@ -226,11 +279,25 @@ static bool match_get_rows_scalar_3d_f32_dispatch(const DispatchMatchContext & c
                                   output->ne[3] == 1;
     const bool has_types = scales->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 &&
                            output->type == GGML_TYPE_F32;
-    const bool has_contiguous_values = scales->contiguous && output->contiguous;
-    const bool has_id_columns = ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0;
     const bool has_supported_shape = has_supported_tokens && has_scale_shape && has_id_shape &&
-                                     has_output_shape && has_types && has_contiguous_values && has_id_columns;
+                                     has_output_shape && has_types;
     if (!has_supported_shape) {
+        return false;
+    }
+
+    // engine#2704 (follow-up to llama.cpp#412): the contiguity and id-column conditions are asked through the SAME named
+    // predicate the placement path calls, built from the graph's values here and from the ggml tensors there. They were
+    // the last copy in this file that no placement-side condition compiled against -- the one way the two callers could
+    // still drift apart after #412 wired the contiguous form.
+    ggml::hrx::get_rows_tensor_facts facts;
+    facts.src_contiguous   = scales->contiguous;
+    facts.ids_contiguous   = ids->contiguous;
+    facts.ids_column_table = ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0;
+    facts.out_contiguous   = output->contiguous;
+    facts.src_type         = static_cast<int32_t>(scales->type);
+    facts.src_ne2          = scales->ne[2];
+    facts.src_ne3          = scales->ne[3];
+    if (!ggml::hrx::get_rows_route_table_form_supported(facts)) {
         return false;
     }
 
@@ -254,46 +321,6 @@ static bool match_get_rows_scalar_3d_f32_dispatch(const DispatchMatchContext & c
     match.covered_nodes.push_back(context.root_index);
     match.dispatches.push_back(std::move(dispatch));
     return true;
-}
-
-static GetRowsMatch match_get_rows_f32(const Graph & graph, const GraphNode * node) {
-    GetRowsMatch match;
-    if (node == nullptr || node->op != GGML_OP_GET_ROWS || node->inputs.size() != 2) {
-        return match;
-    }
-
-    const Value *            weight = graph_value(graph, node->inputs[0]);
-    const Value *            ids    = graph_value(graph, node->inputs[1]);
-    const Value *            output = graph_value(graph, node->output);
-    if (weight == nullptr || ids == nullptr || output == nullptr || weight->type == GGML_TYPE_IQ3_S ||
-        weight->type == GGML_TYPE_IQ4_NL || ids->type != GGML_TYPE_I32 || output->type != GGML_TYPE_F32 ||
-        !weight->contiguous || !ids->contiguous || !output->contiguous || !is_2d(*weight) ||
-        !is_1d_or_2d_column(*ids) || !is_2d(*output)) {
-        return {};
-    }
-
-    int64_t weight_format_value = 0;
-    if (!get_rows_format_for_type(weight->type, weight_format_value)) {
-        return {};
-    }
-
-    const int64_t hidden_size = weight->ne[0];
-    const int64_t row_count   = weight->ne[1];
-    const int64_t token_count = ids->ne[0];
-    if (output->ne[0] != hidden_size || output->ne[1] != token_count ||
-        !is_supported_hidden_size(weight->type, hidden_size) || !is_supported_row_count(row_count) ||
-        !is_supported_token_count(token_count)) {
-        return {};
-    }
-
-    match.ids                 = ids;
-    match.weight              = weight;
-    match.output              = output;
-    match.weight_format_value = weight_format_value;
-    match.token_count         = token_count;
-    match.row_count           = row_count;
-    match.hidden_size         = hidden_size;
-    return match;
 }
 
 static GetRowsScaleMatch match_get_rows_scale_f32(const DispatchMatchContext & context) {
@@ -403,46 +430,6 @@ static GetRowsRmsNormMatch match_get_rows_rmsnorm_binary(const DispatchMatchCont
     return match;
 }
 
-static Dispatch make_get_rows_dispatch(const GetRowsMatch & match) {
-    Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(kGetRowsF32Kernel);
-    dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
-    add_common_integer_parameters(dispatch, match);
-    dispatch.kernel.compile_parameters.emplace("ggml.get_rows_f32.token_capacity",
-                                               to_config_value(token_capacity_class(match.token_count)));
-    dispatch.kernel.compile_parameters.emplace("ggml.get_rows_f32.hidden_capacity", to_config_value(match.hidden_size));
-    dispatch.kernel.compile_parameters.emplace("ggml.get_rows_f32.weight_format",
-                                               to_config_value(match.weight_format_value));
-    add_primary_bindings(dispatch, match);
-    return dispatch;
-}
-
-static Dispatch make_get_rows_next_dispatch(const GetRowsMatch &     match,
-                                            CommonMulMatWeightFormat next_format,
-                                            ValueId                  next_value,
-                                            size_t                   next_byte_count) {
-    Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(kGetRowsF32NextKernel);
-    add_common_integer_parameters(dispatch, match);
-    add_common_compile_parameters(dispatch, match);
-    dispatch.kernel.compile_parameters.emplace("ggml.get_rows_f32.next_format",
-                                               to_config_value(common_mul_mat_format_config_value(next_format)));
-    add_primary_bindings(dispatch, match);
-    dispatch.bindings.push_back({ next_value, 0, next_byte_count });
-    return dispatch;
-}
-
-static bool match_get_rows_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
-    const GetRowsMatch match = match_get_rows_f32(context.graph, context.root_node);
-    if (!match.matched()) {
-        return false;
-    }
-
-    dispatch_match.covered_nodes.push_back(context.root_index);
-    dispatch_match.dispatches.push_back(make_get_rows_dispatch(match));
-    return true;
-}
-
 static bool match_get_rows_scale_f32_dispatch(const DispatchMatchContext & context,
                                               DispatchMatch &              dispatch_match) {
     const GetRowsScaleMatch match = match_get_rows_scale_f32(context);
@@ -454,7 +441,7 @@ static bool match_get_rows_scale_f32_dispatch(const DispatchMatchContext & conte
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(kGetRowsScaleF32Kernel);
     add_common_integer_parameters(dispatch, match.rows);
-    add_common_compile_parameters(dispatch, match.rows);
+    if (!add_common_compile_parameters(dispatch, match.rows, /*capacity_class=*/true)) return false;
     dispatch.kernel.compile_parameters.emplace("ggml.get_rows_scale_f32.scale", to_config_value(match.scale));
     dispatch.kernel.compile_parameters.emplace("ggml.get_rows_scale_f32.bias", to_config_value(match.bias));
     dispatch.bindings.push_back({ match.rows.ids->id, 0, match.rows.ids->byte_count });
@@ -466,43 +453,6 @@ static bool match_get_rows_scale_f32_dispatch(const DispatchMatchContext & conte
     dispatch_match.covered_nodes.push_back(match.scale_index);
     dispatch_match.dispatches.push_back(std::move(dispatch));
     return true;
-}
-
-static bool match_get_rows_f32_next_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
-    const GetRowsMatch match = match_get_rows_f32(context.graph, context.root_node);
-    if (!match.matched()) {
-        return false;
-    }
-
-    const CommonActivationPublicationCapabilities capabilities = {
-        DispatchActivationInputQ8_1X4,
-        DispatchActivationInputNone,
-        DispatchActivationProducerRequirementNone,
-        DispatchActivationInputNone,
-        DispatchActivationConsumerSourceQwen,
-    };
-    const CommonActivationPublicationPlan publication_plan =
-        common_select_activation_publication_plan(context, *match.output, capabilities);
-    if (!publication_plan.matched()) {
-        return false;
-    }
-    const CommonActivationPublicationDemand & demand = publication_plan.preferred();
-
-    CommonMulMatWeightFormat next_format;
-    if (!common_mul_mat_alternate_format_for_type(GGML_TYPE_Q8_1, next_format)) {
-        return false;
-    }
-    CommonActivationPublication publication;
-    constexpr const char * publication_name = "common.get_rows.q8_1_x4";
-    if (!common_reserve_activation_publication(context, dispatch_match, *match.output, demand,
-                                               publication_name, publication) ||
-        !common_append_activation_publication(dispatch_match, publication, publication_name)) {
-        return false;
-    }
-    dispatch_match.dispatches.push_back(
-        make_get_rows_next_dispatch(match, next_format, publication.alternate_value, publication.byte_count));
-    dispatch_match.covered_nodes.push_back(context.root_index);
-    return dispatch_match.status.success();
 }
 
 static bool match_get_rows_rmsnorm_binary_dispatch(const DispatchMatchContext & context,
@@ -555,7 +505,7 @@ static bool match_get_rows_rmsnorm_binary_dispatch(const DispatchMatchContext & 
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(kGetRowsRmsNormBinaryQ8_1X4F16Kernel);
     add_common_integer_parameters(dispatch, match.rows);
-    add_common_compile_parameters(dispatch, match.rows);
+    add_common_compile_parameters(dispatch, match.rows, /*capacity_class=*/false);   // this config assumes eq(count, capacity)
     dispatch.kernel.compile_parameters.emplace("ggml.get_rows_rmsnorm.rms_epsilon", to_config_value(match.epsilon));
     dispatch.bindings.push_back({ match.rows.ids->id, 0, match.rows.ids->byte_count });
     dispatch.bindings.push_back({ match.rows.weight->id, 0, match.rows.weight->byte_count });
@@ -569,6 +519,206 @@ static bool match_get_rows_rmsnorm_binary_dispatch(const DispatchMatchContext & 
     dispatch_match.covered_nodes.push_back(match.rms_node_index);
     dispatch_match.covered_nodes.push_back(match.binary_node_index);
     dispatch_match.dispatches.push_back(std::move(dispatch));
+    return dispatch_match.status.success();
+}
+
+
+static bool add_common_compile_parameters(Dispatch & dispatch, const GetRowsMatch & match, bool capacity_class) {
+    // engine#3126: pin the token capacity to a power-of-two class, not to this graph's token count. Every config that
+    // reaches here except the rmsnorm fusion assumes `le(token_count, token_capacity)` and guards each write with
+    // `token0 < token_count`, so one compiled program serves the whole class -- which is what hrx-ops-test's
+    // get_rows_f32 rows pin (`token_capacity == next power of two at or above token_count`) and what
+    // dispatch-rope-set-rows.cpp already does for rope under `WorkloadSpecialization::Dynamic`. Pinning the exact
+    // count compiled one program per prompt length: the executable key carries the compile parameters
+    // (runtime/kernel-executable-cache.cpp).
+    // get_rows_rmsnorm_binary_q8_1_x4_f16.loom:24 assumes `eq(token_count, token_capacity)`, so that fusion must
+    // keep the exact count -- a class there would be a JIT refusal at run time.
+    // engine#3126 review: `get_rows_f32.loom` declares `range(1, 2048)` for its token dim, so a class above
+    // `kSetRowsKernelMaxTokens` cannot compile -- and declining the shape is worse than the pinned count it replaces,
+    // because it turns a per-length compile into no dispatch at all. Use the class only where it fits; above the
+    // ceiling keep the exact count, which is today's behaviour (token_capacity_or_exact, ubatch-token-limits.h).
+    const int64_t token_capacity = capacity_class ? token_capacity_or_exact(match.token_count) : match.token_count;
+    const bool    capacity_is_class = capacity_class && token_capacity_class(match.token_count) <= kSetRowsKernelMaxTokens;
+    dispatch.kernel.compile_parameters.emplace("ggml.get_rows_f32.token_capacity", to_config_value(token_capacity));
+    dispatch.kernel.compile_parameters.emplace("ggml.get_rows_f32.hidden_capacity", to_config_value(match.hidden_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.get_rows_f32.weight_format",
+                                               to_config_value(match.weight_format_value));
+    if (capacity_is_class) {
+        dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
+    }
+    return true;
+}
+
+static void add_common_integer_parameters(Dispatch & dispatch, const GetRowsMatch & match) {
+    dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
+    dispatch.kernel.integer_parameters.emplace("row_count", match.row_count);
+    dispatch.kernel.integer_parameters.emplace("hidden_size", match.hidden_size);
+}
+
+static void add_primary_bindings(Dispatch & dispatch, const GetRowsMatch & match) {
+    dispatch.bindings.push_back({ match.ids->id, 0, match.ids->byte_count });
+    dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count });
+    dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
+}
+
+static GetRowsMatch match_get_rows_f32(const Graph & graph, const GraphNode * node, int64_t max_token_count) {
+    GetRowsMatch match;
+    if (node == nullptr || node->op != GGML_OP_GET_ROWS || node->inputs.size() != 2) {
+        return match;
+    }
+
+    const Value *            weight = graph_value(graph, node->inputs[0]);
+    const Value *            ids    = graph_value(graph, node->inputs[1]);
+    const Value *            output = graph_value(graph, node->output);
+    if (weight == nullptr || ids == nullptr || output == nullptr || ids->type != GGML_TYPE_I32 ||
+        output->type != GGML_TYPE_F32 || !is_2d(*weight) || !is_1d_or_2d_column(*ids) || !is_2d(*output)) {
+        return {};
+    }
+
+    // engine#2704: the contiguity conditions are asked through the SAME named predicate the placement path calls
+    // (ggml-hrx.cpp device_supports_op), built from the graph's values here and from the ggml tensors there. This form
+    // is the contiguous one; the routed form has its own predicate in the same file, so a condition cannot be in one
+    // caller and not the other.
+    ggml::hrx::get_rows_tensor_facts facts;
+    facts.src_contiguous   = weight->contiguous;
+    facts.ids_contiguous   = ids->contiguous;
+    facts.ids_column_table = ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0;
+    facts.out_contiguous   = output->contiguous;
+    facts.src_type         = static_cast<int32_t>(weight->type);
+    facts.src_ne2          = weight->ne[2];
+    facts.src_ne3          = weight->ne[3];
+    if (!ggml::hrx::get_rows_contiguous_form_supported(facts)) {
+        return {};
+    }
+
+    int64_t weight_format_value = 0;
+    if (!get_rows_format_for_type(weight->type, weight_format_value)) {
+        return {};
+    }
+
+    const int64_t hidden_size = weight->ne[0];
+    const int64_t row_count   = weight->ne[1];
+    const int64_t token_count = ids->ne[0];
+    if (output->ne[0] != hidden_size || output->ne[1] != token_count ||
+        !is_supported_hidden_size(weight->type, hidden_size) || !is_supported_row_count(row_count) ||
+        token_count < 1 || token_count > max_token_count) {
+        return {};
+    }
+
+    match.ids                 = ids;
+    match.weight              = weight;
+    match.output              = output;
+    match.weight_format_value = weight_format_value;
+    match.token_count         = token_count;
+    match.row_count           = row_count;
+    match.hidden_size         = hidden_size;
+    return match;
+}
+
+static Dispatch make_get_rows_dispatch(const GetRowsMatch & match) {
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kGetRowsF32Kernel);
+    add_common_integer_parameters(dispatch, match);
+    add_common_compile_parameters(dispatch, match, /*capacity_class=*/true);
+    add_primary_bindings(dispatch, match);
+    return dispatch;
+}
+
+static Dispatch make_get_rows_next_dispatch(const GetRowsMatch &     match,
+                                            CommonMulMatWeightFormat next_format,
+                                            ValueId                  next_value,
+                                            size_t                   next_byte_count) {
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kGetRowsF32NextKernel);
+    add_common_integer_parameters(dispatch, match);
+    add_common_compile_parameters(dispatch, match, /*capacity_class=*/true);
+    dispatch.kernel.compile_parameters.emplace("ggml.get_rows_f32.next_format",
+                                               to_config_value(common_mul_mat_format_config_value(next_format)));
+    add_primary_bindings(dispatch, match);
+    dispatch.bindings.push_back({ next_value, 0, next_byte_count });
+    return dispatch;
+}
+
+static bool append_alternate_metadata(DispatchMatch & dispatch_match,
+                                      const Value &   output,
+                                      ValueId         alternate_value,
+                                      ggml_type       type,
+                                      size_t          byte_count) {
+    Status metadata_status;
+    if (!dispatch_match.metadata.append_alternate_value(
+            { output.id, alternate_value, type, byte_count, alternate_name(type) }, metadata_status)) {
+        dispatch_match.status.append(metadata_status);
+        return false;
+    }
+    return true;
+}
+
+static bool match_get_rows_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const GetRowsMatch match = match_get_rows_f32(context.graph, context.root_node, kChunkedGatherTokenCeiling);
+    if (!match.matched()) {
+        return false;
+    }
+
+    // `get_rows_f32.loom` declares `range(1, 2048)` for its token dim, so a longer gather (an encoder's out_ids over a
+    // 4096-token ubatch: Julia-1, BACKLOG cl-3741 12-12) runs as token chunks. Every output row reads only its own id,
+    // so a chunk binds its slice of the ids and of the output and shares the weight; each chunk takes the capacity
+    // class of its own count, as the whole gather does at or below the ceiling.
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    const size_t                         out_row = static_cast<size_t>(match.hidden_size) * sizeof(float);
+    const std::vector<TokenChunkBinding> chunked = { { 0, sizeof(int32_t), sizeof(int32_t) }, { 2, out_row, out_row } };
+    return append_token_chunked_dispatches(
+        make_get_rows_dispatch(match), match.token_count, query_chunk_tokens(kSetRowsKernelMaxTokens), chunked,
+        "token_count",
+        [](Dispatch & part, int64_t count) {
+            part.kernel.compile_parameters["ggml.get_rows_f32.token_capacity"] =
+                to_config_value(token_capacity_class(count));
+            part.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
+        },
+        dispatch_match);
+}
+
+static bool match_get_rows_f32_next_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const GetRowsMatch match = match_get_rows_f32(context.graph, context.root_node);
+    if (!match.matched()) {
+        return false;
+    }
+    const std::vector<ggml_type> demands = collect_alternate_demands(context.graph, *match.output);
+    if (demands.empty()) {
+        return false;
+    }
+
+    for (ggml_type type : demands) {
+        CommonMulMatWeightFormat next_format;
+        if (!common_mul_mat_alternate_format_for_type(type, next_format)) {
+            return false;
+        }
+
+        const size_t next_byte_count = row_byte_count(type, match.token_count, match.hidden_size);
+        if (next_byte_count == 0) {
+            return false;
+        }
+
+        if (type == GGML_TYPE_F32 && next_byte_count == match.output->byte_count) {
+            if (!append_alternate_metadata(dispatch_match, *match.output, match.output->id, type, next_byte_count)) {
+                return false;
+            }
+            continue;
+        }
+
+        const ValueId next_value(context.next_plan_value.value +
+                                 static_cast<int32_t>(dispatch_match.transients.size()));
+        dispatch_match.dispatches.push_back(
+            make_get_rows_next_dispatch(match, next_format, next_value, next_byte_count));
+        dispatch_match.transients.push_back({ next_value, alternate_name(type), next_byte_count, 256 });
+        if (!append_alternate_metadata(dispatch_match, *match.output, next_value, type, next_byte_count)) {
+            return false;
+        }
+    }
+
+    if (dispatch_match.dispatches.empty()) {
+        dispatch_match.dispatches.push_back(make_get_rows_dispatch(match));
+    }
+    dispatch_match.covered_nodes.push_back(context.root_index);
     return dispatch_match.status.success();
 }
 
