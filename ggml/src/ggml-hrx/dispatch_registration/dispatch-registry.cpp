@@ -5,9 +5,9 @@
 #include <set>
 #include <string>
 #include "dispatch-registry.h"
-#include "ggml-impl.h"
-#include "ggml-backend.h"
 #include "dispatch-fusion-order.h"
+#include "ggml-backend.h"
+#include "ggml-impl.h"
 
 #include "backend-buffer-binding.h"
 
@@ -30,7 +30,6 @@ static constexpr size_t kNoNode = static_cast<size_t>(-1);
 static constexpr size_t kOpCount = static_cast<size_t>(GGML_OP_COUNT);
 
 static const std::vector<DispatchRegistration> kEmptyRegistrations;
-static const std::vector<DispatchActivationConsumerRegistration> kEmptyActivationConsumers;
 
 static bool valid_root_op(ggml_op op) {
     return op >= 0 && static_cast<size_t>(op) < kOpCount;
@@ -350,10 +349,39 @@ bool DispatchRegistry::match(const DispatchMatchContext & context,
     const std::vector<DispatchRegistration> & registrations =
         registrations_by_root_[static_cast<size_t>(context.root_node->op)].ordered;
     for (const DispatchRegistration & registration : registrations) {
+        if (dispatch_disabled(registration)) {
+            continue;
+        }
         DispatchMatch candidate;
-        const bool matched = registration.matcher != nullptr && registration.matcher(context, candidate);
-        const bool eligible = matched && dispatch_has_eligible_weight_layouts(context, candidate);
-        if (eligible) {
+        bool          matched = registration.matcher != nullptr && registration.matcher(context, candidate);
+        if (matched && match_requests_packed_layout_of_natively_read_weight(context, candidate, registration.name)) {
+            // engine #1316: see the helper - the next registration for this root op gets the node instead.
+            matched = false;
+        }
+        // AMD: a match whose weights cannot take the layout it asks for declines, so a narrower registration gets the node
+        if (matched && !dispatch_has_eligible_weight_layouts(context, candidate)) {
+            matched = false;
+        }
+        const size_t  covered_output = matched ? first_covered_requested_output(context, candidate) : kNoNode;
+        if (matched && covered_output != kNoNode) {
+            dispatch_log_requested_output(registration, context.graph, covered_output);
+            if (diagnostics != nullptr) {
+                diagnostics->attempts.push_back({
+                    registration.name != nullptr ? registration.name : "",
+                    registration.root_op,
+                    registration.kind,
+                    registration.priority,
+                    registration.source,
+                    false,
+                    candidate.covered_nodes,
+                    candidate.status.errors(),
+                });
+            }
+            match.status.append(candidate.status);
+            continue;
+        }
+        if (matched && fusion_order_accepts(context, candidate, registration.name)) {
+            dispatch_log_match(registration);
             if (diagnostics != nullptr) {
                 diagnostics->attempts.push_back({
                     registration.name != nullptr ? registration.name : "",
@@ -393,20 +421,15 @@ const std::vector<DispatchRegistration> & DispatchRegistry::registrations_for_ro
     return registrations_by_root_[static_cast<size_t>(root_op)].ordered;
 }
 
-const std::vector<DispatchActivationConsumerRegistration> &
-DispatchRegistry::activation_consumers_for_root(ggml_op root_op) const {
-    if (!valid_root_op(root_op) || activation_consumers_by_root_.empty()) {
-        return kEmptyActivationConsumers;
-    }
-    return activation_consumers_by_root_[static_cast<size_t>(root_op)];
-}
-
 void DispatchRegistryBuilder::add(DispatchRegistration registration) {
     if (!valid_root_op(registration.root_op) || registration.matcher == nullptr) {
         return;
     }
     if (registry_.registrations_by_root_.empty()) {
         registry_.registrations_by_root_.resize(kOpCount);
+    }
+    if (registry_.activation_consumers_by_root_.empty()) {
+        registry_.activation_consumers_by_root_.resize(kOpCount);
     }
     DispatchRegistry::RegistrationGroup & group =
         registry_.registrations_by_root_[static_cast<size_t>(registration.root_op)];
@@ -416,6 +439,17 @@ void DispatchRegistryBuilder::add(DispatchRegistration registration) {
         group.single_op.push_back(registration);
         registry_.single_op_registrations_.push_back(std::move(registration));
     }
+}
+
+
+static const std::vector<DispatchActivationConsumerRegistration> kEmptyActivationConsumers;
+
+const std::vector<DispatchActivationConsumerRegistration> &
+DispatchRegistry::activation_consumers_for_root(ggml_op root_op) const {
+    if (!valid_root_op(root_op) || activation_consumers_by_root_.empty()) {
+        return kEmptyActivationConsumers;
+    }
+    return activation_consumers_by_root_[static_cast<size_t>(root_op)];
 }
 
 void DispatchRegistryBuilder::add_activation_consumer(DispatchActivationConsumerRegistration registration) {
@@ -433,9 +467,6 @@ void DispatchRegistryBuilder::add_activation_consumer(DispatchActivationConsumer
 DispatchRegistry DispatchRegistryBuilder::build() {
     if (registry_.registrations_by_root_.empty()) {
         registry_.registrations_by_root_.resize(kOpCount);
-    }
-    if (registry_.activation_consumers_by_root_.empty()) {
-        registry_.activation_consumers_by_root_.resize(kOpCount);
     }
     for (DispatchRegistry::RegistrationGroup & group : registry_.registrations_by_root_) {
         sort_registrations(group.fused);
