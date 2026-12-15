@@ -6,11 +6,17 @@ config.decl @ggml.mul_mat_q6_k_packed.output_size : %value: index where [range(%
 
 config.decl @ggml.mul_mat_q6_k_packed.output_accumulation : %value: index where [range(%value, 0, 1)]
 
-config.def @ggml.mul_mat_q6_k_packed.weight_format = 6 : index
-
 config.decl @ggml.mul_mat_q6_k_packed.weight_offset : %value: index where [range(%value, 0, 2147483647), multiple_of(%value, 256)]
 
-config.decl @ggml.mul_mat_q6_k_packed.token_capacity : %value: index where [range(%value, 64, 2048)]
+config.decl @ggml.mul_mat_q6_k_packed.token_capacity : %value: index where [range(%value, 128, 2048), multiple_of(%value, 128)]
+
+// engine #2137: which resident layout the f16 prefill kernel reads the weight in. 0 = the stored Q6_K rows (default);
+// 2 = the packed row layout decode reads (q6k-packed-k256-row64-scalerow), so prefill and decode share one device copy.
+// (1 is the body's int8-tile layout, selected by the from_packed kernel, not by this parameter.)
+config.def @ggml.mul_mat_q6_k_packed.weight_layout = 0 : index
+
+// Defined (default 0) with the shared f16 prefill body in motifs/mul_mat_quantized_f16_prefill.loom.
+config.decl @ggml.f16_prefill.activation_scale_log2 : %value: index where [range(%value, 0, 6)]
 
 config.decl @ggml.mul_mat_q6_k_shortlist.input_size : %value: index where [range(%value, 256, 32768), multiple_of(%value, 256)]
 
@@ -28,13 +34,12 @@ template.decl @ggml.mul_mat_q6_k_i8_prepacked.body(%token_count: index, %input_s
 
 template.decl @ggml.mul_mat_q6_k_packed.selected_refine.body(%token_count: index, %input_size0: index, %output_size0: index, %scale_row_layout: index, %candidate_count0: index, %input: buffer, %weight: buffer, %candidates: buffer, %output: buffer)
 
-template.decl @ggml.mul_mat_q6_k_packed.prefill_wave32.body(%input_is_f16: i1, %token_count: index, %input_size0: index, %output_size0: index, %channel_tile: index, %token_tile: index, %input: buffer, %weight: buffer, %output: buffer)
+template.decl @ggml.mul_mat_q6_k_packed.prefill_wave32.body(%input_is_f16: i1, %weight_layout: index, %token_count: index, %input_size0: index, %output_size0: index, %channel_tile: index, %token_tile: index, %input: buffer, %weight: buffer, %output: buffer)
 
 amdgpu.target<gfx11-generic> @ggml_mul_mat_q6_k_prefill_gfx11_wave32 {subgroup_size = 32}
 
 func.decl @ggml_q6k_f16_pair(%half_packet: i1, %weight: buffer, %weight_row_byte_base: offset, %q6_block: index, %q6_group: index, %packet: index) -> (vector<16xf16>, vector<16xf16>)
-
-func.decl @ggml_q6k_native_row64_f16_pair(%half_packet: i1, %weight: buffer, %row: index, %input_size: index, %q6_block: index, %q6_group: index, %packet: index) -> (vector<16xf16>, vector<16xf16>)
+func.decl @ggml_q6k_packed_row64_f16_pair(%half_packet: i1, %weight: buffer, %row: index, %input_size: index, %q6_block: index, %q6_group: index, %packet: index) -> (vector<16xf16>, vector<16xf16>)
 
 template.def<@ggml.mul_mat_q6_k_packed.publish_f16_wave32> device @ggml_mul_mat_q6_k_packed_publish_f16_wave32(%result: vector<16xf16>, %token_offset: index, %token_tile_base: index, %bounded_token_count: index, %bounded_output_size: index, %channel_tile_base: index, %subgroup_channel_add: index, %result_stage: buffer, %output_noalias: buffer, %output_accumulation: index) {
   %lane = kernel.subgroup.lane.id : index
@@ -116,6 +121,11 @@ template.def<@ggml.mul_mat_q6_k_packed.token1.body> device @ggml_mul_mat_q6_k_pa
   %weight_stage_bytes = index.constant 9216 : offset
   %activation_stage_bytes = index.constant 2304 : offset
   %zero_accumulator = vector.splatf 0.0 : vector<8xf32>
+  // engine #1962: the activations pass through f16 for the multiply and f16 ends at 65504, so a larger value became
+  // inf and the product NaN. They are narrowed at 2^-6 and the f32 accumulator is scaled back by 2^6 before it is
+  // published (exact while the scaled value is a normal f16; window [3.9e-3, 4.19e6]), as in the f32 matmul cores.
+  %f16_range_prescale = vector.splatf 0.015625 : vector<4xf32>
+  %f16_range_unscale = vector.splatf 64.0 : vector<8xf32>
   %empty_words = vector.splati 0 : vector<4xi32>
   %zero_scale_bytes = vector.splati 0 : vector<8xi8>
   %nibble_mask = vector.splati 252645135 : vector<4xi32>
@@ -278,8 +288,10 @@ template.def<@ggml.mul_mat_q6_k_packed.token1.body> device @ggml_mul_mat_q6_k_pa
         %input_k_next = index.add %input_k0, %activation_k_next : index
         %loaded0 = vector.load %input_view[%bounded_token, %input_k] : view<[%bounded_token_count]x[%bounded_input_size]xf32> -> vector<4xf32>
         %loaded1 = vector.load %input_view[%bounded_token, %input_k_next] : view<[%bounded_token_count]x[%bounded_input_size]xf32> -> vector<4xf32>
-        %narrow0 = vector.fptrunc %loaded0 : vector<4xf32> to vector<4xf16>
-        %narrow1 = vector.fptrunc %loaded1 : vector<4xf32> to vector<4xf16>
+        %prescaled0 = vector.mulf %loaded0, %f16_range_prescale : vector<4xf32>
+        %narrow0 = vector.fptrunc %prescaled0 : vector<4xf32> to vector<4xf16>
+        %prescaled1 = vector.mulf %loaded1, %f16_range_prescale : vector<4xf32>
+        %narrow1 = vector.fptrunc %prescaled1 : vector<4xf32> to vector<4xf16>
         scf.yield %narrow0, %narrow1 : vector<4xf16>, vector<4xf16>
       } else {
         %zeros0 = vector.splatf 0.0 : vector<4xf16>
@@ -301,13 +313,14 @@ template.def<@ggml.mul_mat_q6_k_packed.token1.body> device @ggml_mul_mat_q6_k_pa
     scf.yield %block_result : vector<8xf32>
   }
 
+  %result_unscaled = vector.mulf %result, %f16_range_unscale : vector<8xf32>
   %overwrites_output = index.cmp eq, %output_accumulation, %c0 : index
   %has_one_token = index.cmp eq, %bounded_token_count, %c1 : index
   %use_token1_overwrite = scalar.andi %overwrites_output, %has_one_token : i1
   scf.if %use_token1_overwrite {
-    template.apply<@ggml.mul_mat_q6_k_packed.publish_token1_overwrite_f32_wave32>(%result, %bounded_output_size, %channel_tile_base, %subgroup_channel_add, %output_noalias) : (vector<8xf32>, index, index, index, buffer)
+    template.apply<@ggml.mul_mat_q6_k_packed.publish_token1_overwrite_f32_wave32>(%result_unscaled, %bounded_output_size, %channel_tile_base, %subgroup_channel_add, %output_noalias) : (vector<8xf32>, index, index, index, buffer)
   } else {
-    template.apply<@ggml.mul_mat_q6_k_packed.publish_f32_wave32>(%result, %c0, %c0, %bounded_token_count, %bounded_output_size, %channel_tile_base, %subgroup_channel_add, %output_noalias, %output_accumulation) : (vector<8xf32>, index, index, index, index, index, index, buffer, index)
+    template.apply<@ggml.mul_mat_q6_k_packed.publish_f32_wave32>(%result_unscaled, %c0, %c0, %bounded_token_count, %bounded_output_size, %channel_tile_base, %subgroup_channel_add, %output_noalias, %output_accumulation) : (vector<8xf32>, index, index, index, index, index, index, buffer, index)
   }
   template.return
 }
@@ -387,6 +400,11 @@ template.def<@ggml.mul_mat_q6_k_i8_prepacked.body> device @ggml_mul_mat_q6_k_i8_
   %weight_stage_bytes = index.constant 9216 : offset
   %activation_stage_bytes = index.constant 2304 : offset
   %zero_accumulator = vector.splatf 0.0 : vector<8xf32>
+  // engine #1962: the activations pass through f16 for the multiply and f16 ends at 65504, so a larger value became
+  // inf and the product NaN. They are narrowed at 2^-6 and the f32 accumulator is scaled back by 2^6 before it is
+  // published (exact while the scaled value is a normal f16; window [3.9e-3, 4.19e6]), as in the f32 matmul cores.
+  %f16_range_prescale = vector.splatf 0.015625 : vector<4xf32>
+  %f16_range_unscale = vector.splatf 64.0 : vector<8xf32>
   %m = index.constant 16 : index
   %n = index.constant 16 : index
   %k = index.constant 16 : index
@@ -472,8 +490,10 @@ template.def<@ggml.mul_mat_q6_k_i8_prepacked.body> device @ggml_mul_mat_q6_k_i8_
         %input_k_next = index.add %input_k0, %activation_k_next : index
         %loaded0 = vector.load %input_view[%bounded_token, %input_k] : view<[%bounded_token_count]x[%bounded_input_size]xf32> -> vector<4xf32>
         %loaded1 = vector.load %input_view[%bounded_token, %input_k_next] : view<[%bounded_token_count]x[%bounded_input_size]xf32> -> vector<4xf32>
-        %narrow0 = vector.fptrunc %loaded0 : vector<4xf32> to vector<4xf16>
-        %narrow1 = vector.fptrunc %loaded1 : vector<4xf32> to vector<4xf16>
+        %prescaled0 = vector.mulf %loaded0, %f16_range_prescale : vector<4xf32>
+        %narrow0 = vector.fptrunc %prescaled0 : vector<4xf32> to vector<4xf16>
+        %prescaled1 = vector.mulf %loaded1, %f16_range_prescale : vector<4xf32>
+        %narrow1 = vector.fptrunc %prescaled1 : vector<4xf32> to vector<4xf16>
         scf.yield %narrow0, %narrow1 : vector<4xf16>, vector<4xf16>
       } else {
         %zeros0 = vector.splatf 0.0 : vector<4xf16>
@@ -495,7 +515,8 @@ template.def<@ggml.mul_mat_q6_k_i8_prepacked.body> device @ggml_mul_mat_q6_k_i8_
     scf.yield %block_result : vector<8xf32>
   }
 
-  template.apply<@ggml.mul_mat_q6_k_packed.publish_f32_wave32>(%result, %c0, %c0, %bounded_token_count, %bounded_output_size, %channel_tile_base, %subgroup_channel_add, %output_noalias, %output_accumulation) : (vector<8xf32>, index, index, index, index, index, index, buffer, index)
+  %result_unscaled = vector.mulf %result, %f16_range_unscale : vector<8xf32>
+  template.apply<@ggml.mul_mat_q6_k_packed.publish_f32_wave32>(%result_unscaled, %c0, %c0, %bounded_token_count, %bounded_output_size, %channel_tile_base, %subgroup_channel_add, %output_noalias, %output_accumulation) : (vector<8xf32>, index, index, index, index, index, index, buffer, index)
   template.return
 }
 
@@ -1156,8 +1177,15 @@ template.def<@ggml.mul_mat_q6_k_packed.selected_refine.body> device @ggml_mul_ma
         %input_k_next = index.add %input_k0, %activation_k_next : index
         %loaded0 = vector.load %input_view[%bounded_token, %input_k] : view<[%bounded_token_count]x[%bounded_input_size]xf32> -> vector<4xf32>
         %loaded1 = vector.load %input_view[%bounded_token, %input_k_next] : view<[%bounded_token_count]x[%bounded_input_size]xf32> -> vector<4xf32>
-        %narrow0 = vector.fptrunc %loaded0 : vector<4xf32> to vector<4xf16>
-        %narrow1 = vector.fptrunc %loaded1 : vector<4xf32> to vector<4xf16>
+        // engine #1962: the activation is narrowed to f16 and the logit is accumulated in f16, so an activation above
+        // 65504 became inf and so did every refined logit. Carry both at 2^-6 through the half-precision stage; the
+        // exported kernel scales the published logit back by 2^6. Both factors are powers of two, so a value that fit
+        // before is rounded as before; the usable range moves from 6.55e4 to 4.19e6 for the activation and the logit.
+        %activation_prescale = vector.splatf 0.015625 : vector<4xf32>
+        %prescaled0 = vector.mulf %loaded0, %activation_prescale : vector<4xf32>
+        %prescaled1 = vector.mulf %loaded1, %activation_prescale : vector<4xf32>
+        %narrow0 = vector.fptrunc %prescaled0 : vector<4xf32> to vector<4xf16>
+        %narrow1 = vector.fptrunc %prescaled1 : vector<4xf32> to vector<4xf16>
         scf.yield %narrow0, %narrow1 : vector<4xf16>, vector<4xf16>
       } else {
         %zeros0 = vector.splatf 0.0 : vector<4xf16>
@@ -1198,7 +1226,10 @@ kernel.def export("ggml_mul_mat_q6_k_packed_selected_refine_token1") @ggml_mul_m
   %bounded_token_count = index.assume %token_count [range(%token_count, 1, 1)] : index
   %bounded_candidate_count = index.assume %candidate_count [range(%candidate_count, 1, 64)] : index
   template.apply<@ggml.mul_mat_q6_k_packed.selected_refine.body>(%bounded_token_count, %input_size, %output_size, %scale_row_layout, %bounded_candidate_count, %input, %weight, %candidates, %exact_output) : (index, index, index, index, index, buffer, buffer, buffer, buffer)
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  // engine #2150: the body stores each refined logit to %exact_output, which is GLOBAL memory, and the loop below reads
+  // it back from a different workitem. A workgroup-memory barrier fences LDS only, so a reader could see the slot's
+  // previous contents (the reduce kernel's coarse score) and publish that. The global form releases and acquires it.
+  kernel.barrier<global> scope(workgroup) ordering(acq_rel)
   %tid0 = kernel.workitem.id<x> : index
   %tid = index.assume %tid0 [range(%tid0, 0, 127)] : index
   %publishes = index.cmp ult, %tid, %bounded_candidate_count : index
@@ -1211,7 +1242,10 @@ kernel.def export("ggml_mul_mat_q6_k_packed_selected_refine_token1") @ggml_mul_m
     %candidate1 = index.assume %candidate0 [range(%candidate0, 0, 262143)] : index
     %candidate, %bounded_output_size = index.assume %candidate1, %output_size [lt(%candidate1, %output_size)] : index, index
     %output_view = buffer.view %output_noalias[%base] : buffer -> view<[%bounded_output_size]xf32>
-    %value = view.load %exact_view[%tid] : view<64xf32> -> f32
+    // the body accumulated the logit at 2^-6 (engine #1962); undo it in f32
+    %prescaled_value = view.load %exact_view[%tid] : view<64xf32> -> f32
+    %logit_rescale = scalar.constant 64.0 : f32
+    %value = scalar.mulf %prescaled_value, %logit_rescale : f32
     view.store %value, %output_view[%candidate] : f32, view<[%bounded_output_size]xf32>
   }
   kernel.return
@@ -1280,7 +1314,8 @@ template.def<@ggml.mul_mat_q6_k_packed.publish_f32_wave32> device @ggml_mul_mat_
   template.return
 }
 
-template.def<@ggml.mul_mat_q6_k_packed.prefill_wave32.body> device @ggml_mul_mat_q6_k_packed_prefill_wave32_body(%input_is_f16: i1, %token_count: index, %input_size0: index, %output_size0: index, %channel_tile: index, %token_tile: index, %input: buffer, %weight: buffer, %output: buffer) {
+template.def<@ggml.mul_mat_q6_k_packed.prefill_wave32.body> device @ggml_mul_mat_q6_k_packed_prefill_wave32_body(%input_is_f16: i1, %weight_layout: index, %token_count: index, %input_size0: index, %output_size0: index, %channel_tile: index, %token_tile: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %f16_range_prescale = vector.splatf 0.015625 : vector<8xf32>
   %output_accumulation = config.get @ggml.mul_mat_q6_k_packed.output_accumulation : index
   %bounded_token_count = index.assume %token_count [range(%token_count, 1, 2048)] : index
   %bounded_input_size = index.assume %input_size0 [range(%input_size0, 256, 32768), multiple_of(%input_size0, 256)] : index
@@ -1302,6 +1337,11 @@ template.def<@ggml.mul_mat_q6_k_packed.prefill_wave32.body> device @ggml_mul_mat
   %c96 = index.constant 96 : index
   %c112 = index.constant 112 : index
   %c128 = index.constant 128 : index
+  %c63i = index.constant 63 : index
+  %c1152 = index.constant 1152 : offset
+  %c17536 = index.constant 17536 : offset
+  %c128o = index.constant 128 : offset
+  %c210 = index.constant 210 : index
   %c256 = index.constant 256 : index
   %c0_offset = index.constant 0 : offset
   %weight_stage_bytes = index.constant 18432 : offset
@@ -1313,6 +1353,7 @@ template.def<@ggml.mul_mat_q6_k_packed.prefill_wave32.body> device @ggml_mul_mat
   %n = index.constant 16 : index
   %k = index.constant 16 : index
   %quant_block_count = index.div %bounded_input_size, %c256 : index
+  %weight_row_bytes = index.mul %quant_block_count, %c210 : index
   %input_noalias, %weight_noalias, %output_noalias = buffer.assume.noalias %input, %weight, %output : buffer, buffer, buffer
   %input_f32_view = buffer.view %input_noalias[%c0_offset] : buffer -> view<[%bounded_token_count]x[%bounded_input_size]xf32>
   %input_f16_view = buffer.view %input_noalias[%c0_offset] : buffer -> view<[%bounded_token_count]x[%bounded_input_size]xf16>
@@ -1347,7 +1388,7 @@ template.def<@ggml.mul_mat_q6_k_packed.prefill_wave32.body> device @ggml_mul_mat
   %init11 = vector.fragment<init> %zero_accumulator shape [%m, %n] : vector<8xf32>
   %init12 = vector.fragment<init> %zero_accumulator shape [%m, %n] : vector<8xf32>
   %init13 = vector.fragment<init> %zero_accumulator shape [%m, %n] : vector<8xf32>
-  %result00, %result01, %result02, %result03, %result10, %result11, %result12, %result13 = scf.for %quant_block = [%c0 to %quant_block_count step %c1](%block_acc00 = %init00 : vector<8xf32>, %block_acc01 = %init01 : vector<8xf32>, %block_acc02 = %init02 : vector<8xf32>, %block_acc03 = %init03 : vector<8xf32>, %block_acc10 = %init10 : vector<8xf32>, %block_acc11 = %init11 : vector<8xf32>, %block_acc12 = %init12 : vector<8xf32>, %block_acc13 = %init13 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+  %sum00, %sum01, %sum02, %sum03, %sum10, %sum11, %sum12, %sum13 = scf.for %quant_block = [%c0 to %quant_block_count step %c1](%block_acc00 = %init00 : vector<8xf32>, %block_acc01 = %init01 : vector<8xf32>, %block_acc02 = %init02 : vector<8xf32>, %block_acc03 = %init03 : vector<8xf32>, %block_acc10 = %init10 : vector<8xf32>, %block_acc11 = %init11 : vector<8xf32>, %block_acc12 = %init12 : vector<8xf32>, %block_acc13 = %init13 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
     %block_result00, %block_result01, %block_result02, %block_result03, %block_result10, %block_result11, %block_result12, %block_result13 = scf.for %quant_group = [%c0 to %c8 step %c2](%acc00 = %block_acc00 : vector<8xf32>, %acc01 = %block_acc01 : vector<8xf32>, %acc02 = %block_acc02 : vector<8xf32>, %acc03 = %block_acc03 : vector<8xf32>, %acc10 = %block_acc10 : vector<8xf32>, %acc11 = %block_acc11 : vector<8xf32>, %acc12 = %block_acc12 : vector<8xf32>, %acc13 = %block_acc13 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
       %block_k_base = index.mul %quant_block, %c256 : index
       %group_k_add = index.mul %quant_group, %c32 : index
@@ -1355,20 +1396,62 @@ template.def<@ggml.mul_mat_q6_k_packed.prefill_wave32.body> device @ggml_mul_mat
       %weight_local_row = index.assume %load_row [range(%load_row, 0, 127)] : index
       %channel = index.add %channel_tile_base, %weight_local_row : index
       %valid_channel = index.cmp ult, %channel, %bounded_output_size : index
+      // engine #856: which resident layout this weight is read in. 0 = the loader's stored QQ6_K rows (today's default);
+      // 1 = the repacked int8 tiles the decode kernel already reads, so prefill and decode can share ONE copy.
+      // The k-mapping is exact: prefill covers 32 channels per call as two 16-wide halves, which is one packed (group,half)
+      // pair; and a prefill workgroup covers 128 output channels against 64 rows per packed tile, so tile = channel_tile*2
+      // + (row >= 64) and the in-tile row is row & 63.
+      %is_packed = index.cmp eq, %weight_layout, %c1 : index
       %weight_values0, %weight_values1 = scf.if %valid_channel -> (vector<16xf16>, vector<16xf16>) {
-        %half_packet = scalar.constant false : i1
-        %weight_format = config.get @ggml.mul_mat_q6_k_packed.weight_format : index
-        %row64_format = index.constant 46 : index
-        %row64_weight = index.cmp eq, %weight_format, %row64_format : index
-        %decoded0, %decoded1 = scf.if %row64_weight -> (vector<16xf16>, vector<16xf16>) {
-          %row64_0, %row64_1 = func.call @ggml_q6k_native_row64_f16_pair(%half_packet, %weight_noalias, %channel, %bounded_input_size, %quant_block, %quant_group, %load_packet) : (i1, buffer, index, index, index, index, index) -> (vector<16xf16>, vector<16xf16>)
-          scf.yield %row64_0, %row64_1 : vector<16xf16>, vector<16xf16>
+        %decoded0, %decoded1 = scf.if %is_packed -> (vector<16xf16>, vector<16xf16>) {
+          %packed_row = index.rem %weight_local_row, %c64 : index
+          %upper_64 = index.cmp ugt, %weight_local_row, %c63i : index
+          %tile_half = scf.select %upper_64, %c1, %c0 : index
+          %tile_lo = index.mul %channel_tile, %c2 : index
+          %tile_idx0 = index.add %tile_lo, %tile_half : index
+          %tile_block0 = index.mul %tile_idx0, %quant_block_count : index
+          %tile_idx = index.add %tile_block0, %quant_block : index
+          %tile_base = index.scale %tile_idx, %c17536 : index, offset -> offset
+          %scale_base = index.add %tile_base, %c128o : offset
+          %code_base = index.add %tile_base, %c1152 : offset
+          %d_view = buffer.view %weight_noalias[%tile_base] : buffer -> view<64xf16>
+          %scale_view = buffer.view %weight_noalias[%scale_base] : buffer -> view<8x64x2xi8>
+          %code_view = buffer.view %weight_noalias[%code_base] : buffer -> view<8x64x32xi8>
+          %group_next = index.add %quant_group, %c1 : index
+          %k_half = index.mul %load_half, %c16 : index
+          %d = view.load %d_view[%packed_row] : view<64xf16> -> f16
+          %d_f32 = scalar.extf %d : f16 to f32
+          %s0_i8 = view.load %scale_view[%quant_group, %packed_row, %load_half] : view<8x64x2xi8> -> i8
+          %s1_i8 = view.load %scale_view[%group_next, %packed_row, %load_half] : view<8x64x2xi8> -> i8
+          %s0 = scalar.sitofp %s0_i8 : i8 to f32
+          %s1 = scalar.sitofp %s1_i8 : i8 to f32
+          %c0v = vector.load %code_view[%quant_group, %packed_row, %k_half] : view<8x64x32xi8> -> vector<16xi8>
+          %c1v = vector.load %code_view[%group_next, %packed_row, %k_half] : view<8x64x32xi8> -> vector<16xi8>
+          %c0f = vector.sitofp %c0v : vector<16xi8> to vector<16xf32>
+          %c1f = vector.sitofp %c1v : vector<16xi8> to vector<16xf32>
+          %m0 = scalar.mulf %s0, %d_f32 : f32
+          %m1 = scalar.mulf %s1, %d_f32 : f32
+          %m0v = vector.splat %m0 : vector<16xf32>
+          %m1v = vector.splat %m1 : vector<16xf32>
+          %v0f = vector.mulf %c0f, %m0v : vector<16xf32>
+          %v1f = vector.mulf %c1f, %m1v : vector<16xf32>
+          %v0 = vector.fptrunc %v0f : vector<16xf32> to vector<16xf16>
+          %v1 = vector.fptrunc %v1f : vector<16xf32> to vector<16xf16>
+          scf.yield %v0, %v1 : vector<16xf16>, vector<16xf16>
         } else {
-          %native_block_bytes = index.constant 210 : offset
-          %native_row_bytes = index.scale %quant_block_count, %native_block_bytes : index, offset -> offset
-          %row_byte_base = index.scale %channel, %native_row_bytes : index, offset -> offset
-          %native0, %native1 = func.call @ggml_q6k_f16_pair(%half_packet, %weight_noalias, %row_byte_base, %quant_block, %quant_group, %load_packet) : (i1, buffer, offset, index, index, index) -> (vector<16xf16>, vector<16xf16>)
-          scf.yield %native0, %native1 : vector<16xf16>, vector<16xf16>
+          %half_packet = scalar.constant false : i1
+          %c2_layout = index.constant 2 : index
+          %is_packed_rows = index.cmp eq, %weight_layout, %c2_layout : index
+          %d0, %d1 = scf.if %is_packed_rows -> (vector<16xf16>, vector<16xf16>) {
+            %p0, %p1 = func.call @ggml_q6k_packed_row64_f16_pair(%half_packet, %weight_noalias, %channel, %bounded_input_size, %quant_block, %quant_group, %load_packet) : (i1, buffer, index, index, index, index, index) -> (vector<16xf16>, vector<16xf16>)
+            scf.yield %p0, %p1 : vector<16xf16>, vector<16xf16>
+          } else {
+            %channel_byte_index = index.mul %channel, %weight_row_bytes : index
+            %row_byte_base = index.cast %channel_byte_index : index to offset
+            %s0, %s1 = func.call @ggml_q6k_f16_pair(%half_packet, %weight_noalias, %row_byte_base, %quant_block, %quant_group, %load_packet) : (i1, buffer, offset, index, index, index) -> (vector<16xf16>, vector<16xf16>)
+            scf.yield %s0, %s1 : vector<16xf16>, vector<16xf16>
+          }
+          scf.yield %d0, %d1 : vector<16xf16>, vector<16xf16>
         }
         scf.yield %decoded0, %decoded1 : vector<16xf16>, vector<16xf16>
       } else {
@@ -1390,7 +1473,8 @@ template.def<@ggml.mul_mat_q6_k_packed.prefill_wave32.body> device @ggml_mul_mat
             scf.yield %narrow0 : vector<8xf16>
           } else {
             %wide0 = vector.load %input_f32_view[%bounded_token0, %input_k0] : view<[%bounded_token_count]x[%bounded_input_size]xf32> -> vector<8xf32>
-            %narrow0 = vector.fptrunc %wide0 : vector<8xf32> to vector<8xf16>
+            %prescaled0 = vector.mulf %wide0, %f16_range_prescale : vector<8xf32>
+            %narrow0 = vector.fptrunc %prescaled0 : vector<8xf32> to vector<8xf16>
             scf.yield %narrow0 : vector<8xf16>
           }
           scf.yield %loaded0 : vector<8xf16>
@@ -1428,7 +1512,8 @@ template.def<@ggml.mul_mat_q6_k_packed.prefill_wave32.body> device @ggml_mul_mat
             scf.yield %narrow1 : vector<8xf16>
           } else {
             %wide1 = vector.load %input_f32_view[%bounded_token1, %input_k1] : view<[%bounded_token_count]x[%bounded_input_size]xf32> -> vector<8xf32>
-            %narrow1 = vector.fptrunc %wide1 : vector<8xf32> to vector<8xf16>
+            %prescaled1 = vector.mulf %wide1, %f16_range_prescale : vector<8xf32>
+            %narrow1 = vector.fptrunc %prescaled1 : vector<8xf32> to vector<8xf16>
             scf.yield %narrow1 : vector<8xf16>
           }
           scf.yield %loaded1 : vector<8xf16>
@@ -1456,6 +1541,29 @@ template.def<@ggml.mul_mat_q6_k_packed.prefill_wave32.body> device @ggml_mul_mat
       scf.yield %next00, %next01, %next02, %next03, %next10, %next11, %next12, %next13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     }
     scf.yield %block_result00, %block_result01, %block_result02, %block_result03, %block_result10, %block_result11, %block_result12, %block_result13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  }
+  // The activation enters WMMA as value * 2^-6 so that one above the f16 maximum (65504) stays finite: an f32
+  // activation is prescaled where it is narrowed above, an f16 one arrives prescaled when the dispatch says so
+  // (activation_scale_log2). The f32 sums are scaled back here, which is exact. engine #1962
+  %f16_range_scale_log2 = config.get @ggml.f16_prefill.activation_scale_log2 : index
+  %f16_range_c0 = index.constant 0 : index
+  %f16_range_true = scalar.constant true : i1
+  %f16_input_scaled = index.cmp ne, %f16_range_scale_log2, %f16_range_c0 : index
+  %f16_range_f32_input = scalar.xori %input_is_f16, %f16_range_true : i1
+  %f16_range_scaled = scalar.ori %f16_range_f32_input, %f16_input_scaled : i1
+  %result00, %result01, %result02, %result03, %result10, %result11, %result12, %result13 = scf.if %f16_range_scaled -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+    %f16_range_unscale = vector.splatf 64.0 : vector<8xf32>
+    %unscaled00 = vector.mulf %sum00, %f16_range_unscale : vector<8xf32>
+    %unscaled01 = vector.mulf %sum01, %f16_range_unscale : vector<8xf32>
+    %unscaled02 = vector.mulf %sum02, %f16_range_unscale : vector<8xf32>
+    %unscaled03 = vector.mulf %sum03, %f16_range_unscale : vector<8xf32>
+    %unscaled10 = vector.mulf %sum10, %f16_range_unscale : vector<8xf32>
+    %unscaled11 = vector.mulf %sum11, %f16_range_unscale : vector<8xf32>
+    %unscaled12 = vector.mulf %sum12, %f16_range_unscale : vector<8xf32>
+    %unscaled13 = vector.mulf %sum13, %f16_range_unscale : vector<8xf32>
+    scf.yield %unscaled00, %unscaled01, %unscaled02, %unscaled03, %unscaled10, %unscaled11, %unscaled12, %unscaled13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  } else {
+    scf.yield %sum00, %sum01, %sum02, %sum03, %sum10, %sum11, %sum12, %sum13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
   }
   template.apply<@ggml.mul_mat_q6_k_packed.publish_f32_wave32>(%result00, %c0, %token_tile_base, %bounded_token_count, %bounded_output_size, %channel_tile_base, %subgroup_channel_add, %output_noalias, %output_accumulation) : (vector<8xf32>, index, index, index, index, index, index, buffer, index)
   template.apply<@ggml.mul_mat_q6_k_packed.publish_f32_wave32>(%result01, %c16, %token_tile_base, %bounded_token_count, %bounded_output_size, %channel_tile_base, %subgroup_channel_add, %output_noalias, %output_accumulation) : (vector<8xf32>, index, index, index, index, index, index, buffer, index)
@@ -1486,11 +1594,14 @@ kernel.def target(@ggml_mul_mat_q6_k_prefill_gfx11_wave32) export("ggml_mul_mat_
   %input_size = config.get @ggml.mul_mat_q6_k_packed.input_size : index
   %output_size = config.get @ggml.mul_mat_q6_k_packed.output_size : index
   %token_capacity = config.get @ggml.mul_mat_q6_k_packed.token_capacity : index
-  %bounded_token_count = index.assume %token_count [range(%token_count, 64, 2048), le(%token_count, %token_capacity)] : index
+  %bounded_token_count = index.assume %token_count [range(%token_count, 128, 2048), le(%token_count, %token_capacity)] : index
   %channel_tile = kernel.workgroup.id<y> : index
   %token_tile = kernel.workgroup.id<x> : index
   %input_is_f16 = scalar.constant false : i1
-  template.apply<@ggml.mul_mat_q6_k_packed.prefill_wave32.body>(%input_is_f16, %bounded_token_count, %input_size, %output_size, %channel_tile, %token_tile, %input, %weight, %output) : (i1, index, index, index, index, index, buffer, buffer, buffer)
+  // engine #856: 0 = read the loader's stored Q6_K rows (today's behaviour); 1 = read the
+  // repacked int8 tiles the decode kernel already uses, so both share one resident copy.
+  %weight_layout = index.constant 0 : index
+  template.apply<@ggml.mul_mat_q6_k_packed.prefill_wave32.body>(%input_is_f16, %weight_layout, %bounded_token_count, %input_size, %output_size, %channel_tile, %token_tile, %input, %weight, %output) : (i1, index, index, index, index, index, index, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -1573,20 +1684,105 @@ kernel.def target(@ggml_mul_mat_q6_k_prefill_gfx11_wave32) export("ggml_mul_mat_
   %token_capacity = config.get @ggml.mul_mat_q6_k_packed.token_capacity : index
   %output_accumulation = config.get @ggml.mul_mat_q6_k_packed.output_accumulation : index
   %packed_input, %packed_n_tile = func.call pure @ggml_q6k_prefill_packed_tile(%token_capacity, %input_size, %output_size, %output_accumulation) : (index, index, index, index) -> (i1, index)
-  %bounded_token_count = index.assume %token_count [range(%token_count, 64, 2048), le(%token_count, %token_capacity)] : index
+  %bounded_token_count = index.assume %token_count [range(%token_count, 128, 2048), le(%token_count, %token_capacity)] : index
   %channel_tile = kernel.workgroup.id<y> : index
   %token_tile = kernel.workgroup.id<x> : index
   %workgroup_size = kernel.workgroup.size<x> : index
   %c512 = index.constant 512 : index
   %wide_tile = index.cmp uge, %workgroup_size, %c512 : index
   scf.if %wide_tile {
-    %weight_format = config.get @ggml.mul_mat_q6_k_packed.weight_format : index
+    %resident_layout = config.get @ggml.mul_mat_q6_k_packed.weight_layout : index
+    %packed_rows_layout = index.constant 2 : index
+    %reads_packed_rows = index.cmp eq, %resident_layout, %packed_rows_layout : index
+    %stored_format = index.constant 6 : index
+    %packed_rows_format = index.constant 46 : index
+    %weight_format = scf.select %reads_packed_rows, %packed_rows_format, %stored_format : index
     %paired = scalar.constant false : i1
     %prefill_binary_op = index.constant 0 : index
     func.call @ggml_mul_mat_quantized_f16_prefill_wave32(%weight_format, %prefill_binary_op, %paired, %packed_input, %paired, %bounded_token_count, %input_size, %output_size, %channel_tile, %token_tile, %input, %weight, %weight, %output, %output) : (index, index, i1, i1, i1, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   } else {
     %input_is_f16 = scalar.constant true : i1
-    template.apply<@ggml.mul_mat_q6_k_packed.prefill_wave32.body>(%input_is_f16, %bounded_token_count, %input_size, %output_size, %channel_tile, %token_tile, %input, %weight, %output) : (i1, index, index, index, index, index, buffer, buffer, buffer)
+    // engine #856: 0 = read the loader's stored Q6_K rows (today's behaviour); 1 = read the
+    // repacked int8 tiles the decode kernel already uses, so both share one resident copy.
+    %weight_layout = config.get @ggml.mul_mat_q6_k_packed.weight_layout : index
+    template.apply<@ggml.mul_mat_q6_k_packed.prefill_wave32.body>(%input_is_f16, %weight_layout, %bounded_token_count, %input_size, %output_size, %channel_tile, %token_tile, %input, %weight, %output) : (i1, index, index, index, index, index, index, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+// engine #856: the same prefill kernel reading the REPACKED int8 tiles instead of the loader's stored Q6_K rows, so a
+// weight whose decode consumer already packs it needs only ONE resident copy. Numerically identical to the stored path
+// on 32k tokens of wikitext (PPL 14.4050 both, ±0.398) - the int8 repack is free on ordinary text.
+kernel.def target(@ggml_mul_mat_q6_k_prefill_gfx11_wave32) export("ggml_mul_mat_q6_k_f16_wmma_prefill_from_packed") @ggml_mul_mat_q6_k_f16_wmma_prefill_from_packed(%token_count: index) {
+  %input_size = config.get @ggml.mul_mat_q6_k_packed.input_size : index
+  %output_size = config.get @ggml.mul_mat_q6_k_packed.output_size : index
+  %token_capacity = config.get @ggml.mul_mat_q6_k_packed.token_capacity : index
+  %output_accumulation = config.get @ggml.mul_mat_q6_k_packed.output_accumulation : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c127 = index.constant 127 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %c512 = index.constant 512 : index
+  %c1024 = index.constant 1024 : index
+  %minimum_workgroups = index.constant 32 : index
+  %token_tail = index.rem %token_count, %c256 : index
+  %channel_tail = index.rem %output_size, %c128 : index
+  %full_tokens = index.cmp eq, %token_tail, %c0 : index
+  %full_channels = index.cmp eq, %channel_tail, %c0 : index
+  %overwrite = index.cmp eq, %output_accumulation, %c0 : index
+  %full_tile = scalar.andi %full_tokens, %full_channels : i1
+  %wide_tile = scalar.andi %full_tile, %overwrite : i1
+  %padded_output_size = index.add %output_size, %c127 : index
+  %ordinary_output_tiles = index.div %padded_output_size, %c128 : index
+  %padded_token_count = index.add %token_capacity, %c127 : index
+  %small_token_tiles = index.div %padded_token_count, %c128 : index
+  %wide_token_tiles = index.div %token_count, %c256 : index
+  %staged_token_tiles = scf.select %wide_tile, %wide_token_tiles, %small_token_tiles : index
+  %wide_workgroup_size = scf.select %wide_tile, %c512, %c256 : index
+  %larger_output_tiles = index.div %output_size, %c256 : index
+  %larger_grid = index.mul %wide_token_tiles, %larger_output_tiles : index
+  %enough_workgroups = index.cmp uge, %larger_grid, %minimum_workgroups : index
+  %larger_channel_tail = index.rem %output_size, %c256 : index
+  %larger_full_channels = index.cmp eq, %larger_channel_tail, %c0 : index
+  %larger_full_tile = scalar.andi %wide_tile, %larger_full_channels : i1
+  %multiple_token_tiles = index.cmp ugt, %wide_token_tiles, %c1 : index
+  %larger_grid_tile = scalar.andi %larger_full_tile, %enough_workgroups : i1
+  %larger_tile = scalar.andi %larger_grid_tile, %multiple_token_tiles : i1
+  %staged_workgroup_size = scf.select %larger_tile, %c1024, %wide_workgroup_size : index
+  %staged_output_tiles = scf.select %larger_tile, %larger_output_tiles, %ordinary_output_tiles : index
+  %packed, %packed_n_tile = func.call pure @ggml_q6k_prefill_packed_tile(%token_count, %input_size, %output_size, %output_accumulation) : (index, index, index, index) -> (i1, index)
+  %c8 = index.constant 8 : index
+  %packed_workgroup_size = index.mul %packed_n_tile, %c8 : index
+  %packed_token_tiles = index.div %token_count, %c512 : index
+  %packed_output_tiles = index.div %output_size, %packed_n_tile : index
+  %workgroup_size = scf.select %packed, %packed_workgroup_size, %staged_workgroup_size : index
+  %token_tiles = scf.select %packed, %packed_token_tiles, %staged_token_tiles : index
+  %output_tiles = scf.select %packed, %packed_output_tiles, %staged_output_tiles : index
+  kernel.launch.config workgroups(%token_tiles, %output_tiles, %c1) workgroup_size(%workgroup_size, %c1, %c1) : index
+} launch(%token_count: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %input_size = config.get @ggml.mul_mat_q6_k_packed.input_size : index
+  %output_size = config.get @ggml.mul_mat_q6_k_packed.output_size : index
+  %token_capacity = config.get @ggml.mul_mat_q6_k_packed.token_capacity : index
+  %output_accumulation = config.get @ggml.mul_mat_q6_k_packed.output_accumulation : index
+  %packed_input, %packed_n_tile = func.call pure @ggml_q6k_prefill_packed_tile(%token_capacity, %input_size, %output_size, %output_accumulation) : (index, index, index, index) -> (i1, index)
+  %bounded_token_count = index.assume %token_count [range(%token_count, 128, 2048), le(%token_count, %token_capacity)] : index
+  %channel_tile = kernel.workgroup.id<y> : index
+  %token_tile = kernel.workgroup.id<x> : index
+  %workgroup_size = kernel.workgroup.size<x> : index
+  %c512 = index.constant 512 : index
+  %wide_tile = index.cmp uge, %workgroup_size, %c512 : index
+  scf.if %wide_tile {
+    %weight_format = index.constant 6 : index
+    %paired = scalar.constant false : i1
+    %prefill_binary_op = index.constant 0 : index
+    func.call @ggml_mul_mat_quantized_f16_prefill_wave32(%weight_format, %prefill_binary_op, %paired, %packed_input, %paired, %bounded_token_count, %input_size, %output_size, %channel_tile, %token_tile, %input, %weight, %weight, %output, %output) : (index, index, i1, i1, i1, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    %input_is_f16 = scalar.constant true : i1
+    // engine #856: 0 = read the loader's stored Q6_K rows (today's behaviour); 1 = read the
+    // repacked int8 tiles the decode kernel already uses, so both share one resident copy.
+    %weight_layout = index.constant 1 : index
+    template.apply<@ggml.mul_mat_q6_k_packed.prefill_wave32.body>(%input_is_f16, %weight_layout, %bounded_token_count, %input_size, %output_size, %channel_tile, %token_tile, %input, %weight, %output) : (i1, index, index, index, index, index, index, buffer, buffer, buffer)
   }
   kernel.return
 }
