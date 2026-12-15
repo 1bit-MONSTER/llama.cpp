@@ -2345,6 +2345,8 @@ static void run_dsv4_f16_concat_claim_checks() {
     std::vector<dsv4_concat_shape> shapes;
     for (int64_t comp : { int64_t{ 1024 }, int64_t{ 256 } }) {   // CSA (ratio 4), HCA (ratio 128) at a 4096 context
         shapes.push_back({ 2, { 512, 1, 4096, 1 }, { 512, 1, comp, 1 } });
+        // BACKLOG (#3849) line 76: llama-perplexity's default -b 2048 builds 4 streams, one key plane each
+        shapes.push_back({ 2, { 512, 1, 4096, 4 }, { 512, 1, comp, 4 } });
         for (int64_t tokens : { int64_t{ 1 }, int64_t{ 2 }, int64_t{ 512 } }) {
             shapes.push_back({ 0, { 4096, tokens, 1, 1 }, { comp, tokens, 1, 1 } });
         }
@@ -2511,12 +2513,40 @@ static void run_dsv4_lightning_indexer_claim_checks() {
         REQUIRE(claimed);
         ggml_free(ctx);
     }
+    // BACKLOG (#3849) line 76: llama-perplexity's default -b 2048 builds 4 streams, as deepseek4.cpp views them: q and
+    // weights split per stream, k n_lid = 1024 keys of a 2048-key cache per stream (its planes a cache stream apart), a
+    // mask per stream or one shared by all
+    for (int64_t mask_streams : { int64_t{ 4 }, int64_t{ 1 } }) {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * q_all   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 64, 4 * 512);
+        ggml_tensor * q =
+            ggml_view_4d(ctx, q_all, 128, 64, 512, 4, q_all->nb[1], q_all->nb[2], q_all->nb[3] / 4, 0);
+        ggml_tensor * cache   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 1, 2048, 4);
+        ggml_tensor * k       = ggml_view_4d(ctx, cache, 128, 1, 1024, 4, cache->nb[1], cache->nb[2], cache->nb[3], 0);
+        ggml_tensor * w_all   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 4 * 512);
+        ggml_tensor * w =
+            ggml_view_4d(ctx, w_all, 64, 512, 1, 4, w_all->nb[1], w_all->nb[2] / 4, w_all->nb[3] / 4, 0);
+        ggml_tensor * mask    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 1024, 512, 1, mask_streams);
+        ggml_tensor * score   = ggml_lightning_indexer(ctx, q, k, w, mask);
+        const bool    claimed = ggml::hrx::can_execute_standalone_op_as_graph(score, "gfx1151");
+        std::fprintf(stderr, "dsv4 lightning indexer streams=4 mask_streams=%" PRId64 " claim: %d\n", mask_streams,
+                     claimed);
+        REQUIRE(claimed);
+        ggml_free(ctx);
+    }
 }
 
 // BACKLOG (#3849), device: the indexer against the CPU backend, element by element. A masked (-inf) key must stay -inf
 // and every other score must match: test-backend-ops' NMSE is undefined once a row holds -inf, so its prompt-sized
 // cases print NO-SIGNAL and prove nothing for exactly the entries DSV4's causal mask produces.
-static void run_dsv4_lightning_indexer_case(int64_t heads, int64_t keys, int64_t tokens) {
+// streams > 1 (BACKLOG line 76): k is the first `keys` of a cache of keys + key_pad per stream, as deepseek4.cpp
+// views it
+static void run_dsv4_lightning_indexer_case(int64_t heads, int64_t keys, int64_t tokens, int64_t streams = 1,
+                                            int64_t mask_streams = 1, int64_t key_pad = 0) {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
     REQUIRE(hrx_backend != nullptr);
@@ -2527,14 +2557,15 @@ static void run_dsv4_lightning_indexer_case(int64_t heads, int64_t keys, int64_t
     ggml_context * hrx_ctx  = ggml_init(params);
     REQUIRE(cpu_ctx != nullptr && hrx_ctx != nullptr);
     struct operands {
-        ggml_tensor *q, *k, *w, *m, *out;
+        ggml_tensor *q, *kc, *k, *w, *m, *out;
     };
     auto build = [&](ggml_context * ctx) {
         operands o;
-        o.q   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, heads, tokens);
-        o.k   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 128, 1, keys);
-        o.w   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, heads, tokens);
-        o.m   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, keys, tokens);
+        o.q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, heads, tokens, streams);
+        o.kc  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 1, keys + key_pad, streams);
+        o.k   = ggml_view_4d(ctx, o.kc, 128, 1, keys, streams, o.kc->nb[1], o.kc->nb[2], o.kc->nb[3], 0);
+        o.w   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, heads, tokens, 1, streams);
+        o.m   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, keys, tokens, 1, mask_streams);
         o.out = ggml_lightning_indexer(ctx, o.q, o.k, o.w, o.m);
         return o;
     };
@@ -2549,22 +2580,26 @@ static void run_dsv4_lightning_indexer_case(int64_t heads, int64_t keys, int64_t
     ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
     REQUIRE(cpu_buffer != nullptr && hrx_buffer != nullptr);
 
-    const std::vector<float> q = make_pattern_f32(static_cast<size_t>(128 * heads * tokens), 53, 0.02f);
-    const std::vector<float> w = make_pattern_f32(static_cast<size_t>(heads * tokens), 59, 0.05f);
-    std::vector<ggml_fp16_t> k(static_cast<size_t>(128 * keys));
+    const std::vector<float> q = make_pattern_f32(static_cast<size_t>(128 * heads * tokens * streams), 53, 0.02f);
+    const std::vector<float> w = make_pattern_f32(static_cast<size_t>(heads * tokens * streams), 59, 0.05f);
+    std::vector<ggml_fp16_t> k(static_cast<size_t>(128 * (keys + key_pad) * streams));
     for (size_t i = 0; i < k.size(); ++i) {
         k[i] = ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 37) % 101) - 50) * 0.02f);
     }
-    std::vector<ggml_fp16_t> m(static_cast<size_t>(keys * tokens));
-    for (int64_t t = 0; t < tokens; ++t) {
-        for (int64_t j = 0; j < keys; ++j) {   // causal-like: the last (tokens - 1 - t) keys masked, plus a small bias
-            const bool masked = j >= keys - (tokens - 1 - t);
-            m[static_cast<size_t>(t * keys + j)] = ggml_fp32_to_fp16(masked ? -INFINITY : 0.01f * static_cast<float>(j % 7));
+    std::vector<ggml_fp16_t> m(static_cast<size_t>(keys * tokens * mask_streams));
+    for (int64_t s = 0; s < mask_streams; ++s) {
+        for (int64_t t = 0; t < tokens; ++t) {
+            // causal-like: the last (tokens - 1 - t) keys masked, plus a small bias that differs per stream
+            for (int64_t j = 0; j < keys; ++j) {
+                const bool masked = j >= keys - (tokens - 1 - t);
+                m[static_cast<size_t>((s * tokens + t) * keys + j)] =
+                    ggml_fp32_to_fp16(masked ? -INFINITY : 0.01f * static_cast<float>((j + 3 * s) % 7));
+            }
         }
     }
     set_tensor_pair_bytes(cpu_backend, cpu.q, hrx_backend, hrx.q, q.data(), q.size() * sizeof(float));
     set_tensor_pair_bytes(cpu_backend, cpu.w, hrx_backend, hrx.w, w.data(), w.size() * sizeof(float));
-    set_tensor_pair_bytes(cpu_backend, cpu.k, hrx_backend, hrx.k, k.data(), k.size() * sizeof(ggml_fp16_t));
+    set_tensor_pair_bytes(cpu_backend, cpu.kc, hrx_backend, hrx.kc, k.data(), k.size() * sizeof(ggml_fp16_t));
     set_tensor_pair_bytes(cpu_backend, cpu.m, hrx_backend, hrx.m, m.data(), m.size() * sizeof(ggml_fp16_t));
     REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
     REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
@@ -2586,8 +2621,10 @@ static void run_dsv4_lightning_indexer_case(int64_t heads, int64_t keys, int64_t
             std::fprintf(stderr, "lightning indexer [%zu]: hrx %g, cpu %g\n", i, actual[i], expected[i]);
         }
     }
-    std::fprintf(stderr, "lightning indexer heads=%" PRId64 " keys=%" PRId64 " tokens=%" PRId64 ": %zu scores, %zu masked, %zu mismatched\n",
-                 heads, keys, tokens, actual.size(), masked, bad);
+    std::fprintf(stderr,
+                 "lightning indexer heads=%" PRId64 " keys=%" PRId64 " tokens=%" PRId64 " streams=%" PRId64 "/%" PRId64
+                 ": %zu scores, %zu masked, %zu mismatched\n",
+                 heads, keys, tokens, streams, mask_streams, actual.size(), masked, bad);
     REQUIRE(masked > 0 || tokens == 1);
     REQUIRE(bad == 0);
     ggml_backend_buffer_free(cpu_buffer);
@@ -7517,10 +7554,14 @@ static void add_cases(test_runner::Suite & suite) {
     add(suite, "dsv4_lightning_indexer.h64.k1024.t1", [] { run_dsv4_lightning_indexer_case(64, 1024, 1); });
     add(suite, "dsv4_lightning_indexer.h64.k300.t5", [] { run_dsv4_lightning_indexer_case(64, 300, 5); });
     add(suite, "dsv4_lightning_indexer.h4.k257.t64", [] { run_dsv4_lightning_indexer_case(4, 257, 64); });
+    add(suite, "dsv4_lightning_indexer.h64.k300.t5.s4", [] { run_dsv4_lightning_indexer_case(64, 300, 5, 4, 4, 37); });
+    add(suite, "dsv4_lightning_indexer.h4.k257.t7.s4m1", [] { run_dsv4_lightning_indexer_case(4, 257, 7, 4, 1, 0); });
     suite.host_case("dsv4_f16_concat_claim", run_dsv4_f16_concat_claim_checks);   // BACKLOG (#3849)
     add(suite, "dsv4_f16_concat.k_all", [] { run_dsv4_f16_concat_case({ 2, { 64, 1, 96, 1 }, { 64, 1, 32, 1 } }); });
     add(suite, "dsv4_f16_concat.kq_mask.t1", [] { run_dsv4_f16_concat_case({ 0, { 96, 1, 1, 1 }, { 32, 1, 1, 1 } }); });
     add(suite, "dsv4_f16_concat.kq_mask.t5", [] { run_dsv4_f16_concat_case({ 0, { 96, 5, 1, 1 }, { 32, 5, 1, 1 } }); });
+    add(suite, "dsv4_f16_concat.k_all.s4", [] { run_dsv4_f16_concat_case({ 2, { 64, 1, 96, 4 }, { 64, 1, 32, 4 } }); });
+    add(suite, "dsv4_f16_concat.dim1.planes6", [] { run_dsv4_f16_concat_case({ 1, { 8, 3, 2, 3 }, { 8, 5, 2, 3 } }); });
     suite.host_case("dsv4_rope_offset_claim", run_dsv4_rope_offset_claim_checks);   // BACKLOG (#3849)
 
     for (int64_t tokens : { int64_t{ 2 }, int64_t{ 4 }, int64_t{ 512 } }) {   // engine#3660

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace ggml::hrx {
 namespace {
@@ -16,6 +17,9 @@ static constexpr uint64_t         kMaximumCopyElements = uint64_t{ 1 } << 30;
 static constexpr KernelCatalogRef kCopyF32Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_f32");
 static constexpr KernelCatalogRef kCopyStridedSourceF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_source_f32");
+// a multi-plane concat is two copies per plane; llama.cpp's k_all has one plane per stream
+static constexpr int64_t kMaximumConcatPlanes = 64;
+
 static constexpr KernelCatalogRef kConcatDim0F32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_concat_dim0_f32");
 static constexpr KernelCatalogRef kConcatDim0StridedSourceF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_concat_dim0_strided_source_f32");
@@ -330,8 +334,9 @@ static bool match_concat_dim0_f32_dispatch(const DispatchMatchContext & context,
 // every multi-token graph (zaya.cpp), 40 per graph, and no HRX matcher took a dim-1 concat, so strict placement refused
 // every ZAYA file. With the output packed and every axis above the concat's of extent 1, a concat is the two inputs back
 // to back: two copies, the second written at the first's byte length. BACKLOG (#3849): any dim from 1 up (DeepSeek-V4's
-// k_all is a dim-2 concat of [512, 1, n] F16 key planes), F16 as words (f32_words). Several outer planes would interleave
-// and are left to the CPU.
+// k_all is a dim-2 concat of [512, 1, n] F16 key planes), F16 as words (f32_words). BACKLOG (#3849) line 76: several
+// outer planes (the axes above the concat's; k_all has one per stream, 4 under llama-perplexity's default -b 2048) are
+// the same two copies per plane, each plane's inputs and output bound at that plane's offsets.
 static bool match_concat_dim1_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_CONCAT || node->inputs.size() != 2) {
@@ -355,42 +360,78 @@ static bool match_concat_dim1_f32_dispatch(const DispatchMatchContext & context,
     if (!output->contiguous || !packed_f32_layout(*output)) {
         return false;
     }
+    int64_t plane_count = 1;
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-        if (i > dim && (lhs->ne[i] != 1 || rhs->ne[i] != 1 || output->ne[i] != 1)) {
+        if (i > dim && (lhs->ne[i] <= 0 || lhs->ne[i] != rhs->ne[i] || lhs->ne[i] != output->ne[i])) {
             return false;
         }
         if (i < dim && (lhs->ne[i] <= 0 || lhs->ne[i] != rhs->ne[i] || lhs->ne[i] != output->ne[i])) {
             return false;
         }
+        if (i > dim) {
+            plane_count *= output->ne[i];
+        }
     }
-    if (lhs->ne[dim] <= 0 || rhs->ne[dim] <= 0 || output->ne[dim] != lhs->ne[dim] + rhs->ne[dim]) {
+    if (lhs->ne[dim] <= 0 || rhs->ne[dim] <= 0 || output->ne[dim] != lhs->ne[dim] + rhs->ne[dim] ||
+        plane_count > kMaximumConcatPlanes) {
         return false;
     }
 
-    // the part of the output each input fills, as a Value of that input's shape over the output's storage
-    auto part_of_output = [&](const Value & input) {
-        Value part         = *output;
-        part.ne[dim]       = input.ne[dim];
-        part.element_count = input.element_count;
+    // one outer plane of a value: the axes above the concat's at extent 1, the view moved to that plane's offset
+    auto plane_of = [&](const Value & value, const int64_t (&at)[GGML_MAX_DIMS]) {
+        Value plane         = value;
+        plane.element_count = 1;
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            if (i > dim) {
+                plane.storage_offset += static_cast<size_t>(at[i]) * value.nb[i];
+                plane.ne[i] = 1;
+            }
+            plane.element_count *= plane.ne[i];
+        }
+        plane.byte_count = static_cast<size_t>(plane.element_count) * sizeof(float);
+        return plane;
+    };
+    // the part of an output plane each input fills, as a Value of that input's shape over the output's storage
+    auto part_of_output = [&](const Value & output_plane, const Value & input_plane) {
+        Value part         = output_plane;
+        part.ne[dim]       = input_plane.ne[dim];
+        part.element_count = input_plane.element_count;
         part.byte_count    = static_cast<size_t>(part.element_count) * sizeof(float);
         return part;
     };
-    const Value lhs_rows = part_of_output(*lhs);
-    const Value rhs_rows = part_of_output(*rhs);
-    Dispatch    first;
-    Dispatch    second;
-    if (!make_copy_f32_dispatch(*lhs, lhs_rows, first) || !make_copy_f32_dispatch(*rhs, rhs_rows, second)) {
-        return false;
-    }
-    // make_copy_f32_dispatch binds its destination at offset 0; the second input's rows start after the first's
-    second.bindings[1].offset = lhs_rows.byte_count;
-    if (second.bindings[1].offset + second.bindings[1].length > output->byte_count) {
-        return false;
+    std::vector<Dispatch> dispatches;
+    for (int64_t plane = 0; plane < plane_count; ++plane) {
+        int64_t at[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
+        for (int64_t i = dim + 1, rest = plane; i < GGML_MAX_DIMS; ++i) {
+            at[i] = rest % output->ne[i];
+            rest /= output->ne[i];
+        }
+        const Value lhs_plane    = plane_of(*lhs, at);
+        const Value rhs_plane    = plane_of(*rhs, at);
+        const Value output_plane = plane_of(*output, at);
+        const Value lhs_rows     = part_of_output(output_plane, lhs_plane);
+        const Value rhs_rows     = part_of_output(output_plane, rhs_plane);
+        Dispatch    first;
+        Dispatch    second;
+        if (!make_copy_f32_dispatch(lhs_plane, lhs_rows, first) ||
+            !make_copy_f32_dispatch(rhs_plane, rhs_rows, second)) {
+            return false;
+        }
+        // make_copy_f32_dispatch binds its destination at offset 0: the plane starts at its own offset in the output
+        // (packed, so storage_offset - output's is that plane's), and the second input's rows after the first's
+        first.bindings[1].offset  = output_plane.storage_offset - output->storage_offset;
+        second.bindings[1].offset = first.bindings[1].offset + lhs_rows.byte_count;
+        if (second.bindings[1].offset + second.bindings[1].length > output->byte_count) {
+            return false;
+        }
+        dispatches.push_back(std::move(first));
+        dispatches.push_back(std::move(second));
     }
 
     match.covered_nodes.push_back(context.root_index);
-    match.dispatches.push_back(std::move(first));
-    match.dispatches.push_back(std::move(second));
+    for (Dispatch & dispatch : dispatches) {
+        match.dispatches.push_back(std::move(dispatch));
+    }
     return true;
 }
 
