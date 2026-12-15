@@ -132,4 +132,66 @@ bool append_attention_sink_dispatch(const Graph & graph, const GraphNode & node,
     return true;
 }
 
+bool append_attention_sink_streams_dispatches(const Graph &     graph,
+                                              const GraphNode & node,
+                                              DispatchMatch &   dispatch_match) {
+    if (!attention_sinks_supported(graph, node)) {
+        return false;
+    }
+    const Value *              query  = graph.values().find(node.inputs[0]);
+    const Value *              key    = graph.values().find(node.inputs[1]);
+    const Value *              mask   = graph.values().find(node.inputs[3]);
+    const Value *              sinks  = graph.values().find(node.inputs[4]);
+    const Value *              output = graph.values().find(node.output);
+    const FlashAttnExtParams * params = op_params_as<FlashAttnExtParams>(node.params);
+    if (key == nullptr || mask == nullptr || output == nullptr || params == nullptr) {
+        return false;
+    }
+    const int64_t streams              = query->ne[3];
+    const int64_t tokens               = query->ne[1];
+    const int64_t query_head_count     = query->ne[2];
+    const int64_t qk_head_size         = query->ne[0];
+    const int64_t key_capacity         = key->ne[1];
+    const int64_t key_value_head_count = key->ne[2];
+    const int64_t value_head_size      = output->ne[0];
+    const int64_t key_count            = mask->ne[0];
+    if (streams < 1 || key->ne[3] != streams || mask->ne[3] != streams || output->ne[3] != streams ||
+        mask->type != GGML_TYPE_F16 || mask->nb[0] != sizeof(ggml_fp16_t) ||
+        mask->nb[1] != static_cast<size_t>(key_count) * sizeof(ggml_fp16_t) || key_count < 1 ||
+        key_count > key_capacity || query_head_count > 256 || key_value_head_count > 256 || qk_head_size % 16 != 0 ||
+        value_head_size % 16 != 0 || qk_head_size > 576 || value_head_size > 576) {
+        return false;
+    }
+    for (const Value * input : { query, key, mask, sinks }) {
+        if (overlaps(graph, *input, *output)) {
+            return false;
+        }
+    }
+    const size_t query_bytes  = static_cast<size_t>(tokens) * query->nb[1];
+    const size_t key_bytes    = static_cast<size_t>(key_capacity) * key->nb[1];
+    const size_t mask_bytes   = static_cast<size_t>(tokens) * mask->nb[1];
+    const size_t output_bytes = static_cast<size_t>(tokens) * output->nb[2];
+    for (int64_t s = 0; s < streams; ++s) {
+        const size_t stream = static_cast<size_t>(s);
+        Dispatch     dispatch;
+        dispatch.kernel = make_kernel_specialization(kAttentionSinkF32Kernel);
+        dispatch.kernel.integer_parameters.emplace("tokens", tokens);
+        dispatch.kernel.integer_parameters.emplace("key_count", key_count);
+        dispatch.kernel.integer_parameters.emplace("key_capacity", key_capacity);
+        auto & cp = dispatch.kernel.compile_parameters;
+        cp.emplace("ggml.attention_sink.query_head_count", index_config(query_head_count));
+        cp.emplace("ggml.attention_sink.key_value_head_count", index_config(key_value_head_count));
+        cp.emplace("ggml.attention_sink.qk_head_size", index_config(qk_head_size));
+        cp.emplace("ggml.attention_sink.value_head_size", index_config(value_head_size));
+        cp.emplace("ggml.attention_sink.scale", common_to_config_value(params->scale));
+        dispatch.bindings.push_back({ query->id, stream * query->nb[3], query_bytes });
+        dispatch.bindings.push_back({ key->id, stream * key->nb[3], key_bytes });
+        dispatch.bindings.push_back({ mask->id, stream * mask->nb[3], mask_bytes });
+        dispatch.bindings.push_back({ sinks->id, 0, sinks->byte_count });
+        dispatch.bindings.push_back({ output->id, stream * output->nb[3], output_bytes });
+        dispatch_match.dispatches.push_back(std::move(dispatch));
+    }
+    return true;
+}
+
 }  // namespace ggml::hrx
