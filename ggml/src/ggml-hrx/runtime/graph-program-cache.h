@@ -147,6 +147,12 @@ struct GraphProgramSupportResult {
 
 class GraphProgramCache {
   public:
+    /// R1 (#181, b148): the backend setter supplies the model architecture's preference in production;
+    /// operator tests use the same setter with an explicit value. Configure before support checks or execution.
+    void set_row64_weight_policy(bool enabled) { row64_weight_policy_ = enabled; }
+
+    bool row64_weight_policy() const { return row64_weight_policy_; }
+
     bool can_execute(const ggml_cgraph & graph, const KernelCorpus & corpus, const std::string & target) const;
 
     GraphProgramSupportResult check_support(const ggml_cgraph &  graph,
@@ -199,6 +205,8 @@ class GraphProgramCache {
                                                               const std::string &  target,
                                                               Status &             errors) const;
 
+    // False preserves the existing matchers, including their row64 routes.
+    bool                                                       row64_weight_policy_ = false;
     mutable std::mutex                                          mutex_;
     std::unordered_map<uint64_t, std::unique_ptr<GraphProgram>> programs_;
     std::unordered_map<uint64_t, ValidatedGraphMatch>           validated_matches_;
