@@ -221,16 +221,12 @@
      "ggml/linear_q6k_q8_1_x4.loom"
     ],
     "library_sources": [
-     "../loom-libs/motifs/matmul/q6_q8_1_x4_decode.loom",
      "../loom-libs/motifs/q6_k_f16.loom",
-     "ggml/quantize_q8_1_x4.loom",
      "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
     ]
    },
    "compile_dependencies": [
-    "../loom-libs/motifs/matmul/q6_q8_1_x4_decode.loom",
     "../loom-libs/motifs/q6_k_f16.loom",
-    "ggml/quantize_q8_1_x4.loom",
     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
    ]
   },
@@ -284,16 +280,12 @@
      "ggml/linear_q6k_q8_1_x4.loom"
     ],
     "library_sources": [
-     "../loom-libs/motifs/matmul/q6_q8_1_x4_decode.loom",
      "../loom-libs/motifs/q6_k_f16.loom",
-     "ggml/quantize_q8_1_x4.loom",
      "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
     ]
    },
    "compile_dependencies": [
-    "../loom-libs/motifs/matmul/q6_q8_1_x4_decode.loom",
     "../loom-libs/motifs/q6_k_f16.loom",
-    "ggml/quantize_q8_1_x4.loom",
     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
    ]
   },
@@ -335,13 +327,9 @@
     "primary_sources": [
      "ggml/quantize_q8_1_x4.loom"
     ],
-    "library_sources": [
-     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
-    ]
+    "library_sources": []
    },
-   "compile_dependencies": [
-    "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
-   ]
+   "compile_dependencies": []
   },
   {
    "name": "qwen3_moe_attention_postprocess_f32_f16",
@@ -512,7 +500,7 @@
   {
    "name": "qwen3_moe_build_expert_table_partition_prefill_512",
    "symbol": "qwen3_moe_build_expert_table_partition_prefill_512",
-   "source": "qwen3_moe/motifs/expert_table_partition_prefill_512.loom",
+   "source": "qwen3_moe/expert_table_partition_fused.loom",
    "workload_parameters": [
     {
      "name": "token_count",
@@ -566,22 +554,22 @@
     "mode": "archive",
     "link_module": "expert_table_partition_fused_linked",
     "primary_sources": [
-     "qwen3_moe/motifs/expert_table_partition_prefill_512.loom"
+     "qwen3_moe/expert_table_partition_fused.loom"
     ],
     "library_sources": [
-     "ggml/quantize_q8_1_x4.loom",
-     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
+     "qwen3_moe/routed_gate_up_swiglu_q4k.loom",
+     "ggml/quantize_q8_1_x4.loom"
     ]
    },
    "compile_dependencies": [
-    "ggml/quantize_q8_1_x4.loom",
-    "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
+    "qwen3_moe/routed_gate_up_swiglu_q4k.loom",
+    "ggml/quantize_q8_1_x4.loom"
    ]
   },
   {
    "name": "qwen3_moe_dense_linear_q4k_q8_1_x4_next_q8",
    "symbol": "qwen3_moe_dense_linear_q4k_q8_1_x4_next_q8",
-   "source": "qwen3_moe/motifs/dense_linear_q4k_next_q8.loom",
+   "source": "qwen3_moe/dense_linear_quantized_f16_wmma.loom",
    "workload_parameters": [
     {
      "name": "token_count",
@@ -617,22 +605,24 @@
     "mode": "archive",
     "link_module": "dense_linear_quantized_f16_wmma_linked",
     "primary_sources": [
-     "qwen3_moe/motifs/dense_linear_q4k_next_q8.loom"
+     "qwen3_moe/dense_linear_quantized_f16_wmma.loom"
     ],
     "library_sources": [
-     "qwen3_moe/motifs/attention_prepare_target.loom",
-     "../loom-libs/motifs/matmul/q4_q8_1_x4_dense.loom",
-     "../loom-libs/motifs/matmul/q4_q8_1_x4_decode.loom",
-     "../loom-libs/motifs/normalization/rmsnorm_q8_1_x4.loom",
-     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
+     "ggml/linear_q6k_q8_1_x4.loom",
+     "qwen3_moe/attention_prepare_quantized.loom",
+     "qwen3_moe/model_config.loom",
+     "qwen3_moe/routed_linear_q4k_f16_wmma.loom",
+     "qwen3_moe/routed_gate_up_swiglu_q4k.loom",
+     "ggml/quantize_q8_1_x4.loom"
     ]
    },
    "compile_dependencies": [
-    "qwen3_moe/motifs/attention_prepare_target.loom",
-    "../loom-libs/motifs/matmul/q4_q8_1_x4_dense.loom",
-    "../loom-libs/motifs/matmul/q4_q8_1_x4_decode.loom",
-    "../loom-libs/motifs/normalization/rmsnorm_q8_1_x4.loom",
-    "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
+    "ggml/linear_q6k_q8_1_x4.loom",
+    "qwen3_moe/attention_prepare_quantized.loom",
+    "qwen3_moe/model_config.loom",
+    "qwen3_moe/routed_linear_q4k_f16_wmma.loom",
+    "qwen3_moe/routed_gate_up_swiglu_q4k.loom",
+    "ggml/quantize_q8_1_x4.loom"
    ]
   },
   {
@@ -672,17 +662,13 @@
     ],
     "library_sources": [
      "qwen3_moe/motifs/attention_prepare_target.loom",
-     "../loom-libs/motifs/normalization/rmsnorm_q8_1_x4.loom",
      "qwen3_moe/model_config.loom",
-     "ggml/quantize_q8_1_x4.loom",
      "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
     ]
    },
    "compile_dependencies": [
     "qwen3_moe/motifs/attention_prepare_target.loom",
-    "../loom-libs/motifs/normalization/rmsnorm_q8_1_x4.loom",
     "qwen3_moe/model_config.loom",
-    "ggml/quantize_q8_1_x4.loom",
     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
    ]
   },
@@ -789,67 +775,12 @@
     "library_sources": [
      "../loom-libs/motifs/routing/weighted_reduce_next_rmsnorm_f32.loom",
      "../loom-libs/motifs/quantize_q8_1_x4.loom",
-     "ggml/quantize_q8_1_x4.loom",
      "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
     ]
    },
    "compile_dependencies": [
     "../loom-libs/motifs/routing/weighted_reduce_next_rmsnorm_f32.loom",
     "../loom-libs/motifs/quantize_q8_1_x4.loom",
-    "ggml/quantize_q8_1_x4.loom",
-    "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
-   ]
-  },
-  {
-   "name": "qwen3_moe_routed_down_weighted_reduce_next_rmsnorm_f32_publish_q8",
-   "symbol": "qwen3_moe_routed_down_weighted_reduce_next_rmsnorm_f32_publish_q8",
-   "source": "qwen3_moe/routed_down_weighted_reduce_next_rmsnorm_f32.loom",
-   "workload_parameters": [
-    {
-     "name": "token_count",
-     "type": "index"
-    }
-   ],
-   "launch_parameters": [
-    {
-     "name": "token_count",
-     "type": "index"
-    }
-   ],
-   "bindings": [
-    "route_weights",
-    "routed_output",
-    "hidden_state",
-    "next_norm_weight",
-    "next_projection_input",
-    "q8_output"
-   ],
-   "binding_access": [
-    "read",
-    "read",
-    "read_write",
-    "read",
-    "write",
-    "write"
-   ],
-   "target_selector": "",
-   "compile_recipe": {
-    "mode": "archive",
-    "link_module": "routed_down_weighted_reduce_next_rmsnorm_f32_linked",
-    "primary_sources": [
-     "qwen3_moe/routed_down_weighted_reduce_next_rmsnorm_f32.loom"
-    ],
-    "library_sources": [
-     "../loom-libs/motifs/routing/weighted_reduce_next_rmsnorm_f32.loom",
-     "../loom-libs/motifs/quantize_q8_1_x4.loom",
-     "ggml/quantize_q8_1_x4.loom",
-     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
-    ]
-   },
-   "compile_dependencies": [
-    "../loom-libs/motifs/routing/weighted_reduce_next_rmsnorm_f32.loom",
-    "../loom-libs/motifs/quantize_q8_1_x4.loom",
-    "ggml/quantize_q8_1_x4.loom",
     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
    ]
   },
@@ -887,12 +818,10 @@
      "qwen3_moe/router_projection_f32.loom"
     ],
     "library_sources": [
-     "../loom-libs/motifs/routing/router_projection_storage.loom",
      "qwen3_moe/model_config.loom"
     ]
    },
    "compile_dependencies": [
-    "../loom-libs/motifs/routing/router_projection_storage.loom",
     "qwen3_moe/model_config.loom"
    ]
   },
@@ -946,15 +875,13 @@
     "library_sources": [
      "qwen3_moe/model_config.loom",
      "../loom-libs/motifs/routing/router_projection_storage.loom",
-     "../loom-libs/motifs/routing/router_topk_row.loom",
-     "../loom-libs/motifs/routing/router_projection_fused.loom"
+     "../loom-libs/motifs/routing/router_topk_row.loom"
     ]
    },
    "compile_dependencies": [
     "qwen3_moe/model_config.loom",
     "../loom-libs/motifs/routing/router_projection_storage.loom",
-    "../loom-libs/motifs/routing/router_topk_row.loom",
-    "../loom-libs/motifs/routing/router_projection_fused.loom"
+    "../loom-libs/motifs/routing/router_topk_row.loom"
    ]
   },
   {
@@ -999,12 +926,10 @@
      "qwen3_moe/router_top8_f32.loom"
     ],
     "library_sources": [
-     "../loom-libs/motifs/routing/router_topk_row.loom",
      "qwen3_moe/model_config.loom"
     ]
    },
    "compile_dependencies": [
-    "../loom-libs/motifs/routing/router_topk_row.loom",
     "qwen3_moe/model_config.loom"
    ]
   },
@@ -1198,13 +1123,9 @@
     "primary_sources": [
      "ggml/quantize_q8_1_x4.loom"
     ],
-    "library_sources": [
-     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
-    ]
+    "library_sources": []
    },
-   "compile_dependencies": [
-    "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
-   ]
+   "compile_dependencies": []
   },
   {
    "name": "qwen3_moe_attention_key_q4_aggregate_prefill_512",
@@ -1461,17 +1382,13 @@
     ],
     "library_sources": [
      "qwen3_moe/motifs/attention_prepare_target.loom",
-     "../loom-libs/motifs/normalization/rmsnorm_q8_1_x4.loom",
      "qwen3_moe/model_config.loom",
-     "ggml/quantize_q8_1_x4.loom",
      "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
     ]
    },
    "compile_dependencies": [
     "qwen3_moe/motifs/attention_prepare_target.loom",
-    "../loom-libs/motifs/normalization/rmsnorm_q8_1_x4.loom",
     "qwen3_moe/model_config.loom",
-    "ggml/quantize_q8_1_x4.loom",
     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
    ]
   },
@@ -2684,17 +2601,13 @@
     ],
     "library_sources": [
      "qwen3_moe/motifs/attention_prepare_target.loom",
-     "../loom-libs/motifs/normalization/rmsnorm_q8_1_x4.loom",
      "qwen3_moe/model_config.loom",
-     "ggml/quantize_q8_1_x4.loom",
      "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
     ]
    },
    "compile_dependencies": [
     "qwen3_moe/motifs/attention_prepare_target.loom",
-    "../loom-libs/motifs/normalization/rmsnorm_q8_1_x4.loom",
     "qwen3_moe/model_config.loom",
-    "ggml/quantize_q8_1_x4.loom",
     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
    ]
   },
@@ -3955,12 +3868,10 @@
      "qwen3_moe/router_projection_f32.loom"
     ],
     "library_sources": [
-     "../loom-libs/motifs/routing/router_projection_storage.loom",
      "qwen3_moe/model_config.loom"
     ]
    },
    "compile_dependencies": [
-    "../loom-libs/motifs/routing/router_projection_storage.loom",
     "qwen3_moe/model_config.loom"
    ]
   },
@@ -3998,12 +3909,10 @@
      "qwen3_moe/router_projection_f32.loom"
     ],
     "library_sources": [
-     "../loom-libs/motifs/routing/router_projection_storage.loom",
      "qwen3_moe/model_config.loom"
     ]
    },
    "compile_dependencies": [
-    "../loom-libs/motifs/routing/router_projection_storage.loom",
     "qwen3_moe/model_config.loom"
    ]
   },
@@ -4027,12 +3936,10 @@
      "qwen3_moe/router_top8_f32.loom"
     ],
     "library_sources": [
-     "../loom-libs/motifs/routing/router_topk_row.loom",
      "qwen3_moe/model_config.loom"
     ]
    },
    "compile_dependencies": [
-    "../loom-libs/motifs/routing/router_topk_row.loom",
     "qwen3_moe/model_config.loom"
    ]
   },
@@ -4107,6 +4014,57 @@
     "library_sources": []
    },
    "compile_dependencies": []
+  },
+  {
+   "name": "qwen3_moe_routed_down_weighted_reduce_next_rmsnorm_f32_publish_q8",
+   "symbol": "qwen3_moe_routed_down_weighted_reduce_next_rmsnorm_f32_publish_q8",
+   "source": "qwen3_moe/routed_down_weighted_reduce_next_rmsnorm_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "route_weights",
+    "routed_output",
+    "hidden_state",
+    "next_norm_weight",
+    "next_projection_input",
+    "q8_output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read_write",
+    "read",
+    "write",
+    "write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "archive",
+    "link_module": "routed_down_weighted_reduce_next_rmsnorm_f32_linked",
+    "primary_sources": [
+     "qwen3_moe/routed_down_weighted_reduce_next_rmsnorm_f32.loom"
+    ],
+    "library_sources": [
+     "../loom-libs/motifs/routing/weighted_reduce_next_rmsnorm_f32.loom",
+     "../loom-libs/motifs/quantize_q8_1_x4.loom",
+     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
+    ]
+   },
+   "compile_dependencies": [
+    "../loom-libs/motifs/routing/weighted_reduce_next_rmsnorm_f32.loom",
+    "../loom-libs/motifs/quantize_q8_1_x4.loom",
+    "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
+   ]
   }
  ],
  "link_modules": [
@@ -4458,22 +4416,6 @@
     "--config=ggml.moe_routing.partition_workgroup_size=128",
     "--config=ggml.moe_routing.route_count=8",
     "--config=ggml.workload.token_capacity=2048"
-   ],
-   "link_module": "routed_down_weighted_reduce_next_rmsnorm_f32_linked"
-  },
-  {
-   "name": "routed_down_weighted_reduce_next_rmsnorm_f32_publish_q8_plan_test",
-   "args": [
-    "$(location :routed_down_weighted_reduce_next_rmsnorm_f32_linked)",
-    "--benchmark=@qwen3_moe_routed_down_weighted_reduce_next_rmsnorm_f32_publish_q8_differential",
-    "--config=qwen3_moe.model.hidden_size=2048",
-    "--config=qwen3_moe.model.rms_epsilon=0.000001",
-    "--config=qwen3_moe.routed_down.output_size=2048",
-    "--config=qwen3_moe.routed_down.route_count=8",
-    "--config=qwen3_moe.workload.token_capacity=2",
-    "--config=ggml.quantize_q8_1_x4.group_capacity=32",
-    "--dry-run",
-    "--output-format=jsonl"
    ],
    "link_module": "routed_down_weighted_reduce_next_rmsnorm_f32_linked"
   },
