@@ -97,6 +97,14 @@ static KQuantMoeDecodeMode kquant_moe_decode_mode() {
 static bool kquant_moe_decode_format(CommonMulMatWeightFormat format) {
     switch (format) {
         case CommonMulMatWeightFormat::IQ3_XXS:
+        // engine#4044 / DSV4-Flash: the routed gate/up pair is IQ2_XXS x86 and down is Q2_K x43 in
+        // DeepSeek-V4-Flash-IQ2XXS-w2Q2K (measured 12-15: mul_mat_id = 82% of the 512-token prefill graph, 17% of a
+        // decode token). The corpus kquant_decode_f32.loom has these formats' lane functions and codebook staging
+        // (IQ2_XXS 24 / IQ2_XS 25 at :3408-3537, :6129), so the fused kernel can take them; opt-in via
+        // GGML_HRX_KQUANT_MOE_DECODE=all until the A/B on that file lands.
+        case CommonMulMatWeightFormat::IQ2_XXS:
+        case CommonMulMatWeightFormat::IQ2_XS:
+        case CommonMulMatWeightFormat::Q2K:
         case CommonMulMatWeightFormat::IQ4_XS:
         case CommonMulMatWeightFormat::Q4K:
         case CommonMulMatWeightFormat::Q5K:
@@ -254,8 +262,6 @@ static bool requires_unsupported_routed_codebook(CommonMulMatWeightFormat format
     switch (format) {
         case CommonMulMatWeightFormat::IQ1_S:
         case CommonMulMatWeightFormat::IQ1_M:
-        case CommonMulMatWeightFormat::IQ2_XXS:
-        case CommonMulMatWeightFormat::IQ2_XS:
             return true;
         default:
             return false;
