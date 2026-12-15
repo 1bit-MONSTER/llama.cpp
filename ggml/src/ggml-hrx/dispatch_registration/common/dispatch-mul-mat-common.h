@@ -17,6 +17,12 @@
 #include <utility>
 #include <vector>
 
+// Q5_K/IQ4_XS prefill matmuls take the q8_1 x4 kernel like Q4_K (default on;
+// GGML_HRX_Q8_PREFILL_RELAX=0 restores the previous policy). Defined in dispatch-mul-mat.cpp.
+namespace ggml::hrx {
+bool common_q8_prefill_relaxed();
+}  // namespace ggml::hrx
+
 namespace ggml::hrx {
 
 struct CommonMulMatMatch {
@@ -27,6 +33,11 @@ struct CommonMulMatMatch {
     int64_t                  input_size       = 0;
     int64_t                  output_size      = 0;
     int64_t                  token_count      = 0;
+    // >1 only when the activation carries batch planes and the dispatch is emitted once per plane.
+    int64_t                  plane_count      = 1;
+    // Set when the activation is a row-padded view that the dispatch has to densify before binding.
+    bool                     strided_activation = false;
+    bool                     batched_weight   = false;
     CommonMulMatWeightFormat weight_format    = CommonMulMatWeightFormat::Q4K;
     UnaryKind                output_unary_op  = UnaryKind::Identity;
     size_t                   unary_node_index = 0;
@@ -138,6 +149,10 @@ inline bool common_is_supported_dense_input_size(CommonMulMatWeightFormat format
     return common_mul_mat_supported_dense_input_size(format, input_size);
 }
 
+inline bool common_is_supported_plain_dense_input_size(CommonMulMatWeightFormat format, int64_t input_size) {
+    return common_mul_mat_supported_plain_dense_input_size(format, input_size);
+}
+
 inline bool common_is_supported_dense_output_size(int64_t output_size) {
     return output_size >= 1 && output_size <= 262144;
 }
@@ -168,6 +183,12 @@ inline ggml_type common_mul_mat_format_type(CommonMulMatWeightFormat format) {
     switch (format) {
         case CommonMulMatWeightFormat::Q1_0:
             return GGML_TYPE_Q1_0;
+        case CommonMulMatWeightFormat::PQ2_0:
+            return GGML_TYPE_PQ2_0;
+        case CommonMulMatWeightFormat::PTQ1_0:
+            return GGML_TYPE_PTQ1_0;
+        case CommonMulMatWeightFormat::Q2K:
+            return GGML_TYPE_Q2_K;
         case CommonMulMatWeightFormat::Q3K:
             return GGML_TYPE_Q3_K;
         case CommonMulMatWeightFormat::Q4K:
@@ -186,6 +207,8 @@ inline ggml_type common_mul_mat_format_type(CommonMulMatWeightFormat format) {
             return GGML_TYPE_Q5_0;
         case CommonMulMatWeightFormat::Q5_1:
             return GGML_TYPE_Q5_1;
+        case CommonMulMatWeightFormat::IQ3_XXS:
+            return GGML_TYPE_IQ3_XXS;
         case CommonMulMatWeightFormat::IQ1_S:
             return GGML_TYPE_IQ1_S;
         case CommonMulMatWeightFormat::IQ1_M:
@@ -194,14 +217,22 @@ inline ggml_type common_mul_mat_format_type(CommonMulMatWeightFormat format) {
             return GGML_TYPE_IQ2_XXS;
         case CommonMulMatWeightFormat::IQ2_XS:
             return GGML_TYPE_IQ2_XS;
-        case CommonMulMatWeightFormat::IQ3_XXS:
-            return GGML_TYPE_IQ3_XXS;
         case CommonMulMatWeightFormat::IQ2_S:
             return GGML_TYPE_IQ2_S;
         case CommonMulMatWeightFormat::IQ3_S:
             return GGML_TYPE_IQ3_S;
         case CommonMulMatWeightFormat::IQ4_NL:
             return GGML_TYPE_IQ4_NL;
+        case CommonMulMatWeightFormat::MXFP4:
+            return GGML_TYPE_MXFP4;
+        case CommonMulMatWeightFormat::NVFP4:
+            return GGML_TYPE_NVFP4;
+        case CommonMulMatWeightFormat::Q2_0:
+            return GGML_TYPE_Q2_0;
+        case CommonMulMatWeightFormat::TQ1_0:
+            return GGML_TYPE_TQ1_0;
+        case CommonMulMatWeightFormat::TQ2_0:
+            return GGML_TYPE_TQ2_0;
         case CommonMulMatWeightFormat::IQ4_XS:
             return GGML_TYPE_IQ4_XS;
         case CommonMulMatWeightFormat::Q8_0:
@@ -251,12 +282,35 @@ inline bool common_is_supported_prefill_token_count(int64_t token_count) {
     return token_count > 1 && token_count <= 2048;
 }
 
+// One dispatch carries at most 2048 prefill tokens (the tile's range). A caller that splits the token dimension into chunks
+// can accept more than that, up to this ceiling: a vision graph contracts a whole image at once (a CLIP attention matmul is
+// 8464 tokens over 16 planes) and every operand layout is fine there - only the tile's row range is not.
+inline constexpr int64_t kCommonMaxChunkedTokens = int64_t{ 1 } << 16;
+
+inline bool common_is_supported_chunked_token_count(int64_t token_count) {
+    return token_count > 1 && token_count <= kCommonMaxChunkedTokens;
+}
+
 inline bool common_is_supported_decode_token_count(int64_t token_count) {
     return token_count == 1;
 }
 
 inline bool common_is_2d(const Value & value) {
     return value.ne[0] > 0 && value.ne[1] > 0 && value.ne[2] == 1 && value.ne[3] == 1;
+}
+
+// A row-padded F32 view: the elements of one row are adjacent, the rows are not. The matmul kernels bind a 2-D tile of a
+// packed activation, so such a value has to be copied once before it can be used -- but refusing the node outright (as the
+// contiguous guard does) leaves the whole layer on the CPU.
+inline bool common_is_row_padded_f32(const Value & value) {
+    return value.type == GGML_TYPE_F32 && value.ne[0] > 0 && value.ne[1] > 0 && value.nb[0] == sizeof(float);
+}
+
+// Byte offset of one batch plane inside a contiguous value whose planes follow each other.
+inline size_t common_plane_offset(const Value & value, int64_t plane) {
+    const int64_t plane_stride = value.ne[2] > 0 ? value.ne[2] : 1;
+    return static_cast<size_t>(plane % plane_stride) * value.nb[2] +
+           static_cast<size_t>(plane / plane_stride) * value.nb[3];
 }
 
 inline std::string common_to_config_value(int64_t value) {
@@ -374,7 +428,11 @@ inline bool common_is_swiglu_params(const OpParams & params) {
 inline CommonMulMatMatch common_match_mul_mat_any_format(const Graph &     graph,
                                                          const GraphNode * node,
                                                          KernelCatalogRef  kernel,
-                                                         bool              decode) {
+                                                         bool              decode,
+                                                         bool              elementwise_k_tail = false,
+                                                         bool              allow_batched = false,
+                                                         bool              allow_row_padded_activation = false,
+                                                         bool              allow_token_chunks = false) {
     CommonMulMatMatch match;
     if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
         return match;
@@ -383,9 +441,27 @@ inline CommonMulMatMatch common_match_mul_mat_any_format(const Graph &     graph
     const Value * weight = common_graph_value(graph, node->inputs[0]);
     const Value * input  = common_graph_value(graph, node->inputs[1]);
     const Value * output = common_graph_value(graph, node->output);
-    if (weight == nullptr || input == nullptr || output == nullptr || !common_is_2d(*weight) || !common_is_2d(*input) ||
-        !common_is_2d(*output) || !weight->contiguous || !input->contiguous || !output->contiguous ||
-        input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32) {
+    if (weight == nullptr || input == nullptr || output == nullptr || weight->ne[0] <= 0 || weight->ne[1] <= 0 ||
+        !weight->contiguous ||
+        !(input->contiguous || (allow_row_padded_activation && common_is_row_padded_f32(*input))) ||
+        !output->contiguous || input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32) {
+        return {};
+    }
+
+    // A batched matmul is the same 2-D contraction repeated per plane, so it is accepted here only when the caller
+    // binds one dispatch per plane. ggml pairs the operands' planes when both carry them and broadcasts when only the
+    // activation does, so the weight may either be a single matrix (shared by every plane) or one matrix per plane.
+    const int64_t plane_count        = input->ne[2] * input->ne[3];
+    const int64_t weight_plane_count = weight->ne[2] * weight->ne[3];
+    // Pairing follows ggml's (dim 2, dim 3) index order, so the factorisation has to match, not just the product.
+    const bool paired_weight = weight->ne[2] == input->ne[2] && weight->ne[3] == input->ne[3] &&
+                               weight_plane_count == plane_count;
+    const bool    shaped             = allow_batched ?
+                                           (plane_count > 1 &&
+                                            (weight_plane_count == 1 || paired_weight) &&
+                                            output->ne[2] == input->ne[2] && output->ne[3] == input->ne[3]) :
+                                           (common_is_2d(*weight) && common_is_2d(*input) && common_is_2d(*output));
+    if (!shaped) {
         return {};
     }
 
@@ -412,9 +488,12 @@ inline CommonMulMatMatch common_match_mul_mat_any_format(const Graph &     graph
     const int64_t output_size           = weight->ne[1];
     const int64_t token_count           = input->ne[1];
     const bool    token_count_supported = decode ? common_is_supported_decode_token_count(token_count) :
-                                                   common_is_supported_prefill_token_count(token_count);
+                                                   (allow_token_chunks ? common_is_supported_chunked_token_count(token_count) :
+                                                                         common_is_supported_prefill_token_count(token_count));
     if (input->ne[0] != input_size || output->ne[0] != output_size || output->ne[1] != token_count ||
-        !token_count_supported || !common_is_supported_dense_input_size(format, input_size) ||
+        !token_count_supported ||
+        !(elementwise_k_tail ? common_is_supported_plain_dense_input_size(format, input_size) :
+                               common_is_supported_dense_input_size(format, input_size)) ||
         !(decode ? common_is_supported_dense_decode_output_size(format, input_size, output_size) :
                    common_is_supported_dense_output_size(output_size))) {
         return {};
@@ -428,6 +507,9 @@ inline CommonMulMatMatch common_match_mul_mat_any_format(const Graph &     graph
     match.output_size   = output_size;
     match.token_count   = token_count;
     match.weight_format = format;
+    match.plane_count       = allow_batched ? plane_count : 1;
+    match.batched_weight    = allow_batched && paired_weight;
+    match.strided_activation = allow_row_padded_activation && !input->contiguous;
     return match;
 }
 
@@ -544,18 +626,40 @@ inline bool common_accepts_f16_row_prefill_mul_mat(const DispatchMatchContext & 
 }
 
 // Share the conversion used by F16-operand matmuls.
+// An f16 activation copy holds value * 2^-kCommonF16ActivationScaleLog2. A matmul narrows its f32 activation to f16
+// for WMMA, and f16 ends at 65504: a larger activation became inf and the product NaN (engine #1962, the prefill
+// form of #1539). Prescaled by 2^-6 the copy represents [3.9e-3, 4.19e6] at full precision; the kernel that reads it
+// scales its f32 accumulator back by 2^6, which is exact. The scale travels with the alternate value / generated
+// resource, so a reader always knows which form it holds.
+constexpr int          kCommonF16ActivationScaleLog2  = 6;
+constexpr const char * kCommonF16PrefillActivationScaleParameter = "ggml.f16_prefill.activation_scale_log2";
+
+// Tell a kernel built on ggml_mul_mat_quantized_f16_prefill_* which scale its f16 activation carries.
+inline void common_set_f16_prefill_activation_scale(Dispatch & dispatch, int scale_log2) {
+    if (scale_log2 != 0) {
+        dispatch.kernel.compile_parameters.emplace(kCommonF16PrefillActivationScaleParameter,
+                                                   common_to_config_value(static_cast<int64_t>(scale_log2)));
+    }
+}
+
+// Share the conversion used by F16-operand matmuls. `scale_log2` returns the scale of the bound copy: the copy made
+// here (and shared by later readers) is prescaled; an unscaled F16 value another kernel published is used as it is.
 inline bool common_prepare_f16_input(const DispatchMatchContext & context,
                                     const Value &                input,
                                     int64_t                      input_size,
                                     int64_t                      token_count,
                                     DispatchMatch &              match,
-                                    DispatchBinding &            binding) {
+                                    DispatchBinding &            binding,
+                                    int &                        scale_log2) {
     const size_t bytes = static_cast<size_t>(token_count * input_size) * sizeof(ggml_fp16_t);
-    const CommandPlanAlternateValue * alternate =
-        find_alternate_value(context.graph, context.plan, input.id, GGML_TYPE_F16, bytes);
-    if (alternate != nullptr) {
-        binding = { alternate->alternate_value, 0, bytes };
-        return true;
+    for (const int candidate_scale : { kCommonF16ActivationScaleLog2, 0 }) {
+        const CommandPlanAlternateValue * alternate =
+            find_alternate_value(context.graph, context.plan, input.id, GGML_TYPE_F16, bytes, candidate_scale);
+        if (alternate != nullptr) {
+            binding    = { alternate->alternate_value, 0, bytes };
+            scale_log2 = candidate_scale;
+            return true;
+        }
     }
 
     constexpr KernelCatalogRef kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_f32_f16");
@@ -569,11 +673,13 @@ inline bool common_prepare_f16_input(const DispatchMatchContext & context,
     convert.bindings.push_back({ activation, 0, bytes });
     match.dispatches.push_back(std::move(convert));
     Status status;
-    if (!match.metadata.append_alternate_value({ input.id, activation, GGML_TYPE_F16, bytes, name }, status)) {
+    if (!match.metadata.append_alternate_value(
+            { input.id, activation, GGML_TYPE_F16, bytes, name, kCommonF16ActivationScaleLog2 }, status)) {
         match.status.append(status);
         return false;
     }
-    binding = { activation, 0, bytes };
+    binding    = { activation, 0, bytes };
+    scale_log2 = kCommonF16ActivationScaleLog2;
     return true;
 }
 
@@ -583,18 +689,25 @@ inline bool common_prepare_k16_major_f16_input(const DispatchMatchContext & cont
                                                int64_t                      input_size,
                                                int64_t                      token_count,
                                                DispatchMatch &              match,
-                                               DispatchBinding &            binding) {
+                                               DispatchBinding &            binding,
+                                               int &                        scale_log2) {
     constexpr KernelCatalogRef kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_f16_k16_major");
     constexpr const char * name = "common.mul_mat.k16_major_f16";
     const size_t bytes = static_cast<size_t>(token_count * input_size) * sizeof(ggml_fp16_t);
     const CommandPlanGeneratedResource * generated =
         context.plan.metadata.find_generated_resource(input.id, GeneratedResourceRole::F16K16Major);
     if (generated != nullptr && generated->byte_count == bytes) {
-        binding = { generated->generated_value, 0, bytes };
+        binding    = { generated->generated_value, 0, bytes };
+        scale_log2 = generated->scale_log2;
         return true;
     }
-    const CommandPlanAlternateValue * alternate =
-        find_alternate_value(context.graph, context.plan, input.id, GGML_TYPE_F16, bytes);
+    // The pack keeps the scale of the F16 value it repacks; packed from the f32 value, the kernel prescales it.
+    const CommandPlanAlternateValue * alternate = find_alternate_value(
+        context.graph, context.plan, input.id, GGML_TYPE_F16, bytes, kCommonF16ActivationScaleLog2);
+    if (alternate == nullptr) {
+        alternate = find_alternate_value(context.graph, context.plan, input.id, GGML_TYPE_F16, bytes);
+    }
+    const int packed_scale_log2 = alternate != nullptr ? alternate->scale_log2 : kCommonF16ActivationScaleLog2;
     const ValueId packed(context.next_plan_value.value + static_cast<int32_t>(match.transients.size()));
     match.transients.push_back({ packed, name, bytes, 256 });
     Dispatch copy;
@@ -608,12 +721,13 @@ inline bool common_prepare_k16_major_f16_input(const DispatchMatchContext & cont
     copy.bindings.push_back({ packed, 0, bytes });
     match.dispatches.push_back(std::move(copy));
     Status status;
-    if (!match.metadata.append_generated_resource({ input.id, GeneratedResourceRole::F16K16Major, packed, bytes, {} },
-                                                  status)) {
+    if (!match.metadata.append_generated_resource(
+            { input.id, GeneratedResourceRole::F16K16Major, packed, bytes, {}, packed_scale_log2 }, status)) {
         match.status.append(status);
         return false;
     }
-    binding = { packed, 0, bytes };
+    binding    = { packed, 0, bytes };
+    scale_log2 = packed_scale_log2;
     return true;
 }
 

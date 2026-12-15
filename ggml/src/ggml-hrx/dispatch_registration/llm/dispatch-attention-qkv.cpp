@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "graph/graph-matcher.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
+#include "rope-claim-params.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -16,6 +17,18 @@
 namespace ggml::hrx {
 namespace {
 
+static constexpr KernelCatalogRef kAttentionQMatMulRopeF32F32WmmaKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "llm_attention_q_matmul_rope_f32_f32_wmma");
+static constexpr KernelCatalogRef kAttentionKMatMulRopeSetRowsF32F32WmmaKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "llm_attention_k_matmul_rope_set_rows_f32_f32_wmma");
+static constexpr KernelCatalogRef kAttentionVMatMulSetRowsF32F32WmmaKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "llm_attention_v_matmul_set_rows_f32_f32_wmma");
+static constexpr KernelCatalogRef kAttentionQMatMulRopeF32F32DecodeKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "llm_attention_q_matmul_rope_decode_f32_f32");
+static constexpr KernelCatalogRef kAttentionKMatMulRopeSetRowsF32F32DecodeKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "llm_attention_k_matmul_rope_set_rows_decode_f32_f32");
+static constexpr KernelCatalogRef kAttentionVMatMulSetRowsF32F32DecodeKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "llm_attention_v_matmul_set_rows_decode_f32_f32");
 static constexpr KernelCatalogRef kAttentionQMatMulRopeTiledF32F32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "llm_attention_q_matmul_rope_tiled_f32_f32");
 static constexpr KernelCatalogRef kAttentionKMatMulRopeSetRowsTiledF32F32Kernel =
@@ -111,13 +124,10 @@ static std::string to_config_value(int64_t value) {
     return std::to_string(value);
 }
 
+// The condition itself lives in ggml/src/ggml-hrx/rope-claim-params.h, because the claim in
+// fused-context-claim.h has to assert exactly what this matcher accepts (engine #1467).
 static bool is_supported_attention_rope_params(const RopeParams & params, int64_t head_size) {
-    if (params.n_offs != 0) {
-        return false;
-    }
-    return params.n_dims == head_size && params.mode == GGML_ROPE_TYPE_NORMAL && std::isfinite(params.freq_base) &&
-           params.freq_base > 0.0f && std::isfinite(params.freq_scale) && params.freq_scale > 0.0f &&
-           params.ext_factor == 0.0f && params.attn_factor == 1.0f;
+    return rope_params_supported_by_attention_fusion(params, head_size);
 }
 
 static bool build_rope_theta_table(const GraphNode & rope, int64_t head_size, std::vector<uint8_t> & data) {
@@ -551,13 +561,14 @@ static AttentionQkvMatch match_attention_qkv_projection(const DispatchMatchConte
             }
             match.layout_nodes.insert(match.layout_nodes.end(), set_rows_layouts.begin(), set_rows_layouts.end());
             match.root   = root;
+            const bool attention_row64 = can_use_row64_attention(context, root);
             match.kernel = is_supported_decode_token_count(root.token_count) ?
-                               kAttentionKMatMulRopeSetRowsVectorF32F32Kernel :
-                               kAttentionKMatMulRopeSetRowsTiledF32F32Kernel;
-            if (can_use_packed_lowtoken_attention_matmul(root) || can_use_row64_attention(context, root)) {
+                               (attention_row64 ? kAttentionKMatMulRopeSetRowsVectorF32F32Kernel : kAttentionKMatMulRopeSetRowsF32F32DecodeKernel) :
+                               (attention_row64 ? kAttentionKMatMulRopeSetRowsTiledF32F32Kernel : kAttentionKMatMulRopeSetRowsF32F32WmmaKernel);
+            if (can_use_packed_lowtoken_attention_matmul(root) || attention_row64) {
                 match.root.weight_format = packed_attention_lowtoken_format(root.weight_format);
-                if (!context.row64_weight_policy) {
-                    match.kernel = kAttentionKMatMulRopeSetRowsLegacyF32F32Kernel;
+                if (!attention_row64) {
+                    match.kernel = kAttentionKMatMulRopeSetRowsF32F32WmmaKernel;
                 }
             }
             match.kind   = AttentionQkvProjectionKind::Key;
@@ -565,12 +576,13 @@ static AttentionQkvMatch match_attention_qkv_projection(const DispatchMatchConte
         }
 
         match.root   = root;
-        match.kernel = is_supported_decode_token_count(root.token_count) ? kAttentionQMatMulRopeVectorF32F32Kernel :
-                                                                           kAttentionQMatMulRopeTiledF32F32Kernel;
-        if (can_use_packed_lowtoken_attention_matmul(root) || can_use_row64_attention(context, root)) {
+        const bool attention_row64 = can_use_row64_attention(context, root);
+        match.kernel = is_supported_decode_token_count(root.token_count) ? (attention_row64 ? kAttentionQMatMulRopeVectorF32F32Kernel : kAttentionQMatMulRopeF32F32DecodeKernel) :
+                                                                           (attention_row64 ? kAttentionQMatMulRopeTiledF32F32Kernel : kAttentionQMatMulRopeF32F32WmmaKernel);
+        if (can_use_packed_lowtoken_attention_matmul(root) || attention_row64) {
             match.root.weight_format = packed_attention_lowtoken_format(root.weight_format);
-            if (!context.row64_weight_policy) {
-                match.kernel = kAttentionQMatMulRopeLegacyF32F32Kernel;
+            if (!attention_row64) {
+                match.kernel = kAttentionQMatMulRopeF32F32WmmaKernel;
             }
         }
         match.kind   = AttentionQkvProjectionKind::Query;
@@ -589,12 +601,13 @@ static AttentionQkvMatch match_attention_qkv_projection(const DispatchMatchConte
             return {};
         }
         match.root   = root;
-        match.kernel = is_supported_decode_token_count(root.token_count) ? kAttentionVMatMulSetRowsVectorF32F32Kernel :
-                                                                           kAttentionVMatMulSetRowsTiledF32F32Kernel;
-        if (can_use_packed_lowtoken_attention_matmul(root) || can_use_row64_attention(context, root)) {
+        const bool attention_row64 = can_use_row64_attention(context, root);
+        match.kernel = is_supported_decode_token_count(root.token_count) ? (attention_row64 ? kAttentionVMatMulSetRowsVectorF32F32Kernel : kAttentionVMatMulSetRowsF32F32DecodeKernel) :
+                                                                           (attention_row64 ? kAttentionVMatMulSetRowsTiledF32F32Kernel : kAttentionVMatMulSetRowsF32F32WmmaKernel);
+        if (can_use_packed_lowtoken_attention_matmul(root) || attention_row64) {
             match.root.weight_format = packed_attention_lowtoken_format(root.weight_format);
-            if (!context.row64_weight_policy) {
-                match.kernel = kAttentionVMatMulSetRowsLegacyF32F32Kernel;
+            if (!attention_row64) {
+                match.kernel = kAttentionVMatMulSetRowsF32F32WmmaKernel;
             }
         }
         match.kind   = AttentionQkvProjectionKind::Value;
@@ -640,6 +653,12 @@ static void add_attention_qkv_compile_parameters(Dispatch & dispatch, const Atte
     dispatch.kernel.compile_parameters.emplace("llm.attention_qkv.input_size", to_config_value(match.root.input_size));
     dispatch.kernel.compile_parameters.emplace("llm.attention_qkv.output_size",
                                                to_config_value(match.root.output_size));
+    if (is_supported_decode_token_count(match.root.token_count)) {
+        dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.token_capacity",
+                                                   to_config_value(match.root.token_count));
+        dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.output_capacity",
+                                                   to_config_value(match.root.output_size));
+    }
     dispatch.kernel.compile_parameters.emplace(
         "llm.attention_qkv.weight_format",
         to_config_value(common_mul_mat_format_config_value(match.root.weight_format)));
@@ -730,22 +749,18 @@ static bool match_attention_qkv_dispatch(const DispatchMatchContext & context, D
             match.root.weight_format = fallback_format;
             pack_q4 = false;
             pack_q6 = false;
-            switch (match.kind) {
-                case AttentionQkvProjectionKind::Query:
-                    match.kernel = is_supported_decode_token_count(match.root.token_count) ?
-                                       kAttentionQMatMulRopeVectorF32F32Kernel :
-                                       kAttentionQMatMulRopeTiledF32F32Kernel;
-                    break;
-                case AttentionQkvProjectionKind::Key:
-                    match.kernel = is_supported_decode_token_count(match.root.token_count) ?
-                                       kAttentionKMatMulRopeSetRowsVectorF32F32Kernel :
-                                       kAttentionKMatMulRopeSetRowsTiledF32F32Kernel;
-                    break;
-                case AttentionQkvProjectionKind::Value:
-                    match.kernel = is_supported_decode_token_count(match.root.token_count) ?
-                                       kAttentionVMatMulSetRowsVectorF32F32Kernel :
-                                       kAttentionVMatMulSetRowsTiledF32F32Kernel;
-                    break;
+            if (is_supported_decode_token_count(match.root.token_count)) {
+                switch (match.kind) {
+                    case AttentionQkvProjectionKind::Query:
+                        match.kernel = kAttentionQMatMulRopeF32F32DecodeKernel;
+                        break;
+                    case AttentionQkvProjectionKind::Key:
+                        match.kernel = kAttentionKMatMulRopeSetRowsF32F32DecodeKernel;
+                        break;
+                    case AttentionQkvProjectionKind::Value:
+                        match.kernel = kAttentionVMatMulSetRowsF32F32DecodeKernel;
+                        break;
+                }
             }
         }
     }
@@ -802,7 +817,7 @@ void register_llm_attention_qkv_dispatches(DispatchRegistryBuilder & registry) {
         accepts_q6_f16_prefill_v_cache_cell,
     });
     registry.add({
-        "llm.attention_qkv_matmul_postprocess.tiled_vector_f32_f32",
+        "llm.attention_qkv_matmul_postprocess.f32_f32_wmma",
         GGML_OP_MUL_MAT,
         DispatchMatchKind::Fused,
         210,
