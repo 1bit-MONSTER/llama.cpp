@@ -83,6 +83,13 @@ config.decl @ggml.kquant_moe_swiglu_decode.expert_rows : %value: index where [ra
 
 config.decl @ggml.kquant_moe_swiglu_decode.up_row_offset : %value: index where [range(%value, 0, 65536)]
 
+// DeepSeek-V4's MoE clamps the routed gate and up before the SwiGLU (src/llama-graph.cpp ffn_moe_gate_clamped /
+// ffn_moe_up_clamped, swiglu_clamp_exp): gate = min(gate, gate_clamp), up = clamp(up, -up_clamp, up_clamp). A zero
+// limit is "no clamp" (every other MoE), so the dispatcher passes 0.0 there and the two selects keep the sums.
+config.decl @ggml.kquant_moe_swiglu_decode.gate_clamp : f32
+
+config.decl @ggml.kquant_moe_swiglu_decode.up_clamp : f32
+
 // get_scale_min_k4(sub, scales) from the three scale words of a Q4_K / Q5_K block.
 func.def inline @ggml_kquant_scale_min(%s0: i32, %s1: i32, %s2: i32, %sub: index) -> (i32, i32) {
   %c4 = index.constant 4 : index
@@ -7115,8 +7122,21 @@ kernel.def target(@ggml_kquant_decode_gfx11_wave64) export("ggml_kquant_moe_swig
     %g_sum = kernel.subgroup.reduce<addf> %g_part : f32
     %u_sum = kernel.subgroup.reduce<addf> %u_part : f32
     %leader = index.cmp eq, %lane, %c0 : index
+    %gate_clamp = config.get @ggml.kquant_moe_swiglu_decode.gate_clamp : f32
+    %up_clamp = config.get @ggml.kquant_moe_swiglu_decode.up_clamp : f32
     scf.if %leader {
-      %value = func.call @ggml_kquant_silu_mul(%g_sum, %u_sum) : (f32, f32) -> (f32)
+      %g_over = scalar.cmpf ogt, %g_sum, %gate_clamp : f32
+      %g_lim = scf.select %g_over, %gate_clamp, %g_sum : f32
+      %g_on = scalar.cmpf ogt, %gate_clamp, %zero : f32
+      %g_val = scf.select %g_on, %g_lim, %g_sum : f32
+      %u_neg = scalar.negf %up_clamp : f32
+      %u_hi = scalar.cmpf ogt, %u_sum, %up_clamp : f32
+      %u_lo = scalar.cmpf olt, %u_sum, %u_neg : f32
+      %u_hi_c = scf.select %u_hi, %up_clamp, %u_sum : f32
+      %u_clamped = scf.select %u_lo, %u_neg, %u_hi_c : f32
+      %u_on = scalar.cmpf ogt, %up_clamp, %zero : f32
+      %u_val = scf.select %u_on, %u_clamped, %u_sum : f32
+      %value = func.call @ggml_kquant_silu_mul(%g_val, %u_val) : (f32, f32) -> (f32)
       // Output [slot][output_size] (the GLU of two [output_size, route_count, 1] MUL_MAT_IDs).
       %r, %r_bound = index.assume %row, %output_size [lt(%row, %output_size)] : index, index
       %s, %s_bound = index.assume %slot0, %route_count_l [lt(%slot0, %route_count_l)] : index, index
