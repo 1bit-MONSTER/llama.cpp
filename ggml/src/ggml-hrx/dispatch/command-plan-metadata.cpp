@@ -43,6 +43,7 @@ void CommandPlanMetadata::append_activation_publication_diagnostic(
 void CommandPlanMetadata::clear() {
     generated_resources_.clear();
     alternate_values_.clear();
+    activation_publication_diagnostics_.clear();
     moe_routing_bundles_.clear();
 }
 
@@ -56,6 +57,9 @@ bool CommandPlanMetadata::append(CommandPlanMetadata && other, Status & status) 
         if (!append_alternate_value(std::move(alternate), status)) {
             return false;
         }
+    }
+    for (CommandPlanActivationPublicationDiagnostic & diagnostic : other.activation_publication_diagnostics_) {
+        append_activation_publication_diagnostic(std::move(diagnostic));
     }
     for (CommandPlanMoeRoutingBundle & bundle : other.moe_routing_bundles_) {
         if (!append_moe_routing_bundle(std::move(bundle), status)) {

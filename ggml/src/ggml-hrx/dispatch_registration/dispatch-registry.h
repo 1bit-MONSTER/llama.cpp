@@ -6,13 +6,17 @@
 #include "status.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace ggml::hrx {
 
+class DispatchRegistry;
+
 struct DispatchTarget {
     std::string architecture;
+    bool row64_weight_policy = false;
 };
 
 enum class DispatchMatchKind {
@@ -26,8 +30,6 @@ enum class DispatchSource {
     Qwen,
 };
 
-// AMD's activation-publication consumer classes: dispatch-activation-publication.h (restored from the pin) reports which
-// consumer classes a publication serves, and the merge kept the reporting without this enum.
 enum DispatchActivationConsumerSource : uint32_t {
     DispatchActivationConsumerSourceCommon = 1u << 0,
     DispatchActivationConsumerSourceLlm    = 1u << 1,
@@ -37,8 +39,6 @@ enum DispatchActivationConsumerSource : uint32_t {
                                              DispatchActivationConsumerSourceQwen,
 };
 
-class DispatchRegistry;
-
 struct DispatchMatchContext {
     const Graph &             graph;
     const GraphNode *         root_node  = nullptr;
@@ -46,9 +46,8 @@ struct DispatchMatchContext {
     const std::vector<bool> & covered_nodes;
     const CommandPlan &       plan;
     ValueId                   next_plan_value;
-    // AMD's dispatch-activation-publication.h and the ops test both read the registry back out of the context. Our line had
-    // removed this field; the merge kept the readers, so it comes back -- and now at the position AMD's own initializers expect.
     const DispatchRegistry *  registry = nullptr;
+    bool                      row64_weight_policy = false;
 };
 
 // Non-native weight bindings require bytes that remain available after graph import.
@@ -148,11 +147,10 @@ class DispatchRegistry {
 
     const std::vector<DispatchRegistration> & registrations_for_root(ggml_op root_op) const;
 
-    // AMD's publication bookkeeping: which consumer classes a publication for this root op serves.
+    const std::vector<DispatchRegistration> & single_op_registrations() const { return single_op_registrations_; }
+
     const std::vector<DispatchActivationConsumerRegistration> &
     activation_consumers_for_root(ggml_op root_op) const;
-
-    const std::vector<DispatchRegistration> & single_op_registrations() const { return single_op_registrations_; }
 
   private:
     friend class DispatchRegistryBuilder;
@@ -164,8 +162,8 @@ class DispatchRegistry {
     };
 
     std::vector<RegistrationGroup>    registrations_by_root_;
-    std::vector<std::vector<DispatchActivationConsumerRegistration>> activation_consumers_by_root_;
     std::vector<DispatchRegistration> single_op_registrations_;
+    std::vector<std::vector<DispatchActivationConsumerRegistration>> activation_consumers_by_root_;
 };
 
 class DispatchRegistryBuilder {
@@ -180,11 +178,9 @@ class DispatchRegistryBuilder {
 
 const DispatchRegistry * find_dispatch_registry(const DispatchTarget & target);
 
-// GGML_HRX_DISABLE_DISPATCH, the one rule for it: true when a comma-separated pattern is a substring of `name`, or is
-// "fused" and kind is Fused. The registry skips such a registration, and a supports_op claim for a node that only that
-// registration executes must decline with it, or the scheduler keeps the node on HRX with no dispatch and the graph
-// fails ("unsupported HRX node", engine #2146: =top_k left TOP_K claimed because the claim looked for the full name
-// "hip.top_k_f32" inside the variable instead of the pattern inside the name).
+// Shared debug switch helper (ours; defined in dispatch-registry.cpp): a registration whose name matches
+// GGML_HRX_DISABLE_DISPATCH (or =fused) declines before the scheduler claims the node, so the scheduler and
+// every registration agree on the decline (engine #2146).
 bool dispatch_name_disabled(const char * name, DispatchMatchKind kind = DispatchMatchKind::SingleOp);
 
 }  // namespace ggml::hrx

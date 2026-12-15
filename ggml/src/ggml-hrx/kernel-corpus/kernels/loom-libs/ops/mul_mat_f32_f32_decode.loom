@@ -88,7 +88,7 @@ func.def inline @ggml_mul_mat_decode_load_f32_block(%token_count: index, %input_
   %itid = index.rem %bounded_lane, %c16 : index
   %vector_half = index.div %itid, %c8 : index
   %vector_index = index.rem %itid, %c8 : index
-  %input_view = buffer.view %input[%c0_offset] : buffer -> view<[%token_count]x[%input_size]xf32>
+  %input_view = buffer.view %input[%c0_offset] : buffer -> view<[%token_count]x[%launch_block_count]x256xf32>
   %vector_half_base = index.mul %vector_half, %c128 : index
   %vector_offset = index.mul %vector_index, %c4 : index
   %input_index0 = index.add %vector_half_base, %vector_offset : index
@@ -100,27 +100,14 @@ func.def inline @ggml_mul_mat_decode_load_f32_block(%token_count: index, %input_
   %k1 = index.add %block_k_base, %input_index1 : index
   %k2 = index.add %block_k_base, %input_index2 : index
   %k3 = index.add %block_k_base, %input_index3 : index
-  // Every packet is four values starting at a multiple of four, and the caller assumes input_size % 4 == 0, so a
-  // packet is inside the row exactly when its first index is. Clamping the invalid index to zero and zeroing the
-  // packet afterwards keeps the same values without a four-lane load mask, which the AMDGPU lowering turns into one
-  // predicated 32-bit load, one saveexec and one cndmask per value - four global loads per packet instead of one
-  // 128-bit load, and a divergent region per packet in the middle of the K loop.
-  %valid0 = index.cmp ult, %k0, %input_size : index
-  %valid1 = index.cmp ult, %k1, %input_size : index
-  %valid2 = index.cmp ult, %k2, %input_size : index
-  %valid3 = index.cmp ult, %k3, %input_size : index
-  %safe_k0 = scf.select %valid0, %k0, %c0 : index
-  %safe_k1 = scf.select %valid1, %k1, %c0 : index
-  %safe_k2 = scf.select %valid2, %k2, %c0 : index
-  %safe_k3 = scf.select %valid3, %k3, %c0 : index
-  %raw0 = vector.load %input_view[%token, %safe_k0] : view<[%token_count]x[%input_size]xf32> -> vector<4xf32>
-  %raw1 = vector.load %input_view[%token, %safe_k1] : view<[%token_count]x[%input_size]xf32> -> vector<4xf32>
-  %raw2 = vector.load %input_view[%token, %safe_k2] : view<[%token_count]x[%input_size]xf32> -> vector<4xf32>
-  %raw3 = vector.load %input_view[%token, %safe_k3] : view<[%token_count]x[%input_size]xf32> -> vector<4xf32>
-  %input0 = scf.select %valid0, %raw0, %c0_f32x4 : vector<4xf32>
-  %input1 = scf.select %valid1, %raw1, %c0_f32x4 : vector<4xf32>
-  %input2 = scf.select %valid2, %raw2, %c0_f32x4 : vector<4xf32>
-  %input3 = scf.select %valid3, %raw3, %c0_f32x4 : vector<4xf32>
+  %mask0 = vector.mask.range [%k0 to %input_size step %c1] : index -> vector<4xi1>
+  %mask1 = vector.mask.range [%k1 to %input_size step %c1] : index -> vector<4xi1>
+  %mask2 = vector.mask.range [%k2 to %input_size step %c1] : index -> vector<4xi1>
+  %mask3 = vector.mask.range [%k3 to %input_size step %c1] : index -> vector<4xi1>
+  %input0 = vector.load.mask %input_view[%token, %safe_block, %input_index0], %mask0, %c0_f32x4 : view<[%token_count]x[%launch_block_count]x256xf32>, vector<4xi1>, vector<4xf32>
+  %input1 = vector.load.mask %input_view[%token, %safe_block, %input_index1], %mask1, %c0_f32x4 : view<[%token_count]x[%launch_block_count]x256xf32>, vector<4xi1>, vector<4xf32>
+  %input2 = vector.load.mask %input_view[%token, %safe_block, %input_index2], %mask2, %c0_f32x4 : view<[%token_count]x[%launch_block_count]x256xf32>, vector<4xi1>, vector<4xf32>
+  %input3 = vector.load.mask %input_view[%token, %safe_block, %input_index3], %mask3, %c0_f32x4 : view<[%token_count]x[%launch_block_count]x256xf32>, vector<4xi1>, vector<4xf32>
   func.return %input0, %input1, %input2, %input3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
 }
 
@@ -256,7 +243,7 @@ template.def<@ggml.mul_mat_f32_f32_decode.publish_dual_pair2> device priority(1)
 
 template.def<@ggml.mul_mat_f32_f32_decode.body> device @ggml_mul_mat_f32_f32_decode_body(%weight_format: index, %publish_output: i1, %token_count: index, %token0: index, %pair: index, %input_size: index, %output_size: index, %input: buffer, %weight: buffer, %output: buffer, %aux0: buffer, %aux1: buffer, %aux2: buffer, %aux3: buffer) {
   %bounded_token_count = index.assume %token_count [range(%token_count, 1, 2048)] : index
-  %bounded_input_size = index.assume %input_size [range(%input_size, 4, 32768), multiple_of(%input_size, 4)] : index
+  %bounded_input_size = index.assume %input_size [range(%input_size, 256, 32768), multiple_of(%input_size, 32)] : index
   %bounded_output_size = index.assume %output_size [range(%output_size, 1, 1048576)] : index
   %lane0 = kernel.workitem.id<x> : index
   %c0 = index.constant 0 : index
@@ -473,7 +460,7 @@ template.def<@ggml.mul_mat_f32_f32_decode.planes_dispatch> device @ggml_mul_mat_
 
 template.def<@ggml.mul_mat_f32_f32_decode.dual_body> device @ggml_mul_mat_f32_f32_decode_dual_body(%op: index, %lhs_weight_format: index, %rhs_weight_format: index, %publish_output: i1, %token_count: index, %token0: index, %pair: index, %input_size: index, %output_size: index, %input: buffer, %lhs_weight: buffer, %rhs_weight: buffer, %output: buffer) {
   %bounded_token_count = index.assume %token_count [range(%token_count, 1, 2048)] : index
-  %bounded_input_size = index.assume %input_size [range(%input_size, 4, 32768), multiple_of(%input_size, 4)] : index
+  %bounded_input_size = index.assume %input_size [range(%input_size, 256, 32768), multiple_of(%input_size, 32)] : index
   %bounded_output_size = index.assume %output_size [range(%output_size, 1, 1048576)] : index
   %lane0 = kernel.workitem.id<x> : index
   %c0 = index.constant 0 : index

@@ -1,7 +1,5 @@
 #include "dispatch-moe-router.h"
 
-#include "../common/dispatch-moe-routing-layout.h"
-
 #include "dispatch-llm-shapes.h"
 #include "ggml.h"
 #include "graph/graph-matcher.h"
@@ -81,13 +79,7 @@ static bool same_shape(const Value & lhs, const Value & rhs) {
 }
 
 static bool is_supported_expert_count(int64_t expert_count) {
-    // engine #1259: router_top8_f32 computes experts_per_lane0 = expert_count / wave_size and assumes
-    // [1, 16]; 32 experts give 0 with a 64-lane wave and the kernel's assume rejects the launch. A real
-    // MoE has >= 64 experts (our models 128/256), so refusing the smaller counts sends the test graph's
-    // standalone ops through their own dispatches instead of a launch that cannot compile.
-    // the kernel scans wave_size * (expert_count / wave_size) experts, so a count that is not a multiple
-    // of the 64-lane wave leaves a remainder unscanned (288 = 4*64 + 32). Refuse it; a real MoE is 128/256.
-    return expert_count >= 64 && expert_count <= 512 && expert_count % 64 == 0;
+    return expert_count >= 32 && expert_count <= 512 && expert_count % 32 == 0;
 }
 
 static bool is_supported_route_count(int64_t route_count, int64_t expert_count) {
@@ -369,37 +361,21 @@ static void add_routed_gate_up_compile_parameters(Dispatch & dispatch, const Rou
                                                to_config_value(router_match.route_count));
 }
 
-// A plain GGML_OP_MUL_MAT_ID consuming the route ids is decoded by the common mul_mat_id dispatch, which decodes the
-// common layout at every expert count it accepts. The qwen fused routed kernels are the Qwen-layout readers, and they
-// reach the ids through their own fused pattern rather than a bare mul_mat_id node.
-static bool route_ids_feed_plain_mul_mat_id(const DispatchMatchContext & context, const RouterTop8Match & router_match) {
-    if (!context.graph.has_index() || router_match.route_ids == nullptr) {
-        return false;
-    }
-    // "does ANY plain MUL_MAT_ID read these ids", not "does exactly one": the single-consumer helper answers nullptr
-    // for zero AND for two or more, and the second case would send the Qwen layout to consumers that decode the common
-    // one -- engine#2861 again, arriving through a graph shape instead of an expert count.
-    return !consumers_with_op_through_layout_aliases(context.graph, router_match.route_ids->id, GGML_OP_MUL_MAT_ID)
-                .empty();
-}
-
-static void add_moe_routing_compile_parameters(Dispatch &                    dispatch,
-                                              const RouterTop8Match &      router_match,
-                                              bool                         consumer_reads_common_layout) {
+static void add_moe_routing_compile_parameters(Dispatch & dispatch, const RouterTop8Match & router_match) {
     dispatch.kernel.compile_parameters.emplace("ggml.workload.token_capacity",
                                                to_config_value(router_match.token_count));
     dispatch.kernel.compile_parameters.emplace("ggml.moe_routing.route_count",
                                                to_config_value(router_match.route_count));
     dispatch.kernel.compile_parameters.emplace("ggml.moe_routing.expert_count",
                                                to_config_value(router_match.expert_count));
-    // the descriptor layout depends on who decodes the table (dispatch-moe-routing-layout.h)
-    const MoeRoutingDescriptorLayout layout =
-        moe_router_descriptor_layout(router_match.expert_count, consumer_reads_common_layout);
-    dispatch.kernel.compile_parameters.emplace("ggml.moe_routing.descriptor_expert_mask", layout.expert_mask);
-    dispatch.kernel.compile_parameters.emplace("ggml.moe_routing.descriptor_partition_shift", layout.partition_shift);
-    dispatch.kernel.compile_parameters.emplace("ggml.moe_routing.descriptor_row_count_shift", layout.row_count_shift);
+    dispatch.kernel.compile_parameters.emplace("ggml.moe_routing.descriptor_expert_mask",
+                                               std::to_string(kMoePartitionExpertMask));
+    dispatch.kernel.compile_parameters.emplace("ggml.moe_routing.descriptor_partition_shift",
+                                               std::to_string(kMoePartitionShift));
+    dispatch.kernel.compile_parameters.emplace("ggml.moe_routing.descriptor_row_count_shift",
+                                               std::to_string(kMoePartitionRowCountShift));
     dispatch.kernel.compile_parameters.emplace("ggml.moe_routing.partition_workgroup_size",
-                                               layout.partition_workgroup_size);
+                                               to_config_value(router_match.expert_count));
 }
 
 struct RouterProjectionTop8Match {
@@ -560,12 +536,7 @@ static bool match_moe_router_projection_top8_fused_decode_dispatch(const Dispatc
     dispatch.kernel.compile_parameters.emplace("qwen3_moe.workload.token_capacity",
                                                to_config_value(match.top8.token_count));
 
-    // The ids view is a graph output when the experts are on another device, and its buffer ends at
-    // (token_count - 1) * route_stride + route_count ids, not token_count * route_stride (#95 uses the same bound
-    // for MUL_MAT_ID's route ids: dispatch-mul-mat-id-common.h).
-    const size_t route_id_length =
-        static_cast<size_t>((match.top8.token_count - 1) * match.top8.route_stride + match.top8.route_count) *
-        sizeof(int32_t);
+    const size_t route_id_length = match.top8.route_ids->byte_count;
     dispatch.bindings.push_back({ match.input->id, 0, match.input->byte_count });
     dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count });
     dispatch.bindings.push_back({ match.logits->id, 0, match.logits->byte_count });
@@ -604,11 +575,7 @@ static bool match_moe_router_top8_dispatch(const DispatchMatchContext & context,
     dispatch.kernel.compile_parameters.emplace("qwen3_moe.workload.token_capacity",
                                                to_config_value(router_match.token_count));
 
-    // Same bound as above: a graph-output ids view's buffer ends at (token_count - 1) * route_stride +
-    // route_count, not token_count * route_stride.
-    const size_t route_id_length =
-        static_cast<size_t>((router_match.token_count - 1) * router_match.route_stride + router_match.route_count) *
-        sizeof(int32_t);
+    const size_t route_id_length = router_match.route_ids->byte_count;
     dispatch.bindings.push_back({ router_match.logits->id, 0, router_match.logits->byte_count });
     dispatch.bindings.push_back({ router_match.route_ids->id, 0, route_id_length });
     dispatch.bindings.push_back({ router_match.route_weights->id, 0, router_match.route_weights->byte_count });
@@ -625,9 +592,6 @@ static bool match_moe_router_top8_dispatch(const DispatchMatchContext & context,
     const size_t  partition_table_bytes =
         partition_table_size(router_match.token_count, router_match.route_count, router_match.expert_count);
     const bool use_fused_prefill_expert_table_partition = supports_fused_prefill_expert_table_partition(router_match);
-    const bool                       consumer_reads_common = route_ids_feed_plain_mul_mat_id(context, router_match);
-    const MoeRoutingDescriptorLayout router_layout =
-        moe_router_descriptor_layout(router_match.expert_count, consumer_reads_common);
     dispatch_match.transients.push_back(
         { expert_table_value, "qwen.router.expert_table", expert_table_bytes, kMoeRouterPlanTransientAlignment });
     dispatch_match.transients.push_back({ partition_table_value, "qwen.router.partition_table", partition_table_bytes,
@@ -676,9 +640,6 @@ static bool match_moe_router_top8_dispatch(const DispatchMatchContext & context,
                 router_match.route_count,
                 router_match.route_stride,
                 router_match.expert_count,
-                router_layout.expert_mask_value,
-                router_layout.partition_shift_value,
-                router_layout.row_count_shift_value,
             },
             metadata_status)) {
         return false;
@@ -704,7 +665,7 @@ static bool match_moe_router_top8_dispatch(const DispatchMatchContext & context,
         expert_table_dispatch.kernel.integer_parameters.emplace("route_count", router_match.route_count);
         expert_table_dispatch.kernel.integer_parameters.emplace("route_stride", router_match.route_stride);
         expert_table_dispatch.kernel.integer_parameters.emplace("expert_count", router_match.expert_count);
-        add_moe_routing_compile_parameters(expert_table_dispatch, router_match, consumer_reads_common);
+        add_moe_routing_compile_parameters(expert_table_dispatch, router_match);
         expert_table_dispatch.bindings.push_back({ router_match.route_ids->id, 0, route_id_length });
         expert_table_dispatch.bindings.push_back({ expert_table_value, 0, expert_table_bytes });
         dispatch_match.dispatches.push_back(std::move(expert_table_dispatch));
@@ -714,7 +675,7 @@ static bool match_moe_router_top8_dispatch(const DispatchMatchContext & context,
         partition_table_dispatch.kernel.integer_parameters.emplace("token_count", router_match.token_count);
         partition_table_dispatch.kernel.integer_parameters.emplace("route_count", router_match.route_count);
         partition_table_dispatch.kernel.integer_parameters.emplace("expert_count", router_match.expert_count);
-        add_moe_routing_compile_parameters(partition_table_dispatch, router_match, consumer_reads_common);
+        add_moe_routing_compile_parameters(partition_table_dispatch, router_match);
         partition_table_dispatch.bindings.push_back({ expert_table_value, 0, expert_table_bytes });
         partition_table_dispatch.bindings.push_back({ partition_table_value, 0, partition_table_bytes });
         dispatch_match.dispatches.push_back(std::move(partition_table_dispatch));

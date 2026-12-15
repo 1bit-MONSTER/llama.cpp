@@ -1,190 +1,190 @@
 {
-  "schema": "ggml-hrx-kernel-corpus-v1",
-  "upstream_revision": "local",
-  "files": [
+ "schema": "ggml-hrx-kernel-corpus-v1",
+ "upstream_revision": "local",
+ "files": [
+  {
+   "path": "gather_add_f32.loom"
+  },
+  {
+   "path": "mul_mat_vec_iq3xxs_f32.loom"
+  },
+  {
+   "path": "mul_mat_vec_rocmfp4_f32.loom"
+  }
+ ],
+ "exports": [
+  {
+   "name": "ggml_gather_add_f32",
+   "symbol": "ggml_gather_add_f32",
+   "source": "gather_add_f32.loom",
+   "workload_parameters": [
     {
-      "path": "gather_add_f32.loom"
+     "name": "source_token_count",
+     "type": "index"
     },
     {
-      "path": "mul_mat_vec_iq3xxs_f32.loom"
+     "name": "output_token_count",
+     "type": "index"
     },
     {
-      "path": "mul_mat_vec_rocmfp4_f32.loom"
+     "name": "hidden_size",
+     "type": "index"
     }
-  ],
-  "exports": [
+   ],
+   "launch_parameters": [
     {
-      "name": "ggml_gather_add_f32",
-      "symbol": "ggml_gather_add_f32",
-      "source": "gather_add_f32.loom",
-      "workload_parameters": [
-        {
-          "name": "source_token_count",
-          "type": "index"
-        },
-        {
-          "name": "output_token_count",
-          "type": "index"
-        },
-        {
-          "name": "hidden_size",
-          "type": "index"
-        }
-      ],
-      "launch_parameters": [
-        {
-          "name": "source_token_count",
-          "type": "index"
-        },
-        {
-          "name": "output_token_count",
-          "type": "index"
-        },
-        {
-          "name": "hidden_size",
-          "type": "index"
-        }
-      ],
-      "bindings": [
-        "attention",
-        "residual",
-        "output_ids",
-        "output"
-      ],
-      "binding_access": [
-        "read",
-        "read",
-        "read",
-        "read_write"
-      ],
-      "target_selector": "",
-      "compile_recipe": {
-        "mode": "direct",
-        "primary_sources": [
-          "gather_add_f32.loom"
-        ],
-        "library_sources": []
-      },
-      "compile_dependencies": [],
-      "family": "hrx"
+     "name": "source_token_count",
+     "type": "index"
     },
     {
-      "name": "ggml_mul_mat_vec_iq3xxs_f32",
-      "symbol": "ggml_mul_mat_vec_iq3xxs_f32",
-      "source": "mul_mat_vec_iq3xxs_f32.loom",
-      "workload_parameters": [
-        {
-          "name": "input_size",
-          "type": "index"
-        },
-        {
-          "name": "output_size",
-          "type": "index"
-        },
-        {
-          "name": "token_count",
-          "type": "index"
-        }
-      ],
-      "launch_parameters": [
-        {
-          "name": "input_size",
-          "type": "index"
-        },
-        {
-          "name": "output_size",
-          "type": "index"
-        },
-        {
-          "name": "token_count",
-          "type": "index"
-        }
-      ],
-      "bindings": [
-        "activation",
-        "weight",
-        "tables",
-        "output"
-      ],
-      "binding_access": [
-        "read",
-        "read",
-        "read",
-        "write"
-      ],
-      "target_selector": "",
-      "compile_recipe": {
-        "mode": "direct",
-        "primary_sources": [
-          "mul_mat_vec_iq3xxs_f32.loom"
-        ],
-        "library_sources": []
-      },
-      "compile_dependencies": [],
-      "family": "hrx"
+     "name": "output_token_count",
+     "type": "index"
     },
     {
-      "name": "ggml_mul_mat_vec_rocmfp4_f32",
-      "symbol": "ggml_mul_mat_vec_rocmfp4_f32",
-      "source": "mul_mat_vec_rocmfp4_f32.loom",
-      "workload_parameters": [
-        {
-          "name": "input_size",
-          "type": "index"
-        },
-        {
-          "name": "output_size",
-          "type": "index"
-        },
-        {
-          "name": "token_count",
-          "type": "index"
-        }
-      ],
-      "launch_parameters": [
-        {
-          "name": "input_size",
-          "type": "index"
-        },
-        {
-          "name": "output_size",
-          "type": "index"
-        },
-        {
-          "name": "token_count",
-          "type": "index"
-        },
-        {
-          "name": "block_bytes",
-          "type": "index"
-        },
-        {
-          "name": "dual_scale",
-          "type": "index"
-        }
-      ],
-      "bindings": [
-        "activation",
-        "weight",
-        "output"
-      ],
-      "binding_access": [
-        "read",
-        "read",
-        "write"
-      ],
-      "target_selector": "",
-      "compile_recipe": {
-        "mode": "direct",
-        "primary_sources": [
-          "mul_mat_vec_rocmfp4_f32.loom"
-        ],
-        "library_sources": []
-      },
-      "compile_dependencies": [],
-      "family": "hrx"
+     "name": "hidden_size",
+     "type": "index"
     }
-  ],
-  "link_modules": [],
-  "plan_cases": []
+   ],
+   "bindings": [
+    "attention",
+    "residual",
+    "output_ids",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "gather_add_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": [],
+   "family": "hrx"
+  },
+  {
+   "name": "ggml_mul_mat_vec_iq3xxs_f32",
+   "symbol": "ggml_mul_mat_vec_iq3xxs_f32",
+   "source": "mul_mat_vec_iq3xxs_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "input_size",
+     "type": "index"
+    },
+    {
+     "name": "output_size",
+     "type": "index"
+    },
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "input_size",
+     "type": "index"
+    },
+    {
+     "name": "output_size",
+     "type": "index"
+    },
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "activation",
+    "weight",
+    "tables",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read",
+    "write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "mul_mat_vec_iq3xxs_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": [],
+   "family": "hrx"
+  },
+  {
+   "name": "ggml_mul_mat_vec_rocmfp4_f32",
+   "symbol": "ggml_mul_mat_vec_rocmfp4_f32",
+   "source": "mul_mat_vec_rocmfp4_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "input_size",
+     "type": "index"
+    },
+    {
+     "name": "output_size",
+     "type": "index"
+    },
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "input_size",
+     "type": "index"
+    },
+    {
+     "name": "output_size",
+     "type": "index"
+    },
+    {
+     "name": "token_count",
+     "type": "index"
+    },
+    {
+     "name": "block_bytes",
+     "type": "index"
+    },
+    {
+     "name": "dual_scale",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "activation",
+    "weight",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "mul_mat_vec_rocmfp4_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": [],
+   "family": "hrx"
+  }
+ ],
+ "link_modules": [],
+ "plan_cases": []
 }

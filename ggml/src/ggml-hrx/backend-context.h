@@ -42,26 +42,39 @@ struct ggml_backend_hrx_buffer_context {
 
 struct ggml_backend_hrx_device_context {
     hrx_device_t                                   device = nullptr;
+    // b148 queue/runtime API: explicit transfer and stream queues.
+    hrx_queue_t                                    transfer_queue = nullptr;
+    hrx_queue_t                                    stream_queue = nullptr;
+    // The queue family ordinal the stream queue belongs to; the device-address query needs it back (dmabuf export, our 1bit).
+    uint32_t                                       queue_family_ordinal = 0;
     // The device's compute queue (family 0, ordinal 0), retained by this context. HRX streams are created on a queue
     // now, not on a device, and the synchronous h2d/d2h transfers take one too. It is the same native queue the old
     // hrx_stream_create(device, ...) wrapped (libhrx's device->dispatch_queue), so no call site gained or lost a queue.
+
     hrx_queue_t                                    queue = nullptr;
-    // The queue family ordinal the queue above belongs to; the device-address query needs it back (dmabuf export).
-    uint32_t                                       queue_family_ordinal = 0;
+    // What this process may plan to put on the device: the GTT ceiling less what other processes already hold at
+    // registration (engine #680). Every HRX buffer is charged against it.
+
+    size_t                                         memory_budget = 0;
+    // Guards the three budget fields above: buffer_alloc writes them on a refusal while device_memory rewrites them from an
+    // observation, and both can run concurrently during a load (engine #1502 review).
+
+    std::mutex                                     memory_budget_mutex;
+    // Cap applied after an allocation the allocator refused, and the free figure seen at that moment (engine #1502). The cap is
+    // lifted as soon as a later observation shows a larger free pool.
+
+    size_t                                         memory_budget_cap      = 0;
+    size_t                                         memory_budget_cap_free = 0;
+    // engine #696: one reusable host-mapped staging buffer per device for the ordered host copies (buffer_set /
+    // buffer_get). Guarded by buffer_stream_mutex.
+
+    hrx_buffer_t                                   copy_staging        = nullptr;
+    size_t                                         copy_staging_size   = 0;
+    void *                                         copy_staging_mapped = nullptr;
     std::string                                    name;
     std::string                                    description;
     std::string                                    architecture;
     size_t                                         memory_total = 0;
-    // What this process may plan to put on the device: the GTT ceiling less what other processes already hold at
-    // registration (engine #680). Every HRX buffer is charged against it.
-    size_t                                         memory_budget = 0;
-    // Cap applied after an allocation the allocator refused, and the free figure seen at that moment (engine #1502). The cap is
-    // lifted as soon as a later observation shows a larger free pool.
-    size_t                                         memory_budget_cap      = 0;
-    size_t                                         memory_budget_cap_free = 0;
-    // Guards the three budget fields above: buffer_alloc writes them on a refusal while device_memory rewrites them from an
-    // observation, and both can run concurrently during a load (engine #1502 review).
-    std::mutex                                     memory_budget_mutex;
     bool                                           use_direct_host_bindings = false;
     ggml_backend_buffer_type                       buft               = {};
     ggml_backend_hrx_buffer_type_context           buft_context       = {};
@@ -78,11 +91,6 @@ struct ggml_backend_hrx_device_context {
     std::atomic<uint64_t>                          synchronous_upload_fallbacks{ 0 };
     std::atomic<uint64_t>                          synchronous_download_fallbacks{ 0 };
     std::mutex                                     buffer_stream_mutex;
-    // engine #696: one reusable host-mapped staging buffer per device for the ordered host copies (buffer_set /
-    // buffer_get). Guarded by buffer_stream_mutex.
-    hrx_buffer_t                                   copy_staging        = nullptr;
-    size_t                                         copy_staging_size   = 0;
-    void *                                         copy_staging_mapped = nullptr;
     hrx_stream_t                                   buffer_stream = nullptr;
 };
 
@@ -92,6 +100,7 @@ struct ggml_backend_hrx_context {
     ggml::hrx::KernelExecutableCache       kernel_executables;
     ggml::hrx::GraphProgramCache           graph_programs;
     ggml::hrx::PreparedCommandProgramCache prepared_programs;
+    bool                                  cache_trim_pending = false;
     ggml::hrx::TransientArena              transient_arena;
     ggml::hrx::HostTransferManager         host_transfers;
     ggml::hrx::HostWeightCache             host_weights;
@@ -104,8 +113,8 @@ struct ggml_backend_hrx_reg_context {
     // its runtime and the one device group created from it, and every device/queue/stream below is released before the
     // group, and the group before the runtime, in ~ggml_backend_hrx_reg_context.
     bool                                                          initialized = false;
-    hrx_runtime_t                                                 runtime     = nullptr;
-    hrx_device_group_t                                            group       = nullptr;
+    hrx_runtime_t                                                 runtime = nullptr;
+    hrx_device_group_t                                            group = nullptr;
     std::vector<std::unique_ptr<ggml_backend_hrx_device_context>> device_contexts;
     std::vector<ggml_backend_device>                              devices;
 
