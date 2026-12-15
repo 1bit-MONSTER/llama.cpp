@@ -1,4 +1,5 @@
 #include "dispatch-gated-delta-net.h"
+#include "ubatch-token-limits.h"
 
 #include "../common/dispatch-mul-mat-common.h"
 #include "../common/dispatch-rmsnorm.h"
@@ -27,7 +28,7 @@ static constexpr KernelCatalogRef kGatedDeltaNetPrefillKernel =
 static constexpr KernelCatalogRef kGatedDeltaNetRmsNormGateKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "llm_gated_delta_net_f32_wmma_head128_rmsnorm_gate");
 static constexpr KernelCatalogRef kRmsNormGateKernel =
-    GGML_HRX_KERNEL_REF("loom_libs", "ggml_rmsnorm_gate_f32_publish");
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_rmsnorm_gate_f32_f16");
 static constexpr KernelCatalogRef kGatedDeltaNetPrefillProjectionEpilogueKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "llm_gated_delta_net_f32_wmma_head128_projection_epilogue");
 static constexpr KernelCatalogRef kGatedDeltaNetInplaceKernel =
@@ -42,7 +43,14 @@ static constexpr KernelCatalogRef kGatedDeltaNetSelectedSnapshotKernel = GGML_HR
     "loom_libs", "llm_gated_delta_net_f32_wmma_head128_selected_snapshot_projection_epilogue");
 static constexpr KernelCatalogRef kGatedDeltaNetSelectedRmsQ8Kernel = GGML_HRX_KERNEL_REF(
     "loom_libs", "llm_gated_delta_net_f32_wmma_head128_selected_snapshot_projection_rms_gate_q8");
+static constexpr KernelCatalogRef kRmsNormGateQ8Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_rmsnorm_gate_f32_q8_1_x4");
 static constexpr KernelCatalogRef kCopyF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_f32");
+
+// Sequences one GATED_DELTA_NET node may carry. The Loom kernel puts the sequence on the grid
+// (workgroups(n_heads, n_seqs, col_blocks)) and declares sequence_count up to 4096, so the limit is only
+// what serve offers: --parallel 4 was refused because this said 3 (placement census 2026-10-20, gap 12).
+static constexpr int64_t kMaximumSequences = 8;
 static constexpr KernelCatalogRef kMulMatSymmetricI4LowRowAdjacentDualWmmaKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_symmetric_i4_lowrow_adjacent_dual_wmma");
 static constexpr KernelCatalogRef kMulMatDualQ4F32DecodeKernel =
@@ -76,6 +84,24 @@ static bool has_unary_op(const GraphNode * node, UnaryKind op) {
 
 static bool append_covered_node(const DispatchMatchContext & context, const GraphNode * node, DispatchMatch & match) {
     return append_covered_node_index_once(context.graph, context.covered_nodes, node, match.covered_nodes);
+}
+
+// A node of the fused pattern that only renames storage (the state RESHAPE, the cache VIEW) has nothing to execute, and
+// the scheduler may already have passed it: it visits nodes in dependency order, not index order, and elides a layout
+// alias as soon as its input exists. The state RESHAPE's input is the recurrent-state gather, which depends on no
+// other node of the layer, so in a graph where the layer's projections wait on earlier work the RESHAPE is visited
+// (and elided) before the L2_NORM this pattern is rooted at. Refusing the match for that left the L2_NORM with no
+// dispatch and failed the whole graph (engine #1925). Such a node needs no cover from this match; any other node that
+// is already covered still refuses it.
+static bool append_covered_pattern_node(const DispatchMatchContext & context,
+                                        const GraphNode *            node,
+                                        DispatchMatch &              match) {
+    size_t index = 0;
+    if (node != nullptr && context.graph.index().node_index(node, index) && index < context.covered_nodes.size() &&
+        context.covered_nodes[index] && is_layout_alias_node(context.graph, *node)) {
+        return true;
+    }
+    return append_covered_node(context, node, match);
 }
 
 struct GatedDeltaNetNormMatch {
@@ -265,7 +291,7 @@ static GatedDeltaNetMatch match_gated_delta_net(const Graph & graph, const Graph
     const int64_t sequence_count = raw_q->ne[3];
     const int64_t head_count     = v->ne[1];
     if (width != 128 || q_head_count <= 0 || q_head_count > 4096 || head_count <= 0 || head_count > 4096 ||
-        token_count < 1 || token_count > 512 || sequence_count < 1 || sequence_count > 3) {
+        token_count < 1 || token_count > kUbatchMaxTokens || sequence_count < 1 || sequence_count > kMaximumSequences) {
         return {};
     }
     const int64_t hidden_size = width * (2 * q_head_count + head_count);
@@ -285,7 +311,7 @@ static GatedDeltaNetMatch match_gated_delta_net(const Graph & graph, const Graph
         return {};
     }
     const int64_t snapshot_count = (gdn_output->ne[1] - attention_rows) / snapshot_rows;
-    if (snapshot_count < 1 || snapshot_count > 5) {
+    if (snapshot_count < 1 || snapshot_count > kMaximumSnapshots) {
         return {};
     }
     if (!q_norm->contiguous || !k_norm->contiguous || !state->contiguous || !gdn_output->contiguous ||
@@ -604,7 +630,7 @@ static GatedDeltaNetMatch match_direct_gated_delta_net(const Graph & graph, cons
     const int64_t sequence_count = q_norm->ne[3];
     const int64_t head_count     = v->ne[1];
     if (width != 128 || q_head_count <= 0 || q_head_count > 4096 || head_count <= 0 || head_count > 4096 ||
-        token_count < 1 || token_count > 512 || sequence_count < 1 || sequence_count > 3) {
+        token_count < 1 || token_count > kUbatchMaxTokens || sequence_count < 1 || sequence_count > kMaximumSequences) {
         return {};
     }
 
@@ -630,7 +656,7 @@ static GatedDeltaNetMatch match_direct_gated_delta_net(const Graph & graph, cons
         return {};
     }
     const int64_t snapshot_count = (gdn_output->ne[1] - attention_rows) / snapshot_rows;
-    if (snapshot_count < 1 || snapshot_count > 5) {
+    if (snapshot_count < 1 || snapshot_count > kMaximumSnapshots) {
         return {};
     }
 
@@ -829,7 +855,6 @@ static bool match_gated_delta_net_rmsnorm_gate(const DispatchMatchContext & cont
     const Dispatch & norm = match.dispatches.front();
     if (norm.kernel.kernel_id != kRmsNormGateKernel.id || norm.bindings.size() != 5 ||
         norm.kernel.compile_parameters.at("ggml.rmsnorm_gate_f32.hidden_size") != std::to_string(gdn.width) ||
-        norm.kernel.compile_parameters.at("ggml.rmsnorm_gate_f32.publish_q8") != "0" ||
         norm.kernel.compile_parameters.at("ggml.rmsnorm_gate_f32.f16_output_row_width") !=
             std::to_string(gdn.width * gdn.head_count)) {
         return false;
@@ -864,7 +889,7 @@ static bool match_gated_delta_net_dispatch(const DispatchMatchContext & context,
     }
 
     for (const GraphNode * node : match.covered) {
-        if (!append_covered_node(context, node, dispatch_match)) {
+        if (!append_covered_pattern_node(context, node, dispatch_match)) {
             return false;
         }
     }
@@ -872,18 +897,20 @@ static bool match_gated_delta_net_dispatch(const DispatchMatchContext & context,
     const int64_t written_snapshot_count = std::min(match.token_count, match.snapshot_count);
     const int64_t prefix_token_count     = match.token_count - written_snapshot_count;
     const size_t  cache_stride           = match.cache->nb[2];
+    // Up to 5 tokens take one fused snapshot dispatch; single-sequence batches of 6..16 (DFlash2 verify blocks)
+    // take consecutive fused dispatches of at most 5 tokens, each continuing from the previous one's final state.
+    const bool fuse_snapshot_chunks = match.sequence_count == 1 && match.token_count > 5 && match.token_count <= 16;
     const bool fuse_snapshot_projection_epilogue =
         can_fuse_projection_epilogue && match.snapshot_count != 1 && prefix_token_count == 0 &&
         written_snapshot_count == match.token_count && (match.token_count >= 2 || match.sequence_count > 1) &&
-        match.token_count <= 5 && cache_stride % sizeof(float) == 0;
+        (match.token_count <= 5 || fuse_snapshot_chunks) && cache_stride % sizeof(float) == 0;
 
     if (match.has_projection_epilogue() && !can_fuse_projection_epilogue) {
         Dispatch epilogue;
         epilogue.kernel = make_kernel_specialization(kGatedDeltaNetProjectionEpilogueKernel);
-        epilogue.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
-        epilogue.kernel.integer_parameters.emplace("element_count",
-                                                   match.head_count * match.token_count * match.sequence_count);
         set_compile_parameter(epilogue.kernel, "llm.gated_delta_net.epilogue_head_count", match.head_count);
+        set_compile_parameter(epilogue.kernel, "llm.gated_delta_net.epilogue_element_count",
+                              match.head_count * match.token_count * match.sequence_count);
         set_compile_parameter(epilogue.kernel, "llm.gated_delta_net.epilogue_workgroup_size", 256);
         epilogue.bindings.push_back({ match.alpha_raw->id, 0, match.alpha_raw->byte_count });
         epilogue.bindings.push_back({ match.beta_raw->id, 0, match.beta_raw->byte_count });
@@ -973,33 +1000,51 @@ static bool match_gated_delta_net_dispatch(const DispatchMatchContext & context,
     const size_t  state_plane_bytes = state_bytes * static_cast<size_t>(match.sequence_count);
 
     if (prefix_token_count == 0 && written_snapshot_count == match.token_count &&
-        (match.token_count >= 2 || match.sequence_count > 1) && match.token_count <= 5 &&
-        cache_stride % sizeof(float) == 0) {
-        Dispatch gdn;
-        gdn.kernel = make_kernel_specialization(fuse_snapshot_projection_epilogue ?
-                                                    kGatedDeltaNetSnapshotProjectionEpilogueKernel :
-                                                    kGatedDeltaNetSnapshotKernel);
-        configure_gated_delta_net_kernel(gdn, match, match.token_count);
-        set_compile_parameter(gdn.kernel, "llm.gated_delta_net.snapshot_stride", cache_stride / sizeof(float));
-        gdn.bindings.push_back({ match.raw_q->id, 0, match.raw_q->byte_count });
-        gdn.bindings.push_back({ match.raw_k->id, 0, match.raw_k->byte_count });
-        gdn.bindings.push_back({ match.v->id, 0, match.v->byte_count });
-        if (fuse_snapshot_projection_epilogue) {
-            gdn.bindings.push_back({ match.alpha_raw->id, 0, match.alpha_raw->byte_count });
-            gdn.bindings.push_back({ match.beta_raw->id, 0, match.beta_raw->byte_count });
-            gdn.bindings.push_back({ match.bias->id, 0, match.bias->byte_count });
-            gdn.bindings.push_back({ match.a_scale->id, 0, match.a_scale->byte_count });
-        } else {
-            gdn.bindings.push_back({ match.gate->id, 0, match.gate->byte_count });
-            gdn.bindings.push_back({ match.beta->id, 0, match.beta->byte_count });
+        (match.token_count >= 2 || match.sequence_count > 1) && (match.token_count <= 5 || fuse_snapshot_chunks) &&
+        cache_stride % sizeof(float) == 0 && (!fuse_snapshot_chunks || cache_stride >= state_plane_bytes)) {
+        // The cache is reverse ordered (slot 0 = final state), so a chunk of tokens [begin, begin + count)
+        // publishes slots [token_count - begin - count, token_count - begin) and later chunks start from the
+        // state in the lowest slot of the chunk before.
+        const int64_t chunk_count = (match.token_count + 4) / 5;
+        for (int64_t chunk = 0; chunk < chunk_count; ++chunk) {
+            const int64_t begin = match.token_count * chunk / chunk_count;
+            const int64_t count = match.token_count * (chunk + 1) / chunk_count - begin;
+            const size_t  first_slot = static_cast<size_t>(match.token_count - begin - count);
+            const size_t  t          = static_cast<size_t>(begin);
+            const bool    whole      = chunk_count == 1;
+            Dispatch gdn;
+            gdn.kernel = make_kernel_specialization(fuse_snapshot_projection_epilogue ?
+                                                        kGatedDeltaNetSnapshotProjectionEpilogueKernel :
+                                                        kGatedDeltaNetSnapshotKernel);
+            configure_gated_delta_net_kernel(gdn, match, whole ? match.token_count : count);
+            set_compile_parameter(gdn.kernel, "llm.gated_delta_net.snapshot_stride", cache_stride / sizeof(float));
+            gdn.bindings.push_back({ match.raw_q->id, t * match.raw_q->nb[2], match.raw_q->byte_count - t * match.raw_q->nb[2] });
+            gdn.bindings.push_back({ match.raw_k->id, t * match.raw_k->nb[2], match.raw_k->byte_count - t * match.raw_k->nb[2] });
+            gdn.bindings.push_back({ match.v->id, t * match.v->nb[2], match.v->byte_count - t * match.v->nb[2] });
+            if (fuse_snapshot_projection_epilogue) {
+                gdn.bindings.push_back({ match.alpha_raw->id, t * match.alpha_raw->nb[1],
+                                         match.alpha_raw->byte_count - t * match.alpha_raw->nb[1] });
+                gdn.bindings.push_back({ match.beta_raw->id, t * match.beta_raw->nb[1],
+                                         match.beta_raw->byte_count - t * match.beta_raw->nb[1] });
+                gdn.bindings.push_back({ match.bias->id, 0, match.bias->byte_count });
+                gdn.bindings.push_back({ match.a_scale->id, 0, match.a_scale->byte_count });
+            } else {
+                gdn.bindings.push_back({ match.gate->id, t * match.gate->nb[2], match.gate->byte_count - t * match.gate->nb[2] });
+                gdn.bindings.push_back({ match.beta->id, t * match.beta->nb[2], match.beta->byte_count - t * match.beta->nb[2] });
+            }
+            if (chunk == 0) {
+                gdn.bindings.push_back({ match.state->id, 0, state_plane_bytes });
+            } else {
+                gdn.bindings.push_back({ match.cache->id, (first_slot + static_cast<size_t>(count)) * cache_stride,
+                                         state_plane_bytes });
+            }
+            gdn.bindings.push_back({ match.cache->id, first_slot * cache_stride,
+                                     state_plane_bytes + static_cast<size_t>(count - 1) * cache_stride });
+            gdn.bindings.push_back({ match.gdn_output->id, t * attention_token_bytes,
+                                     static_cast<size_t>((whole ? match.token_count : count) * match.sequence_count) *
+                                         attention_token_bytes });
+            dispatch_match.dispatches.push_back(std::move(gdn));
         }
-        gdn.bindings.push_back({ match.state->id, 0, state_plane_bytes });
-        gdn.bindings.push_back(
-            { match.cache->id, 0, state_plane_bytes + static_cast<size_t>(written_snapshot_count - 1) * cache_stride });
-        gdn.bindings.push_back(
-            { match.gdn_output->id, 0,
-              static_cast<size_t>(match.token_count * match.sequence_count) * attention_token_bytes });
-        dispatch_match.dispatches.push_back(std::move(gdn));
         return true;
     }
 
@@ -1117,12 +1162,11 @@ static bool match_gated_delta_net_rmsnorm_q8(const DispatchMatchContext & contex
         return false;
     }
     const Dispatch & norm = match.dispatches.front();
-    if (norm.kernel.kernel_id != kRmsNormGateKernel.id || norm.bindings.size() != 5 ||
+    if (norm.kernel.kernel_id != kRmsNormGateQ8Kernel.id || norm.bindings.size() != 5 ||
         norm.bindings[0].value != input->id ||
         norm.kernel.integer_parameters.at("token_count") != gdn.head_count * gdn.token_count ||
         norm.kernel.compile_parameters.at("ggml.rmsnorm_gate_f32.hidden_size") != "128" ||
         norm.kernel.compile_parameters.at("ggml.rmsnorm_gate_f32.gate_op") != "15" ||
-        norm.kernel.compile_parameters.at("ggml.rmsnorm_gate_f32.publish_q8") != "1" ||
         norm.kernel.compile_parameters.at("ggml.rmsnorm_gate_f32.f16_output_row_width") != "0") {
         return false;
     }

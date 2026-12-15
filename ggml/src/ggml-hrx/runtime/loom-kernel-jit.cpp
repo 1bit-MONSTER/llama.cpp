@@ -26,6 +26,7 @@ class LoomAmdgpuJit {
         reset();
         ggml_hrx_loom_jit_amdgpu_options options = {};
         options.processor                        = target;
+        loom_jit_disk_cache_set_target(target);  // 1bit
         options.identifier                       = target;
         options.sanitizer                        = std::getenv("GGML_HRX_LOOM_SANITIZER");
         options.sanitizer_reporting              = std::getenv("GGML_HRX_LOOM_SANITIZER_REPORTING");
@@ -51,20 +52,11 @@ class LoomAmdgpuJit {
 };
 
 static size_t default_worker_count() {
-    const char * configured = std::getenv("GGML_HRX_JIT_WORKERS");
-    if (configured != nullptr && configured[0] != '\0') {
-        char *              end   = nullptr;
-        const unsigned long count = std::strtoul(configured, &end, 10);
-        if (end != configured && *end == '\0' && count >= 1 && count <= 64) {
-            return static_cast<size_t>(count);
-        }
-        GGML_LOG_WARN("%s: ignoring invalid GGML_HRX_JIT_WORKERS=%s\n", __func__, configured);
-    }
     const unsigned int hardware_threads = std::thread::hardware_concurrency();
     if (hardware_threads == 0) {
         return 1;
     }
-    return std::min<size_t>(hardware_threads, 8);
+    return std::min<size_t>(hardware_threads, 4);
 }
 
 static bool compile_kernel(ggml_hrx_loom_jit_amdgpu *         jit,
@@ -99,7 +91,7 @@ static bool compile_kernel(ggml_hrx_loom_jit_amdgpu *         jit,
     compile_options.workload_arguments      = request.specialize_workload ? request.workload.data() : nullptr;
     compile_options.workload_argument_count = request.specialize_workload ? request.workload.size() : 0;
     compile_options.specialize_workload     = request.specialize_workload;
-    compile_options.load_launch_config      = true;  // b148 #147: load the launch program; evaluate only for dynamic workloads
+    compile_options.load_launch_config      = !request.specialize_workload;
     compile_options.evaluate_launch_config  = request.specialize_workload;
 
     if (ErrorResult error = take_status(ggml_hrx_loom_jit_amdgpu_compile(jit, &compile_options, &compiled))) {
