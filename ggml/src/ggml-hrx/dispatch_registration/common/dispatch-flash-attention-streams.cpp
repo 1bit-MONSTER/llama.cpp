@@ -25,10 +25,12 @@
 // The streams are independent: stream s only reads its own q rows, its own K/V cache stream and its own mask
 // plane. So this matcher runs the existing ggml_flash_attention_f32_f16_wmma kernel once per stream, with each
 // binding offset by that stream's nb[3]; within a stream the layout is exactly the single-stream one the
-// common.flash_attention_f32_f16_wmma matcher accepts. V stays row-major (no transposed copy) and no sinks are
-// taken: the smallest claim that covers the multi-stream node.
+// common.flash_attention_f32_f16_wmma matcher accepts. V stays row-major (no transposed copy). Sinks (a fifth input,
+// DeepSeek-V4; BACKLOG line 76, #3849) are the in-place rescale of dispatch-attention-sink.cpp, once per stream.
 
 #include "dispatch-flash-attention-streams.h"
+
+#include "dispatch-attention-sink.h"
 
 #include "dispatch-query-chunks.h"
 
@@ -100,7 +102,10 @@ struct StreamsMatch {
 };
 
 static bool match_streams(const Graph & graph, const GraphNode * node, StreamsMatch & match) {
-    if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT || node->inputs.size() != 4) {
+    // BACKLOG line 76 (#3849): DeepSeek-V4's attention carries sinks (a fifth input, one per query head), and with
+    // several streams no matcher took it; they are applied per stream after the FlashAttention dispatches.
+    if (node == nullptr || node->op != GGML_OP_FLASH_ATTN_EXT ||
+        (node->inputs.size() != 4 && !attention_sinks_supported(graph, *node))) {
         return false;
     }
     const Value * q = graph_value(graph, node->inputs[0]);
@@ -245,6 +250,10 @@ static bool match_flash_attention_streams_dispatch(const DispatchMatchContext & 
                                              "query_token_count", dispatch_match)) {
             return false;
         }
+    }
+    if (context.root_node->inputs.size() == 5 &&
+        !append_attention_sink_streams_dispatches(context.graph, *context.root_node, dispatch_match)) {
+        return false;
     }
 
     dispatch_match.covered_nodes.push_back(context.root_index);

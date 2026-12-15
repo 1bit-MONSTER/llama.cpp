@@ -13178,6 +13178,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
+    // DeepSeek-V4's attention (deepseek4.cpp, BACKLOG line 76, #3849): K/V head 512, V a view of K (k_all, packed rows),
+    // 64 query heads on one KV head, sinks; one stream (1bit serve) and the 4 streams of llama-perplexity's -b 2048.
+    for (int64_t streams : { 1, 4 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, streams}, 256, 128, true, true, 0, 0,
+                                                        GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false,
+                                                        true));
+    }
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(65, 67, 4, {1, 1}, 113, 75, true, true, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
