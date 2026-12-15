@@ -7695,6 +7695,14 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_get_rows_strided_f32_cpu_reference_case(2048, 4, 9, { 8, 0, 3, 3 }); });
     add(suite, "get_rows.strided_f32.hc_inject_no_outputs",
         [=] { run_get_rows_strided_f32_cpu_reference_case(16, 4, 11, {}); });
+    add(suite, "dense.iq3_xxs.skinny_publish.t3.o47",
+        [=] { run_dense_matmul_cpu_reference_case(GGML_TYPE_IQ3_XXS,
+                                   "loom_libs:ggml_mul_mat_skinny_input_f32_iq3_xxs_publish_f32",
+                                   3, 47); });
+    add(suite, "dense.iq3_xxs.skinny_publish.t5.o65",
+        [=] { run_dense_matmul_cpu_reference_case(GGML_TYPE_IQ3_XXS,
+                                   "loom_libs:ggml_mul_mat_skinny_input_f32_iq3_xxs_publish_f32",
+                                   5, 65); });
     add(suite, "dense.q4_k.f32_f32_decode_wave64.1.1",
         [=] { run_dense_matmul_cpu_reference_case( GGML_TYPE_Q4_K,
                                    1 == 1 ? "loom_libs:ggml_mul_mat_f32_f32_decode_wave64" : "loom_libs:ggml_mul_mat_f32_f32_wmma",

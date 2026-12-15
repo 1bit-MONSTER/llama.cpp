@@ -12,6 +12,8 @@
 #include "dispatch-mul-mat-iq3-xxs.h"
 #include "dispatch-mul-mat-rocmfp4.h"
 #include "dispatch-mul-mat-tail.h"
+#include "dispatch_registration/immutable-program-resource.h"
+#include "iq-codebook-resource.h"
 #include "ggml.h"
 #include "graph/graph-matcher.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
@@ -94,6 +96,10 @@ static constexpr KernelCatalogRef kMulMatQ6KF16WmmaPrefillWave32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_q6_k_f16_wmma_prefill_wave32");
 // engine #2832: the same schedule for an IQ1_S weight, whose motif arm reads stored 50-byte blocks and stages the
 // 4 KiB codebook once per workgroup. IQ1_S reaches the corpus as format 26 (dispatch-mul-mat-weight-format.h).
+// fork #659 R2 (b148 #200): the low-token (2..5) skinny publish template for an IQ3_XXS weight; the codebook is the
+// shared IQ3XXS immutable program resource (our dispatch-mul-mat-iq3-xxs.cpp binds an inline table for the matvec path).
+static constexpr KernelCatalogRef kMulMatSkinnyIQ3XXSPublishKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_skinny_input_f32_iq3_xxs_publish_f32");
 static constexpr KernelCatalogRef kMulMatIQ1SF16WmmaPrefillWave32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_iq1_s_f16_wmma_prefill_wave32");
 static constexpr KernelCatalogRef kMulMatIQ2XXSF16WmmaPrefillWave32Kernel =
@@ -837,6 +843,43 @@ static bool match_q6_k_prefill_wave32_dispatch(const DispatchMatchContext & cont
                                                           : kMulMatQ6KF16WmmaPrefillWave32Kernel,
                                               context.root_index,
                                               dispatch_match, packed_rows);
+}
+
+static bool match_iq3_xxs_skinny_publish_dispatch(const DispatchMatchContext & context,
+                                                 DispatchMatch &              dispatch_match) {
+    CommonMulMatMatch match = common_match_mul_mat_any_format(
+        context.graph, context.root_node, kMulMatSkinnyIQ3XXSPublishKernel, false);
+    // The skinny template owns tokens 2..5 with a 256-multiple reduction (b148 #200's common_mul_mat_is_skinny_route).
+    if (!match.matched() || match.weight->type != GGML_TYPE_IQ3_XXS || match.weight->alias_source.value >= 0 ||
+        match.token_count < 2 || match.token_count > 5 || match.input_size % 256 != 0) {
+        return false;
+    }
+    const IQCodebookResourceSpec & codebook = iq_codebook_resource_spec(IQCodebookResource::IQ3XXS);
+    const ValueId grid = require_immutable_program_resource(context, dispatch_match,
+                                                           { codebook.key, codebook.data, codebook.alignment });
+    if (grid.value < 0) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kMulMatSkinnyIQ3XXSPublishKernel);
+    dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
+    dispatch.kernel.compile_parameters.emplace("ggml.workload.token_capacity",
+                                               common_to_config_value(match.token_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat.input_size", common_to_config_value(match.input_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat.output_size", common_to_config_value(match.output_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat.output_accumulation", "0");
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat.output_unary_op",
+                                               std::to_string(unary_kind_config_value(match.output_unary_op)));
+    dispatch.kernel.compile_parameters.emplace(
+        "ggml.mul_mat.weight_format",
+        common_to_config_value(common_mul_mat_format_config_value(CommonMulMatWeightFormat::IQ3_XXS)));
+    dispatch.bindings.push_back({ match.input->id, 0, match.input->byte_count });
+    dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count });
+    dispatch.bindings.push_back({ grid, 0, codebook.data.size() });
+    dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
 }
 
 static bool match_iq1_s_prefill_wave32_dispatch(const DispatchMatchContext & context,
@@ -2052,6 +2095,14 @@ registry.add({
         291,
         DispatchSource::Common,
         match_iq1_m_prefill_wave32_dispatch,
+    });
+    registry.add({
+        "common.mul_mat.iq3_xxs_skinny_publish",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        86,
+        DispatchSource::Common,
+        match_iq3_xxs_skinny_publish_dispatch,
     });
     registry.add({
         "common.mul_mat.q6_k_token1_final_projection_q8",
