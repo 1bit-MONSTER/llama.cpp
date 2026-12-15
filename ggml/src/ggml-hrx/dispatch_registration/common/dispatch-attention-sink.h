@@ -26,4 +26,13 @@ bool attention_sinks_supported(const Graph & graph, const GraphNode & node);
 // Appends the in-place sink rescale of the node's output (run after the FlashAttention dispatch).
 bool append_attention_sink_dispatch(const Graph & graph, const GraphNode & node, DispatchMatch & dispatch_match);
 
+// BACKLOG line 76 (#3849): the same rescale for a FLASH_ATTN_EXT whose dim 3 carries KV streams (q [d, tokens, heads,
+// streams], key [d, capacity, kv_heads, streams], mask [key_count, tokens, 1, streams], output [dv, heads, tokens,
+// streams]), once per stream with each binding at that stream's nb[3]. The caller
+// (dispatch-flash-attention-streams.cpp) has checked the per-stream layouts; the sinks, one per query head, are shared
+// by every stream.
+bool append_attention_sink_streams_dispatches(const Graph &     graph,
+                                              const GraphNode & node,
+                                              DispatchMatch &   dispatch_match);
+
 }  // namespace ggml::hrx
