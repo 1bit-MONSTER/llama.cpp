@@ -4056,14 +4056,12 @@
     ],
     "library_sources": [
      "../loom-libs/motifs/routing/weighted_reduce_next_rmsnorm_f32.loom",
-     "../loom-libs/motifs/quantize_q8_1_x4.loom",
-     "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
+     "../loom-libs/motifs/quantize_q8_1_x4.loom"
     ]
    },
    "compile_dependencies": [
     "../loom-libs/motifs/routing/weighted_reduce_next_rmsnorm_f32.loom",
-    "../loom-libs/motifs/quantize_q8_1_x4.loom",
-    "../loom-libs/motifs/quantize_q8_1_x4_group.loom"
+    "../loom-libs/motifs/quantize_q8_1_x4.loom"
    ]
   }
  ],
