@@ -1,7 +1,9 @@
 #include "dispatch-gated-mul-mat.h"
+#include "dispatch-i4-prefill-opt-in.h"
 
 #include "dispatch-activation-publication.h"
 #include "dispatch-mul-mat-common.h"
+#include "dispatch-q4k-packed-tail.h"
 #include "ggml.h"
 #include "graph/graph-matcher.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
@@ -18,6 +20,8 @@ static constexpr KernelCatalogRef kMulMatF32F32WmmaKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_f32_f32_wmma");
 static constexpr KernelCatalogRef kMulMatSwiGLUF32F32WmmaKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_swiglu_f32_f32_wmma");
+static constexpr KernelCatalogRef kMulMatSwiGLUF32F32DecodeWave64Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_swiglu_f32_f32_decode_wave64");
 static constexpr KernelCatalogRef kMulMatTiledPairF32BinaryPublishF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_tiled_pair_input_f32_binary_publish_f32");
 static constexpr KernelCatalogRef kMulMatTiledPairAlignedF32BinaryPublishF32Kernel =
@@ -38,6 +42,8 @@ static constexpr KernelCatalogRef kMulMatSwiGLUQ4Q8OutputKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_swiglu_q4_q8_1_x4_lowtoken_dot_q8_output");
 static constexpr KernelCatalogRef kMulMatSwiGLUQ4Q8PrefillKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_swiglu_q4_k_f16_wmma_prefill_wave32");
+static constexpr KernelCatalogRef kMulMatSwiGLUIQ1SF16WmmaPrefillWave32Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_iq1_s_swiglu_f16_wmma_prefill_wave32");
 static constexpr KernelCatalogRef kQuantizeF32SymmetricI4K32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_quantize_f32_symmetric_i4_k32");
 static constexpr KernelCatalogRef kMulMatSymmetricI4LowRowAdjacentDualWmmaKernel =
@@ -78,7 +84,35 @@ struct MulMatSwiGLUMatch {
     }
 
     bool matched() const { return topology_matched() && token_count >= 1; }
+
+    bool decode_matched() const { return topology_matched() && token_count == 1; }
 };
+
+struct MulMatSwiGLUProjectionMatch {
+    MulMatSwiGLUMatch gate_up;
+    const GraphNode * projection_node   = nullptr;
+    const Value *     projection_weight = nullptr;
+    const Value *     projection_output = nullptr;
+    int64_t           projection_size   = 0;
+
+    bool matched() const {
+        return gate_up.matched() && projection_node != nullptr && projection_weight != nullptr &&
+               projection_output != nullptr;
+    }
+};
+
+static bool is_bias_shape(const Value & value, int64_t output_size) {
+    if (value.kind != ValueKind::External || value.type != GGML_TYPE_F32 || !value.contiguous ||
+        value.ne[0] != output_size) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (value.ne[i] != 1) {
+            return false;
+        }
+    }
+    return true;
+}
 
 struct MulMatSwiGLUPostOpsMatch {
     MulMatSwiGLUMatch           root;
@@ -95,19 +129,6 @@ struct MulMatSwiGLUPostOpsMatch {
     bool matched() const {
         return root.matched() && residual_output != nullptr && kernel.id != kUncatalogedKernelId &&
                (has_bias || has_residual);
-    }
-};
-
-struct MulMatSwiGLUProjectionMatch {
-    MulMatSwiGLUMatch gate_up;
-    const GraphNode * projection_node   = nullptr;
-    const Value *     projection_weight = nullptr;
-    const Value *     projection_output = nullptr;
-    int64_t           projection_size   = 0;
-
-    bool matched() const {
-        return gate_up.matched() && projection_node != nullptr && projection_weight != nullptr &&
-               projection_output != nullptr;
     }
 };
 
@@ -183,19 +204,6 @@ static bool checked_mul_size(size_t lhs, size_t rhs, size_t & result) {
         return false;
     }
     result = lhs * rhs;
-    return true;
-}
-
-static bool is_bias_shape(const Value & value, int64_t output_size) {
-    if (value.kind != ValueKind::External || value.type != GGML_TYPE_F32 || !value.contiguous ||
-        value.ne[0] != output_size) {
-        return false;
-    }
-    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
-        if (value.ne[i] != 1) {
-            return false;
-        }
-    }
     return true;
 }
 
@@ -316,8 +324,8 @@ static MulMatSwiGLUMatch match_mul_mat_swiglu(const DispatchMatchContext & conte
 // gate/up halves and lowered through the split-weight gated matmul kernel.
 static PackedMulMatGluMatch match_packed_mul_mat_glu(const DispatchMatchContext & context) {
     PackedMulMatGluMatch    match;
-    const CommonMulMatMatch root = common_match_mul_mat_any_format(context.graph, context.root_node,
-                                                                   kMulMatTiledPairF32BinaryPublishF32Kernel, false);
+    const CommonMulMatMatch root =
+        common_match_mul_mat_any_format(context.graph, context.root_node, kMulMatSwiGLUF32F32WmmaKernel, false);
     if (!root.matched() || !context.graph.has_index() || root.weight->alias_source.value >= 0) {
         return {};
     }
@@ -383,13 +391,9 @@ static bool match_packed_mul_mat_glu_dispatch(const DispatchMatchContext & conte
         return false;
     }
 
-    const bool use_aligned_dynamic = match.token_count % 32 == 0;
-    Dispatch   dispatch;
-    dispatch.kernel = make_kernel_specialization(use_aligned_dynamic ? kMulMatTiledPairAlignedF32BinaryPublishF32Kernel :
-                                                                       kMulMatTiledPairF32BinaryPublishF32Kernel);
-    if (use_aligned_dynamic) {
-        dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
-    }
+    const bool use_aligned_dynamic = false;
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kMulMatSwiGLUF32F32WmmaKernel);
     dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
     if (!use_aligned_dynamic) {
         dispatch.kernel.compile_parameters.emplace("ggml.workload.token_capacity",
@@ -555,6 +559,9 @@ static MulMatSwiGLUProjectionMatch match_mul_mat_swiglu_q5_projection(const Disp
 
 static bool match_mul_mat_swiglu_q5_projection_dispatch(const DispatchMatchContext & context,
                                                         DispatchMatch &              dispatch_match) {
+    if (!symmetric_i4_prefill_enabled()) {  // opt-in: 4-bit activations (dispatch-i4-prefill-opt-in.h)
+        return false;
+    }
     const MulMatSwiGLUProjectionMatch match = match_mul_mat_swiglu_q5_projection(context);
     if (!match.matched()) {
         return false;
@@ -602,7 +609,10 @@ static bool match_mul_mat_swiglu_q5_projection_dispatch(const DispatchMatchConte
     gate_up.bindings.push_back(
         symmetric_i4_weight_binding(*match.gate_up.up_weight, match.gate_up.input_size, match.gate_up.output_size));
     gate_up.bindings.push_back({ match.gate_up.input->id, 0, match.gate_up.input->byte_count });
-    gate_up.bindings.push_back({ match.gate_up.output->id, 0, match.gate_up.output->byte_count });
+    // The q8-plane variant publishes only q8_output (publish_f32 is false), so its output binding is a
+    // placeholder: bind the already-written input, not the SwiGLU value this path never materializes
+    // (the executor rejects reading a transient before any write).
+    gate_up.bindings.push_back({ match.gate_up.input->id, 0, match.gate_up.input->byte_count });
     gate_up.bindings.push_back({ i4_payload, 0, i4_payload_bytes });
     gate_up.bindings.push_back({ i4_scales, 0, i4_metadata_bytes });
     gate_up.bindings.push_back({ i4_sums, 0, i4_metadata_bytes });
@@ -650,16 +660,24 @@ static bool match_mul_mat_swiglu_q4_q8_prefill_dispatch(const DispatchMatchConte
         !distinct_storage(context.graph, *match.gate_output, *match.up_output)) {
         return false;
     }
+    // engine #2137 / #2392: this kernel reads the gate and up weights only in the packed rows. A weight that already
+    // has a stored device copy (a decode kernel read it stored: with the HIP add-on, every dense decode does) is left
+    // to a matcher that reads it stored, as the plain aligned prefill does (dispatch-mul-mat.cpp), instead of being
+    // held twice. Measured on Qwen3-4B Q4_K_M with the add-on: 70 gate/up weights were resident in both layouts.
+    if (q4k_aligned_prefill_reads_stored(*match.gate_weight) || q4k_aligned_prefill_reads_stored(*match.up_weight)) {
+        return false;
+    }
 
     // Keep in sync with ggml_swiglu_use_packed_f16 in the shared operation.
     const bool packed_input =
         match.token_count % 512 == 0 && (match.token_count / 512) * (match.output_size / 64) >= 64;
     DispatchBinding activation;
+    int             activation_scale_log2 = 0;
     const bool prepared = packed_input ?
-                                   common_prepare_k16_major_f16_input(context, *match.input, match.input_size,
-                                                                      match.token_count, dispatch_match, activation) :
+        common_prepare_k16_major_f16_input(context, *match.input, match.input_size, match.token_count,
+                                           dispatch_match, activation, activation_scale_log2) :
         common_prepare_f16_input(context, *match.input, match.input_size, match.token_count,
-                                 dispatch_match, activation);
+                                 dispatch_match, activation, activation_scale_log2);
     if (!prepared) {
         return false;
     }
@@ -680,6 +698,7 @@ static bool match_mul_mat_swiglu_q4_q8_prefill_dispatch(const DispatchMatchConte
 
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(kMulMatSwiGLUQ4Q8PrefillKernel);
+    common_set_f16_prefill_activation_scale(dispatch, activation_scale_log2);
     dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.f16_output_layout", packed_output ? "1" : "0");
     dispatch.kernel.compile_parameters.emplace(
         "ggml.mul_mat_swiglu.op", common_to_config_value(static_cast<int64_t>(binary_kind_config_value(match.op))));
@@ -707,10 +726,23 @@ static bool match_mul_mat_swiglu_q4_q8_prefill_dispatch(const DispatchMatchConte
         dispatch.bindings.push_back(publication.binding());
     } else {
         const size_t  f16_bytes = match.output->byte_count / 2;
-        const ValueId f16_output(context.next_plan_value.value +
-                                 static_cast<int32_t>(dispatch_match.transients.size()));
+        const ValueId f16_output(context.next_plan_value.value + static_cast<int32_t>(dispatch_match.transients.size()));
         dispatch_match.transients.push_back({ f16_output, f16_name, f16_bytes, 256 });
         dispatch.bindings.push_back({ f16_output, 0, f16_bytes });
+        // The kernel publishes this f16 copy of the fused result as value * 2^-6 (the result is the next projection's
+        // activation, and a gated product is where a model leaves the f16 range: engine #1539, #1962).
+        Status status;
+        const bool recorded = packed_output ?
+            dispatch_match.metadata.append_generated_resource(
+                { match.output->id, GeneratedResourceRole::F16K16Major, f16_output, f16_bytes, {},
+                  kCommonF16ActivationScaleLog2 }, status) :
+            dispatch_match.metadata.append_alternate_value(
+                { match.output->id, f16_output, GGML_TYPE_F16, f16_bytes, f16_name, kCommonF16ActivationScaleLog2 },
+                status);
+        if (!recorded) {
+            dispatch_match.status.append(status);
+            return false;
+        }
     }
     for (const GraphNode * node : { match.gate_node, match.up_node, match.glu_node }) {
         if (!append_covered_node_index_once(context.graph, context.covered_nodes, node, dispatch_match.covered_nodes)) {
@@ -958,7 +990,21 @@ static bool match_mul_mat_swiglu_dispatch(const DispatchMatchContext & context, 
     if (!match.matched()) {
         return false;
     }
-    if (common_mul_mat_swiglu_is_generic_tiled_pair_route(match)) {
+
+    // Prompt chunks whose gate and up weights the q8_1 x4 prefill kernel takes are left to it:
+    // two q8_1 x4 matmuls plus a separate GLU beat this f32 WMMA body (Qwen3.8-27B UD-Q4_K_XL
+    // pp512 143 -> 363 tok/s, KLD vs BF16 0.00720 -> 0.00711).
+    const auto q8_x4_format = [](CommonMulMatWeightFormat f) {
+        return f == CommonMulMatWeightFormat::Q4K || f == CommonMulMatWeightFormat::Q5K ||
+               f == CommonMulMatWeightFormat::IQ4_XS;
+    };
+    // A chunk with a remainder is split by the q8_1 x4 matcher only for Q5_K/IQ4_XS weights.
+    const int64_t tail = match.token_count % 256;
+    const bool    tail_ok = tail == 0 || (tail >= 2 && match.gate_format != CommonMulMatWeightFormat::Q4K &&
+                                          match.up_format != CommonMulMatWeightFormat::Q4K);
+    if (common_q8_prefill_relaxed() && q8_x4_format(match.gate_format) && q8_x4_format(match.up_format) &&
+        match.token_count >= 256 && match.token_count <= 2048 && tail_ok &&
+        match.input_size % 256 == 0 && match.output_size % 64 == 0) {
         return false;
     }
 
@@ -1023,12 +1069,38 @@ static bool match_mul_mat_swiglu_dispatch(const DispatchMatchContext & context, 
 
     Dispatch dispatch;
     const bool use_direct_dot = match.token_count <= 5 && match.input_size % 256 == 0;
+    // One-token decode with gate and up in DIFFERENT formats (Qwen3.8-27B Q4_K_M: Q4_K gate + Q6_K up on 17 layers): the
+    // fused direct-dot body runs at ~181 GB/s, while two separate decode GEMVs + the GLU dispatch reach the weights' own
+    // kernels. Measured 11.79/11.80/11.80 -> 11.97/11.98/11.97 tok/s (tg64, three interleaved pairs, greedy text
+    // identical; DECODE-BW 11-14). Same-format pairs and 2..5-token batches (MTP verify) keep the fused body.
+    if (use_direct_dot && !use_q8 && match.token_count == 1 && match.gate_format != match.up_format) {
+        return false;
+    }
     const bool use_wmma       = !use_q8 && !use_direct_dot;
     if (use_wmma && match.token_count < 2) {
         return false;
     }
-    dispatch.kernel = make_kernel_specialization(
-        publish_q8 ? kMulMatSwiGLUQ4Q8OutputKernel :
+    // engine #2137 (dispatch-q4k-packed-tail.h): the WMMA body reading both weights in the packed row layout
+    // each weight on its own: Q4_K or Q6_K in its packed layout, anything else stored
+    const auto tail_format = [&](const Value & weight, CommonMulMatWeightFormat format) {
+        if (!use_wmma) {
+            return format;
+        }
+        if (format == CommonMulMatWeightFormat::Q4K &&
+            q4k_packed_tail_weight_ok(weight, match.input_size, match.output_size) && q4k_packed_tail_enabled(weight)) {
+            return CommonMulMatWeightFormat::Q4KRow64;
+        }
+        if (format == CommonMulMatWeightFormat::Q6K &&
+            q6k_packed_rows_weight_ok(weight, match.input_size, match.output_size) && q6k_packed_rows_enabled(weight)) {
+            return CommonMulMatWeightFormat::Q6KRow64;
+        }
+        return format;
+    };
+    const CommonMulMatWeightFormat gate_bound =
+        pack_q4 ? CommonMulMatWeightFormat::Q4KRow64 : tail_format(*match.gate_weight, gate_format);
+    const CommonMulMatWeightFormat up_bound =
+        pack_q4 ? CommonMulMatWeightFormat::Q4KRow64 : tail_format(*match.up_weight, up_format);
+    dispatch.kernel = make_kernel_specialization(publish_q8 ? kMulMatSwiGLUQ4Q8OutputKernel :
         use_q8 ? kMulMatSwiGLUQ4Q8LowTokenDotKernel :
         (use_direct_dot ? kMulMatSwiGLUF32F32LowTokenDotKernel : kMulMatSwiGLUF32F32WmmaKernel));
     dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
@@ -1038,24 +1110,27 @@ static bool match_mul_mat_swiglu_dispatch(const DispatchMatchContext & context, 
                                                common_to_config_value(match.input_size));
     dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.output_size",
                                                common_to_config_value(match.output_size));
-    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.gate_weight_format",
-                                               common_to_config_value(common_mul_mat_format_config_value(gate_format)));
-    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.up_weight_format",
-                                               common_to_config_value(common_mul_mat_format_config_value(up_format)));
     dispatch.kernel.compile_parameters.emplace(
-        "ggml.mul_mat_swiglu.op", common_to_config_value(static_cast<int64_t>(binary_kind_config_value(match.op))));
+        "ggml.mul_mat_swiglu.gate_weight_format",
+        common_to_config_value(common_mul_mat_format_config_value(gate_bound)));
+    dispatch.kernel.compile_parameters.emplace(
+        "ggml.mul_mat_swiglu.up_weight_format",
+        common_to_config_value(common_mul_mat_format_config_value(up_bound)));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.op",
+                                               common_to_config_value(static_cast<int64_t>(binary_kind_config_value(match.op))));
     dispatch.bindings.push_back(activation);
-    if (pack_q4) {
-        for (const Value * weight : { match.gate_weight, match.up_weight }) {
-            dispatch.bindings.push_back({ weight->id, 0, weight->byte_count, kQ4KPackedK256Row64Layout, weight->type,
-                                          match.input_size, match.output_size, weight->byte_count });
+    const auto bind_weight = [&](const Value & weight, CommonMulMatWeightFormat bound) {
+        const char * layout = bound == CommonMulMatWeightFormat::Q4KRow64 ? kQ4KPackedK256Row64Layout :
+                              bound == CommonMulMatWeightFormat::Q6KRow64 ? kQ6KPackedK256Row64ScaleRowLayout : nullptr;
+        if (layout != nullptr) {
+            dispatch.bindings.push_back({ weight.id, 0, weight.byte_count, layout, weight.type, match.input_size,
+                                          match.output_size, weight.byte_count });
+        } else {
+            dispatch.bindings.push_back({ weight.id, 0, weight.byte_count });
         }
-    } else {
-        dispatch.bindings.push_back(row64_swiglu_binding(*match.gate_weight, gate_format,
-                                                           match.input_size, match.output_size));
-        dispatch.bindings.push_back(row64_swiglu_binding(*match.up_weight, up_format,
-                                                           match.input_size, match.output_size));
-    }
+    };
+    bind_weight(*match.gate_weight, gate_bound);
+    bind_weight(*match.up_weight, up_bound);
     dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
 
     if (publish_q8) {
@@ -1068,6 +1143,110 @@ static bool match_mul_mat_swiglu_dispatch(const DispatchMatchContext & context, 
         }
         dispatch.bindings.push_back(publication.binding());
     }
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+static bool match_mul_mat_iq1_s_swiglu_prefill_dispatch(const DispatchMatchContext & context,
+                                                       DispatchMatch &              dispatch_match) {
+    const MulMatSwiGLUMatch match = match_mul_mat_swiglu(context);
+    // The 256-token floor and the 256-token depth step are the kernel's own assumes; output_size % 64 is its tile.
+    if (!match.matched() || match.gate_format != CommonMulMatWeightFormat::IQ1_S ||
+        match.up_format != CommonMulMatWeightFormat::IQ1_S || match.token_count < 256 ||
+        match.token_count > 2048 || match.token_count % 256 != 0 || match.input_size % 256 != 0 ||
+        match.output_size % 64 != 0 || match.gate_weight->alias_source.value >= 0 ||
+        match.up_weight->alias_source.value >= 0 ||
+        !distinct_storage(context.graph, *match.gate_weight, *match.up_weight) ||
+        !distinct_storage(context.graph, *match.gate_output, *match.up_output)) {
+        return false;
+    }
+
+    // IQ1_S has no packed row layout and no k16-major activation copy, and the published schedule is the staged one:
+    // the activation goes in as plain f16 and the fused copy comes back un-packed, both pinned in the kernel.def.
+    DispatchBinding activation;
+    int             activation_scale_log2 = 0;
+    if (!common_prepare_f16_input(context, *match.input, match.input_size, match.token_count, dispatch_match,
+                                  activation, activation_scale_log2)) {
+        return false;
+    }
+
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kMulMatSwiGLUIQ1SF16WmmaPrefillWave32Kernel);
+    common_set_f16_prefill_activation_scale(dispatch, activation_scale_log2);
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.f16_output_layout", "0");
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.op",
+                                               common_to_config_value(static_cast<int64_t>(binary_kind_config_value(match.op))));
+    dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.input_size",
+                                               common_to_config_value(match.input_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.output_size",
+                                               common_to_config_value(match.output_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.workload.token_capacity",
+                                               common_to_config_value(match.token_count));
+    dispatch.bindings.push_back({ activation.value, 0, activation.length });
+    for (const Value * weight : { match.gate_weight, match.up_weight }) {
+        dispatch.bindings.push_back({ weight->id, 0, weight->byte_count });
+    }
+    dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
+
+    const size_t f16_bytes = match.output->byte_count / 2;
+    const ValueId f16_output(context.next_plan_value.value + static_cast<int32_t>(dispatch_match.transients.size()));
+    constexpr const char * f16_name = "common.mul_mat_swiglu.f16";
+    dispatch.bindings.push_back({ f16_output, 0, f16_bytes });
+    dispatch_match.transients.push_back({ f16_output, f16_name, f16_bytes, 256 });
+    // The kernel publishes this f16 copy of the fused result as value * 2^-6 (engine #1539, #1962).
+    Status status;
+    if (!dispatch_match.metadata.append_alternate_value(
+            { match.output->id, f16_output, GGML_TYPE_F16, f16_bytes, f16_name, kCommonF16ActivationScaleLog2 },
+            status)) {
+        dispatch_match.status.append(status);
+        return false;
+    }
+
+    if (!append_covered_node_index_once(context.graph, context.covered_nodes, match.gate_node,
+                                        dispatch_match.covered_nodes) ||
+        !append_covered_node_index_once(context.graph, context.covered_nodes, match.up_node,
+                                        dispatch_match.covered_nodes) ||
+        !append_covered_node_index_once(context.graph, context.covered_nodes, match.glu_node,
+                                        dispatch_match.covered_nodes)) {
+        return false;
+    }
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+static bool match_decode_mul_mat_swiglu_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const MulMatSwiGLUMatch match = match_mul_mat_swiglu(context);
+    if (!match.decode_matched()) {
+        return false;
+    }
+    // The IQ4_NL decode guard (fork #557, review of #561): this kernel is mul_mat_f32_f32_decode.loom's dual_dispatch,
+    // the same body that page-faulted on IQ4_NL, so an IQ4_NL gate or up projection declines like the dense matchers.
+    if (common_decode_matvec_format_refused(match.gate_format) || common_decode_matvec_format_refused(match.up_format)) {
+        return false;
+    }
+
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kMulMatSwiGLUF32F32DecodeWave64Kernel);
+    dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
+    dispatch.kernel.compile_parameters.emplace("ggml.workload.token_capacity",
+                                               common_to_config_value(match.token_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.input_size",
+                                               common_to_config_value(match.input_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.output_size",
+                                               common_to_config_value(match.output_size));
+    dispatch.kernel.compile_parameters.emplace(
+        "ggml.mul_mat_swiglu.gate_weight_format",
+        common_to_config_value(common_mul_mat_format_config_value(match.gate_format)));
+    dispatch.kernel.compile_parameters.emplace(
+        "ggml.mul_mat_swiglu.up_weight_format",
+        common_to_config_value(common_mul_mat_format_config_value(match.up_format)));
+    dispatch.kernel.compile_parameters.emplace(
+        "ggml.mul_mat_swiglu.op", common_to_config_value(static_cast<int64_t>(binary_kind_config_value(match.op))));
+    dispatch.bindings.push_back({ match.input->id, 0, match.input->byte_count });
+    dispatch.bindings.push_back({ match.gate_weight->id, 0, match.gate_weight->byte_count });
+    dispatch.bindings.push_back({ match.up_weight->id, 0, match.up_weight->byte_count });
+    dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
 
     if (!append_covered_node_index_once(context.graph, context.covered_nodes, match.gate_node,
                                         dispatch_match.covered_nodes) ||
@@ -1101,7 +1280,15 @@ void register_gated_mul_mat_dispatches(DispatchRegistryBuilder & registry) {
         match_mul_mat_swiglu_symmetric_i4_lowrow_dispatch,
     });
     registry.add({
-        "common.mul_mat_swiglu_q5_projection.symmetric_i4_q8_plane",
+        "common.mul_mat_swiglu.iq1_s_prefill_wave32",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        305,
+        DispatchSource::Common,
+        match_mul_mat_iq1_s_swiglu_prefill_dispatch,
+    });
+    registry.add({
+        "common.mul_mat_swiglu.q5_projection.symmetric_i4_q8_plane",
         GGML_OP_MUL_MAT,
         DispatchMatchKind::Fused,
         300,
@@ -1109,23 +1296,7 @@ void register_gated_mul_mat_dispatches(DispatchRegistryBuilder & registry) {
         match_mul_mat_swiglu_q5_projection_dispatch,
     });
     registry.add({
-        "common.mul_mat_swiglu.tiled_pair_postops_f32_f32",
-        GGML_OP_MUL_MAT,
-        DispatchMatchKind::Fused,
-        292,
-        DispatchSource::Common,
-        match_tiled_pair_mul_mat_swiglu_postops_dispatch,
-    });
-    registry.add({
-        "common.mul_mat_swiglu.tiled_pair_f32_f32",
-        GGML_OP_MUL_MAT,
-        DispatchMatchKind::Fused,
-        291,
-        DispatchSource::Common,
-        match_tiled_pair_mul_mat_swiglu_dispatch,
-    });
-    registry.add({
-        "common.mul_mat_swiglu.legacy_f32_f32",
+        "common.mul_mat_swiglu.f32_f32_wmma",
         GGML_OP_MUL_MAT,
         DispatchMatchKind::Fused,
         290,
@@ -1133,7 +1304,7 @@ void register_gated_mul_mat_dispatches(DispatchRegistryBuilder & registry) {
         match_mul_mat_swiglu_dispatch,
     });
     registry.add({
-        "common.packed_mul_mat_glu.tiled_pair_f32_f32",
+        "common.packed_mul_mat_glu.f32_f32_wmma",
         GGML_OP_MUL_MAT,
         DispatchMatchKind::Fused,
         285,

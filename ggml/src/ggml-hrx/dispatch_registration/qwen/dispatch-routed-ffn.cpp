@@ -27,6 +27,10 @@ static constexpr KernelCatalogRef kCommonVectorRoutedGateUpSwiGLUPublishF32Kerne
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_id_vector_pair_binary_publish_f32");
 static constexpr KernelCatalogRef kCommonVectorRoutedGateUpSwiGLUPublishQ8Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_id_vector_pair_binary_publish_q8");
+static constexpr KernelCatalogRef kQwenRoutedGateUpSwiGLUQ4KQ8Kernel =
+    GGML_HRX_KERNEL_REF("qwen3_moe", "qwen3_moe_routed_gate_up_swiglu_q4k_q8");
+static constexpr KernelCatalogRef kQwenRoutedGateUpSwiGLUQ4KQ8NextQ8Kernel =
+    GGML_HRX_KERNEL_REF("qwen3_moe", "qwen3_moe_routed_gate_up_swiglu_q4k_q8_1_x4_next_q8");
 static constexpr KernelCatalogRef kCommonMulMatIdF16F16WmmaKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_id_f16_f16_wmma");
 static constexpr KernelCatalogRef kCommonVectorRoutedDownQ4KPublishQ8Kernel =
@@ -50,6 +54,7 @@ static constexpr const char *                  kRoutedFfnF16RoutedDownOutputName
 static constexpr const char *                  kRoutedFfnQ8GateUpOutputName      = "qwen.decode.moe.gate_up_swiglu_q8";
 static constexpr const char *                  kRoutedFfnQ8HiddenOutputName      = "qwen.decode.moe.hidden_q8";
 static constexpr const char *                  kRoutedFfnQ8NextRmsNormOutputName = "qwen.moe.next_rmsnorm_q8";
+static constexpr size_t                        kRoutedFfnPlanTransientAlignment  = 256;
 
 static const Value * graph_value(const Graph & graph, ValueId id) {
     return graph.values().find(id);
@@ -1113,6 +1118,71 @@ static bool match_decode_routed_ffn_gate_up_swiglu_q4k_q8_dispatch(const Dispatc
         return false;
     }
 
+    const size_t q8_output_bytes =
+        q8_1_x4_byte_count(match.token_count * kRoutedFfnRouteCount, kRoutedFfnExpertHiddenSize);
+    const ValueId q8_output           = match.publish_q8 ? ValueId(context.next_plan_value.value) : ValueId();
+    const ValueId completion_counters = match.publish_q8 ? ValueId(context.next_plan_value.value + 1) : ValueId();
+
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(match.publish_q8 ? kQwenRoutedGateUpSwiGLUQ4KQ8NextQ8Kernel :
+                                                                    kQwenRoutedGateUpSwiGLUQ4KQ8Kernel);
+    dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
+    dispatch.kernel.integer_parameters.emplace("route_count", kRoutedFfnRouteCount);
+    dispatch.kernel.integer_parameters.emplace("route_stride", match.route_stride);
+    dispatch.kernel.integer_parameters.emplace("expert_count", kRoutedFfnExpertCount);
+    dispatch.kernel.integer_parameters.emplace("output_size", kRoutedFfnExpertHiddenSize);
+    dispatch.kernel.compile_parameters.emplace("qwen3_moe.routed_gate_up.input_size",
+                                               to_config_value(kRoutedFfnInputSize));
+    dispatch.kernel.compile_parameters.emplace("qwen3_moe.routed_gate_up.expert_count",
+                                               to_config_value(kRoutedFfnExpertCount));
+    dispatch.kernel.compile_parameters.emplace("qwen3_moe.routed_gate_up.route_count",
+                                               to_config_value(kRoutedFfnRouteCount));
+    dispatch.kernel.compile_parameters.emplace("qwen3_moe.routed_gate_up.output_size",
+                                               to_config_value(kRoutedFfnExpertHiddenSize));
+    dispatch.kernel.compile_parameters.emplace("qwen3_moe.workload.token_capacity", to_config_value(match.token_count));
+
+    const size_t route_id_length = routed_route_id_bytes(match.token_count, match.route_stride);
+    dispatch.bindings.push_back({ match.input_alternate->alternate_value, 0, match.input_alternate->byte_count });
+    dispatch.bindings.push_back({ match.route_ids->id, 0, route_id_length });
+    dispatch.bindings.push_back({ match.gate_weight->id, 0, match.gate_weight->byte_count });
+    dispatch.bindings.push_back({ match.up_weight->id, 0, match.up_weight->byte_count });
+    dispatch.bindings.push_back({ match.glu_output->id, 0, match.glu_output->byte_count });
+    if (match.publish_q8) {
+        dispatch.bindings.push_back(
+            { completion_counters, 0, gate_up_completion_counter_count(match.token_count) * sizeof(int32_t) });
+        dispatch.bindings.push_back({ q8_output, 0, q8_output_bytes });
+        dispatch_match.completion_counter_requests.push_back({
+            completion_counters,
+            "qwen.decode.moe.gate_up_completion_counters",
+            gate_up_completion_counter_count(match.token_count),
+        });
+        dispatch_match.transients.push_back(
+            { q8_output, kRoutedFfnQ8GateUpOutputName, q8_output_bytes, kRoutedFfnPlanTransientAlignment });
+        Status metadata_status;
+        if (!dispatch_match.metadata.append_alternate_value(
+                { match.glu_output->id, q8_output, GGML_TYPE_Q8_1, q8_output_bytes, kRoutedFfnQ8GateUpOutputName },
+                metadata_status)) {
+            dispatch_match.status.append(metadata_status);
+            return false;
+        }
+    }
+
+    if (!append_covered_node(context, match.gate_node, dispatch_match) ||
+        !append_covered_node(context, match.up_node, dispatch_match) ||
+        !append_covered_node(context, match.glu_node, dispatch_match)) {
+        return false;
+    }
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
+static bool match_decode_routed_ffn_gate_up_swiglu_vector_dispatch(const DispatchMatchContext & context,
+                                                                    DispatchMatch &              dispatch_match) {
+    const DecodeRoutedGateUpMatch match = match_decode_routed_ffn_gate_up_swiglu(context);
+    if (!match.matched()) {
+        return false;
+    }
+
     CommonActivationPublication q8_publication;
     ValueId                     completion_counters;
     if (match.publish_q8) {
@@ -1520,6 +1590,14 @@ void register_routed_ffn_dispatches(DispatchRegistryBuilder & registry) {
         1200,
         DispatchSource::Llm,
         match_decode_routed_ffn_gate_up_swiglu_q4k_q8_dispatch,
+    });
+    registry.add({
+        "llm.routed_ffn.decode_gate_up_swiglu_vector",
+        GGML_OP_MUL_MAT_ID,
+        DispatchMatchKind::Fused,
+        1190,
+        DispatchSource::Llm,
+        match_decode_routed_ffn_gate_up_swiglu_vector_dispatch,
     });
     registry.add({
         "llm.routed_ffn.decode_down_next_q8",

@@ -1,7 +1,11 @@
 #include "dispatch-ssm-conv.h"
+#include "dispatch-ssm-conv-chunked.h"
+#include "ubatch-token-limits.h"
 
 #include "../common/dispatch-binary-common.h"
 #include "../common/dispatch-mul-mat-common.h"
+#include "../common/dispatch-q4k-packed-tail.h"
+
 #include "ggml.h"
 #include "graph/graph-matcher.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
@@ -327,8 +331,8 @@ static SsmConvPrefillMatch match_ssm_conv_prefill(const Graph & graph, const Gra
     const int64_t hidden_size    = x_layout->ne[0];
     const int64_t token_count    = x_layout->ne[1];
     const int64_t sequence_count = x_layout->ne[2];
-    if (!supported_hidden_size(hidden_size) || token_count < 1 || token_count > 512 || sequence_count < 1 ||
-        sequence_count > 3 || !is_shape(*x_layout, hidden_size, token_count, sequence_count, 1) ||
+    if (!supported_hidden_size(hidden_size) || token_count < 1 || token_count > kUbatchMaxTokens ||
+        sequence_count < 1 || sequence_count > 3 || !is_shape(*x_layout, hidden_size, token_count, sequence_count, 1) ||
         !is_shape(*x_transposed, token_count, hidden_size, sequence_count, 1) ||
         !is_shape(*state, 3, hidden_size, sequence_count, 1) ||
         !is_shape(*window, token_count + 3, hidden_size, sequence_count, 1)) {
@@ -590,6 +594,15 @@ static bool append_ssm_conv_covered_nodes(const DispatchMatchContext & context,
     return true;
 }
 
+static SsmConvChunkedRequest ssm_conv_chunked_request(const SsmConvPrefillMatch & match) {
+    SsmConvChunkedRequest request{ match.state, match.x, match.filter, match.output, {}, match.hidden_size,
+                                   match.token_count, match.sequence_count };
+    for (const SsmConvCacheUpdate & update : match.cache_updates) {
+        request.caches.push_back(update.cache);
+    }
+    return request;
+}
+
 static bool match_ssm_conv_prefill_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     const SsmConvPrefillMatch match = match_ssm_conv_prefill(context.graph, context.root_node);
     if (!match.matched()) {
@@ -616,9 +629,13 @@ static bool match_ssm_conv_prefill_dispatch(const DispatchMatchContext & context
         return true;
     }
 
-    const bool optimized_prefill = match.token_count == 512 && match.sequence_count == 1 &&
-                                   match.cache_updates.size() == 1 && match.hidden_size >= 8192 &&
-                                   match.hidden_size <= 10240;
+    if (match.token_count > kSsmConvRollbackMaxTokens) {
+        return append_ssm_conv_rollback_chunks(context, ssm_conv_chunked_request(match), dispatch_match);
+    }
+
+    const bool optimized_prefill =
+        match.token_count == 512 && match.sequence_count == 1 && match.cache_updates.size() == 1 &&
+        match.hidden_size >= 8192 && match.hidden_size <= 10240;
     if (!optimized_prefill) {
         Dispatch   ssm_dispatch;
         const bool decode = match.token_count == 1 && match.sequence_count == 1 && match.cache_updates.size() == 1;
@@ -736,6 +753,12 @@ static bool match_mul_mat_conv4_dispatch(const DispatchMatchContext & context, D
         !common_mul_mat_uses_k16_major_f16(mat.weight_format, mat.input_size, mat.output_size, mat.token_count)) {
         return false;
     }
+    // engine #2137: this fused kernel reads Q4_K only in the packed rows. For a Q4_K weight that decode already holds
+    // stored, the plain matchers take the projection instead (the stored 8-bit-block prefill kernel, then the separate
+    // conv), so the weight keeps one device copy.
+    if (q4k_aligned_prefill_reads_stored(*mat.weight)) {
+        return false;
+    }
 
     const Value * value = mat.output;
     std::vector<const GraphNode *> layouts;
@@ -798,29 +821,39 @@ static bool match_mul_mat_conv4_dispatch(const DispatchMatchContext & context, D
     }
 
     DispatchBinding activation;
-    if (!common_prepare_k16_major_f16_input(context, *mat.input, mat.input_size, mat.token_count, dispatch_match,
-                                            activation)) {
+    int             activation_scale_log2 = 0;
+    if (!common_prepare_k16_major_f16_input(context, *mat.input, mat.input_size, mat.token_count,
+                                             dispatch_match, activation, activation_scale_log2)) {
         return false;
     }
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(deferred_state ? kMulMatConv4InteriorKernel : kMulMatConv4Kernel);
+    common_set_f16_prefill_activation_scale(dispatch, activation_scale_log2);
     dispatch.kernel.integer_parameters.emplace("token_count", mat.token_count);
     set_compile_parameter(dispatch.kernel, "ggml.mul_mat.input_size", mat.input_size);
     set_compile_parameter(dispatch.kernel, "ggml.mul_mat.output_size", mat.output_size);
+    // engine #2137: Q6_K in the packed rows (format 46) where prefill reads this weight packed elsewhere, so the fused
+    // kernel shares that copy instead of adding a stored one. Not for a weight a GET_ROWS also reads stored.
+    // b148 #181: the row64 policy for Q6_K, and Q4_K conv4 binds row64 even when the model policy is off.
     const bool q4_weight = mat.weight->type == GGML_TYPE_Q4_K;
     const bool q6_weight = mat.weight->type == GGML_TYPE_Q6_K;
-    const bool q6_row64 = context.row64_weight_policy && q6_weight &&
-                          dispatch_weight_layout_eligible(*mat.weight);
-    // Q4 conv4 already binds row64 even when the model policy is off.
-    set_compile_parameter(dispatch.kernel, "ggml.mul_mat.weight_format", q4_weight ? 44 : (q6_row64 ? 46 : 6));
+    const bool q6_row64  = context.row64_weight_policy && q6_weight && dispatch_weight_layout_eligible(*mat.weight);
+    bool q6_packed = q6_weight && q6k_packed_rows_weight_ok(*mat.weight, mat.input_size, mat.output_size) &&
+                     q6k_packed_rows_enabled(*mat.weight);
+    for (const GraphNode * consumer : context.graph.index().consumers(mat.weight->id)) {
+        if (consumer != nullptr && consumer->op == GGML_OP_GET_ROWS) {
+            q6_packed = false;
+        }
+    }
+    set_compile_parameter(dispatch.kernel, "ggml.mul_mat.weight_format",
+                          q4_weight ? 44 : ((q6_row64 || q6_packed) ? 46 : 6));
     dispatch.bindings.push_back(activation);
     if (q4_weight) {
         dispatch.bindings.push_back({mat.weight->id, 0, mat.weight->byte_count, kQ4KPackedK256Row64Layout,
                                      mat.weight->type, mat.input_size, mat.output_size, mat.weight->byte_count});
-    } else if (q6_row64) {
-        dispatch.bindings.push_back({mat.weight->id, 0, mat.weight->byte_count,
-                                     kQ6KPackedK256Row64ScaleRowLayout, mat.weight->type, mat.input_size,
-                                     mat.output_size, mat.weight->byte_count});
+    } else if (q6_packed || q6_row64) {
+        dispatch.bindings.push_back({mat.weight->id, 0, mat.weight->byte_count, kQ6KPackedK256Row64ScaleRowLayout,
+                                     mat.weight->type, mat.input_size, mat.output_size, mat.weight->byte_count});
     } else {
         dispatch.bindings.push_back({mat.weight->id, 0, mat.weight->byte_count});
     }
