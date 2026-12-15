@@ -2142,6 +2142,9 @@ static void run_routed_codebook_admission_checks() {
     // bindings: input, ids, gate, up, output) instead; GGML_HRX_KQUANT_MOE_DECODE=0 puts the WMMA pair back.
     const char * moe_env     = std::getenv("GGML_HRX_KQUANT_MOE_DECODE");
     const bool   moe_decode  = moe_env == nullptr || std::strcmp(moe_env, "0") != 0;
+    // DSV4-Flash (IQ2_XXS gate/up + Q2_K down, 82% of the 512-token prefill graph): the codebook formats IQ2_XXS /
+    // IQ2_XS are admitted opt-in, under GGML_HRX_KQUANT_MOE_DECODE=all, with the same five-binding fused kernel.
+    const bool   moe_all     = moe_env != nullptr && std::strcmp(moe_env, "all") == 0;
     const char * pair_kernel = moe_decode ? "kquant_moe_swiglu_decode" : iq3s_table ? "iq3s_table" : "pair_input";
     const size_t pair_bindings = moe_decode ? 5 : iq3s_table ? 6 : 7;
     auto find_pair = [pair_kernel](const ggml::hrx::DispatchMatch & match) -> const ggml::hrx::Dispatch * {
@@ -2159,8 +2162,8 @@ static void run_routed_codebook_admission_checks() {
         return match.dispatches.empty() ? std::string() : kernel_name_for_id(match.dispatches.back().kernel.kernel_id);
     };
 
-    const std::array<ggml_type, 3> unsupported = { GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS };
-    for (const ggml_type format : unsupported) {
+    const std::array<ggml_type, 3> codebook_formats = { GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS };
+    for (const ggml_type format : codebook_formats) {
         ggml_init_params params = {};
         params.mem_size = 8 * 1024 * 1024;
         params.no_alloc = true;
@@ -2177,7 +2180,7 @@ static void run_routed_codebook_admission_checks() {
         const ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
         REQUIRE(imported.valid());
         ggml::hrx::DispatchMatch match;
-        if (format == GGML_TYPE_IQ3_XXS) {
+        if (format == GGML_TYPE_IQ3_XXS || moe_all) {
             REQUIRE(match_root(imported.graph, routed.gate_output, pair_registry, match));
             const ggml::hrx::Dispatch * pair = find_pair(match);
             REQUIRE(pair != nullptr);
