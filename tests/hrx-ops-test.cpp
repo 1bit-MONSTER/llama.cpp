@@ -2197,6 +2197,57 @@ static void run_routed_codebook_admission_checks() {
         ggml_free(ctx);
     }
 
+    // DeepSeek-V4 (src/llama-graph.cpp ffn_moe_up_clamped / ffn_moe_gate_clamped): the routed gate and up are
+    // clamped before the SwiGLU. A clamped IQ2_XXS pair takes the fused one-token decode only under
+    // GGML_HRX_KQUANT_MOE_DECODE=all (the limit rides the kernel's gate_clamp / up_clamp configs); in the default
+    // mode the match is refused so the unfused mat_id -> clamp -> glu graph stays.
+    {
+        ggml_init_params params = {};
+        params.mem_size              = 8 * 1024 * 1024;
+        params.no_alloc              = true;
+        ggml_context * ctx           = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        const float limit = 7.0f;
+        ggml_tensor * logits        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kQwenRouterExpertCount, 1);
+        ggml_tensor * route_ids     = nullptr;
+        ggml_tensor * route_weights = build_qwen_router_top8_graph(ctx, logits, &route_ids);
+        REQUIRE(route_weights != nullptr);
+        REQUIRE(route_ids != nullptr);
+        ggml_tensor * input       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kQwenHiddenSize, 1, 1);
+        ggml_tensor * gate_weight = ggml_new_tensor_3d(ctx, GGML_TYPE_IQ2_XXS, kQwenHiddenSize, kQwenMoeIntermediate,
+                                                       kQwenRouterExpertCount);
+        ggml_tensor * up_weight   = ggml_new_tensor_3d(ctx, GGML_TYPE_IQ2_XXS, kQwenHiddenSize, kQwenMoeIntermediate,
+                                                       kQwenRouterExpertCount);
+        ggml_tensor * gate        = ggml_mul_mat_id(ctx, gate_weight, input, route_ids);
+        ggml_tensor * up          = ggml_mul_mat_id(ctx, up_weight, input, route_ids);
+        REQUIRE(gate != nullptr);
+        REQUIRE(up != nullptr);
+        ggml_tensor * gate_clamped = ggml_clamp(ctx, gate, -INFINITY, limit);
+        ggml_tensor * up_clamped   = ggml_clamp(ctx, up, -limit, limit);
+        REQUIRE(gate_clamped != nullptr);
+        REQUIRE(up_clamped != nullptr);
+        ggml_tensor * glu = ggml_swiglu_split(ctx, gate_clamped, up_clamped);
+        REQUIRE(glu != nullptr);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        REQUIRE(graph != nullptr);
+        ggml_build_forward_expand(graph, glu);
+        const ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchMatch clamped_match;
+        const bool clamped_matched = match_root(imported.graph, gate, pair_registry, clamped_match);
+        if (moe_all) {
+            REQUIRE(clamped_matched);
+            const ggml::hrx::Dispatch * pair = find_pair(clamped_match);
+            REQUIRE(pair != nullptr);
+            REQUIRE(pair->bindings.size() == pair_bindings);
+            REQUIRE(pair->kernel.compile_parameters.count("ggml.kquant_moe_swiglu_decode.gate_clamp") == 1);
+            REQUIRE(pair->kernel.compile_parameters.count("ggml.kquant_moe_swiglu_decode.up_clamp") == 1);
+        } else {
+            REQUIRE(!clamped_matched);
+        }
+        ggml_free(ctx);
+    }
+
     for (const bool iq3_is_gate : { false, true }) {
         ggml_init_params params = {};
         params.mem_size = 8 * 1024 * 1024;
