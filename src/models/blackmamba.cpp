@@ -76,10 +76,10 @@ void llama_model_blackmamba::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_blackmamba::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
-llama_model_blackmamba::graph::graph(const llama_model & model, const llm_graph_params & params) :
+llama_model_blackmamba::graph::graph(const llm_graph_params & params) :
     llm_build_mamba_base(params) {
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
     auto * rs_inp = build_rs_inp();
@@ -92,7 +92,7 @@ llama_model_blackmamba::graph::graph(const llama_model & model, const llm_graph_
         cb(cur, "attn_norm", il);
 
         if (hparams.n_ff(il) == 0) {
-            cur = build_mamba_layer(rs_inp, cur, model, ubatch, il);
+            cur = build_mamba_layer(rs_inp, cur, ubatch, il);
         } else {
             const int64_t n_expert = hparams.n_expert;
             // router: sigmoid(W x + b), top-1; the expert's output is scaled by its probability

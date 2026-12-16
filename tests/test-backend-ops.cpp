@@ -9692,32 +9692,6 @@ struct test_topk_moe : public test_case {
         return weights;
     }
 
-    void initialize_tensors(ggml_context * ctx) override {
-        // Base fill first, so every other tensor keeps the coverage it had.
-        test_case::initialize_tensors(ctx);
-        if (logits == nullptr) {
-            return;
-        }
-        // The ids comparison below asserts an *exact* index set, which with random logits can turn on a last bit: with 256
-        // experts over 6 routes the 6th and 7th values are within a few ULPs in ~0.1 % of cases (~33 % of full-suite runs),
-        // and the CPU and HRX paths compute those probabilities in different places, so the order - and the id - flips while
-        // the gathered weight moves by ~1e-7, inside this test's tolerance. That is the shape of the row that flaked at pin
-        // a3e8d42c9 (engine #1259). Space the logits instead: exactly representable values 2^-9 apart, shuffled per row, so
-        // adjacent probabilities differ by ~1e-3 and an id can only differ if a producer is genuinely wrong.
-        const int64_t n = logits->ne[0];
-        std::vector<float> data(ggml_nelements(logits));
-        std::vector<float> row(n);
-        for (int64_t i = 0; i < n; ++i) {
-            row[i] = (float) (i - n / 2) * (1.0f / 512.0f);
-        }
-        std::mt19937 rng(0x1259u + (unsigned) n);
-        for (int64_t r = 0; r < ggml_nrows(logits); ++r) {
-            std::shuffle(row.begin(), row.end(), rng);
-            std::copy(row.begin(), row.end(), data.begin() + r * n);
-        }
-        ggml_backend_tensor_set(logits, data.data(), 0, ggml_nbytes(logits));
-    }
-
     // Verify two outputs
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
 
@@ -10244,15 +10218,15 @@ struct test_moe_fused_gate_up : public test_case {
 // Dense gate/up + SwiGLU (MUL_MAT_VEC_FUSION) whose activations exceed the f16 range (engine #2293): the same fill as
 // test_mul_mat_large_activation on the shared input, so a fused gate/up kernel that narrows the activations (or a
 // per-block sum of them) to f16 is checked against the CPU. The input is the one F32 tensor of shape [k, m].
-struct test_mul_mat_vec_fusion_large_activation : public test_mul_mat_vec_fusion {
+struct test_mul_mat_vec_fusion_large_activation : public test_mul_mat_fusion {
     const float magnitude;
 
     std::string vars() override {
-        return test_mul_mat_vec_fusion::vars() + ",magnitude=" + var_to_str(magnitude);
+        return test_mul_mat_fusion::vars() + ",magnitude=" + var_to_str(magnitude);
     }
 
     test_mul_mat_vec_fusion_large_activation(ggml_type type, int64_t m, int64_t n, int64_t k, float magnitude)
-        : test_mul_mat_vec_fusion(type, GGML_GLU_OP_SWIGLU, m, n, k, false, 1, 1, false, false, true, false, {1, 1}),
+        : test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, m, n, k, false, 1, 1, false, false, true, false, {1, 1}),
           magnitude(magnitude) {}
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -16685,7 +16659,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // partitions of 32 routed rows, and 80 tokens is 25, the last one partial.
     for (ggml_type t : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS}) {
         for (int64_t tokens : {80, 512}) {
-            test_cases.emplace_back(new test_mul_mat_vec_fusion(t, GGML_GLU_OP_SWIGLU, tokens, 640, 2560,
+            test_cases.emplace_back(new test_mul_mat_fusion(t, GGML_GLU_OP_SWIGLU, tokens, 640, 2560,
                 true, 16, 10, true, false, true, false));
         }
     }
@@ -16695,16 +16669,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // file's real count (the expert offset reaches the far end of the weights); 16 experts with 8 routes covers a
     // second route count, and the 32 x 256 case the smallest block shape.
     for (int64_t n_mats : {16, 512}) {
-        test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_IQ3_XXS, GGML_GLU_OP_SWIGLU, 1, 640, 2560,
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_XXS, GGML_GLU_OP_SWIGLU, 1, 640, 2560,
             true, n_mats, n_mats == 16 ? 8 : 10, true, false, true, false));
     }
-    test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_IQ3_XXS, GGML_GLU_OP_SWIGLU, 1, 32, 256,
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ3_XXS, GGML_GLU_OP_SWIGLU, 1, 32, 256,
         true, 16, 8, true, false, true, false));
     // The other formats the routed decode reads (GGML_HRX_KQUANT_MOE_DECODE=all; the small 32 x 256 routed cases above
     // already cover Q8_0, Q1_0, Q2_0, Q4_K, MXFP4 and NVFP4 at one token): the same file-sized shape, so the expert
     // offset reaches the far end of the weights for each block size.
     for (ggml_type t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4}) {
-        test_cases.emplace_back(new test_mul_mat_vec_fusion(t, GGML_GLU_OP_SWIGLU, 1, 640, 2560,
+        test_cases.emplace_back(new test_mul_mat_fusion(t, GGML_GLU_OP_SWIGLU, 1, 640, 2560,
             true, 512, 10, true, false, true, false));
     }
 
@@ -16728,7 +16702,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // (UD-IQ3_XXS); down: IQ4_NL (both files) and Q5_0 (UD-IQ4_XS), 640 -> 2560 with one input row per route.
     for (ggml_type t : {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ2_S}) {
         for (int64_t tokens : {80, 512, 2048}) {
-            test_cases.emplace_back(new test_mul_mat_vec_fusion(t, GGML_GLU_OP_SWIGLU, tokens, 640, 2560,
+            test_cases.emplace_back(new test_mul_mat_fusion(t, GGML_GLU_OP_SWIGLU, tokens, 640, 2560,
                 true, 512, 10, true, false, true, false));
         }
     }
@@ -16739,7 +16713,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // one-token Q4_K/Q5_K gate/up + SwiGLU at the HRX HIP kernel sizes (output % 128 == 0)
-    for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) { for (int64_t n : {128, 384}) { for (int64_t k : {256, 1024, 2560}) { test_cases.emplace_back(new test_mul_mat_vec_fusion(t, GGML_GLU_OP_SWIGLU, 1, n, k, false, 1, 1, false, false, true, false, {1, 1})); } } }
+    for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) { for (int64_t n : {128, 384}) { for (int64_t k : {256, 1024, 2560}) { test_cases.emplace_back(new test_mul_mat_fusion(t, GGML_GLU_OP_SWIGLU, 1, n, k, false, 1, 1, false, false, true, false, {1, 1})); } } }
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
             true, 16, 8, b, false, true, false));

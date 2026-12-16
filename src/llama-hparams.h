@@ -250,10 +250,7 @@ struct llama_hparams {
 
     // kimi-k3
     uint32_t n_expert_latent      = 0;      // routed_expert_hidden_size (0 = experts run at n_embd)
-    // inkling2
-    uint32_t n_sconv_channels        = 0;     // > 0: one conv state of n_sconv_channels x (n_shortconv_l_cache - 1) per layer
-    float    expert_weights_norm_eps = 0.0f;  // > 0: weights / (sum + eps), else the sum is clamped
-    bool     expert_router_f32       = false; // compute the router logits in F32
+    // inkling2 (n_sconv_channels, expert_weights_norm_eps, expert_router_f32 are declared above with upstream's)
     uint32_t n_relative        = 0;
     uint32_t n_relative_extent = 0;
     uint32_t n_vocab_unpadded  = 0;

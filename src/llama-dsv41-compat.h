@@ -41,11 +41,10 @@ static inline bool dsv41_ubatch_i_is_embd(const llama_ubatch & ubatch, int i) {
 }
 
 // upstream ggml_prec_set_acc(): minimum accumulator precision the implementation may use.
-// Our ggml only carries the hint for MUL_MAT (op_params), where upstream's deprecated
-// ggml_mul_mat_set_prec() sets exactly the same flag.
+// Kept for MUL_MAT only, as before; ggml_mul_mat_set_prec() is gone, ggml_prec_set_acc() replaces it.
 static inline void dsv41_prec_acc(ggml_tensor * t, ggml_prec prec) {
     if (t != nullptr && t->op == GGML_OP_MUL_MAT) {
-        ggml_mul_mat_set_prec(t, prec);
+        ggml_prec_set_acc(t, prec);
     }
 }
 

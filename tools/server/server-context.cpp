@@ -2860,13 +2860,15 @@ private:
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
         }
 
-        auto & cur = slot.prompt.checkpoints.emplace_back();
+        auto cur = std::make_shared<common_prompt_checkpoint>();
 
-        cur.id_task = slot.task == nullptr ? -1 : slot.task->id;
-        cur.update_pos(n_tokens, 0, n_tokens - 1);
+        cur->id_task = slot.task == nullptr ? -1 : slot.task->id;
+        cur->update_pos(n_tokens, 0, n_tokens - 1);
 
         SLT_TRC(slot, "created in-place checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", no data)\n",
-                cur.pos_min, cur.pos_max, cur.n_tokens);
+                cur->pos_min, cur->pos_max, cur->n_tokens);
+
+        slot.prompt.checkpoints.push_back(std::move(cur));
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload

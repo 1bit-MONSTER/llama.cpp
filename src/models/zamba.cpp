@@ -108,7 +108,7 @@ void llama_model_zamba::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_zamba::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
 // Mamba-1 with per-head x_proj / dt_proj: as llm_build_mamba_base::build_mamba_layer, except
@@ -200,7 +200,7 @@ ggml_tensor * llama_model_zamba::graph::build_zamba_mamba(llm_graph_input_rs * i
     return ggml_reshape_2d(ctx0, cur, cur->ne[0], n_tok);
 }
 
-llama_model_zamba::graph::graph(const llama_model & model, const llm_graph_params & params) :
+llama_model_zamba::graph::graph(const llm_graph_params & params) :
     llm_build_mamba_base(params) {
     const int64_t n_embd_head = hparams.n_embd_head_k();
 
@@ -229,7 +229,7 @@ llama_model_zamba::graph::graph(const llama_model & model, const llm_graph_param
             cb(Kcur, "Kcur", il);
             cb(Vcur, "Vcur", il);
 
-            cur = build_attn(inp->get_attn(), layer.wo, NULL, NULL,
+            cur = build_attn(inp->get_attn(), layer.wo, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
             cb(cur, "attn_out", il);
 

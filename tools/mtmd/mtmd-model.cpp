@@ -239,6 +239,7 @@ struct mtmd_model_loader {
 
             // default warmup value
             hparams.warmup_image_size = hparams.image_size;
+            get_bool(KEY_DECODE_NON_CAUSAL, hparams.decode_non_causal, false);
 
             {
                 bool use_gelu = false;

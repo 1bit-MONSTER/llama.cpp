@@ -2056,7 +2056,7 @@ ggml_tensor * llm_graph_context::build_norm(
     // first. qwen4exp only: on qwen35 (Qwen3.5/3.8, Ternary-Bonsai) the copy broke the HRX
     // add-on's fused one-token gated-delta-net match (RMS_NORM of a view of its output) and
     // added 160+ copies per decoded token.
-    if (arch == LLM_ARCH_QWEN4EXP && (type == LLM_NORM || type == LLM_NORM_RMS)) {
+    if (model.arch == LLM_ARCH_QWEN4EXP && (type == LLM_NORM || type == LLM_NORM_RMS)) {
         const bool is_view = cur->op == GGML_OP_VIEW || cur->op == GGML_OP_RESHAPE ||
                              cur->op == GGML_OP_PERMUTE || cur->op == GGML_OP_TRANSPOSE;
         if (is_view || !ggml_is_contiguous(cur)) {
@@ -4416,7 +4416,7 @@ ggml_tensor * llm_graph_context::build_rs(
     // "state_predelta" may observe the written state on backends that run the copy before calling it).
     // Host-side cell changes (src0, seq_id, rs_idx) happen between ubatches; s_copy_identity is re-evaluated for each
     // ubatch's context here and in can_reuse, so a reused graph never carries a stale identity.
-    const bool delta_net_arch = arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN3NEXT;
+    const bool delta_net_arch = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN3NEXT;
     if (delta_net_arch && inp->s_copy_identity && !get_state_rows && ubatch.n_seq_tokens == 1) {
         ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
         return ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], kv_state->get_head()*states->nb[1]);

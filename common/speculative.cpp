@@ -1079,6 +1079,7 @@ protected:
         auto * ctx_dft = this->params.ctx_dft;
 
         const llama_model * model_dft = llama_get_model(ctx_dft);
+        const llama_model * model_tgt = llama_get_model(ctx_tgt);
 
         const int32_t n_draft_max = opt.n_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {

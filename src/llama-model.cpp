@@ -3973,8 +3973,6 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_STARCODER:
-        case LLM_ARCH_INKLING2:
-        case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_KOKORO:
             return LLAMA_ROPE_TYPE_NONE;
 
