@@ -11812,7 +11812,7 @@ func.def inline @ggml_dequant_f16_vector4(%iq4nl_table: vector<16xi8>, %iq3s_gri
 }
 
 // Centralizes row-format decoding for F32 row-gather outputs.
-func.def inline @ggml_dequant_f32_vector4(%iq4nl_table: vector<16xi8>, %iq3s_grid_low0: vector<32xf32>, %iq3s_grid_low1: vector<32xf32>, %iq3s_grid_low2: vector<32xf32>, %iq3s_grid_low3: vector<32xf32>, %iq3s_grid_low4: vector<32xf32>, %iq3s_grid_low5: vector<32xf32>, %iq3s_grid_low6: vector<32xf32>, %iq3s_grid_low7: vector<32xf32>, %iq3s_grid_low8: vector<32xf32>, %iq3s_grid_low9: vector<32xf32>, %iq3s_grid_low10: vector<32xf32>, %iq3s_grid_low11: vector<32xf32>, %iq3s_grid_low12: vector<32xf32>, %iq3s_grid_low13: vector<32xf32>, %iq3s_grid_low14: vector<32xf32>, %iq3s_grid_low15: vector<32xf32>, %iq3s_grid_high0: vector<32xf32>, %iq3s_grid_high1: vector<32xf32>, %iq3s_grid_high2: vector<32xf32>, %iq3s_grid_high3: vector<32xf32>, %iq3s_grid_high4: vector<32xf32>, %iq3s_grid_high5: vector<32xf32>, %iq3s_grid_high6: vector<32xf32>, %iq3s_grid_high7: vector<32xf32>, %iq3s_grid_high8: vector<32xf32>, %iq3s_grid_high9: vector<32xf32>, %iq3s_grid_high10: vector<32xf32>, %iq3s_grid_high11: vector<32xf32>, %iq3s_grid_high12: vector<32xf32>, %iq3s_grid_high13: vector<32xf32>, %iq3s_grid_high14: vector<32xf32>, %iq3s_grid_high15: vector<32xf32>, %weight_format: index, %weight: buffer, %row_byte_base: offset, %input_size: index, %quant_block: index, %quant_group: index, %packet: index, %k: index) -> (vector<4xf32>) {
+func.def inline @ggml_dequant_f32_vector4(%iq4nl_table: vector<16xi8>, %iq3s_grid_low0: vector<32xf32>, %iq3s_grid_low1: vector<32xf32>, %iq3s_grid_low2: vector<32xf32>, %iq3s_grid_low3: vector<32xf32>, %iq3s_grid_low4: vector<32xf32>, %iq3s_grid_low5: vector<32xf32>, %iq3s_grid_low6: vector<32xf32>, %iq3s_grid_low7: vector<32xf32>, %iq3s_grid_low8: vector<32xf32>, %iq3s_grid_low9: vector<32xf32>, %iq3s_grid_low10: vector<32xf32>, %iq3s_grid_low11: vector<32xf32>, %iq3s_grid_low12: vector<32xf32>, %iq3s_grid_low13: vector<32xf32>, %iq3s_grid_low14: vector<32xf32>, %iq3s_grid_low15: vector<32xf32>, %iq3s_grid_high0: vector<32xf32>, %iq3s_grid_high1: vector<32xf32>, %iq3s_grid_high2: vector<32xf32>, %iq3s_grid_high3: vector<32xf32>, %iq3s_grid_high4: vector<32xf32>, %iq3s_grid_high5: vector<32xf32>, %iq3s_grid_high6: vector<32xf32>, %iq3s_grid_high7: vector<32xf32>, %iq3s_grid_high8: vector<32xf32>, %iq3s_grid_high9: vector<32xf32>, %iq3s_grid_high10: vector<32xf32>, %iq3s_grid_high11: vector<32xf32>, %iq3s_grid_high12: vector<32xf32>, %iq3s_grid_high13: vector<32xf32>, %iq3s_grid_high14: vector<32xf32>, %iq3s_grid_high15: vector<32xf32>, %weight_format: index, %weight: buffer, %row_byte_base: offset, %row: index, %input_size: index, %quant_block: index, %quant_group: index, %packet: index, %k: index) -> (vector<4xf32>) {
   %q1_0_format = index.constant 10 : index
   %c3 = index.constant 11 : index
   %c4 = index.constant 4 : index
@@ -11847,9 +11847,15 @@ func.def inline @ggml_dequant_f32_vector4(%iq4nl_table: vector<16xi8>, %iq3s_gri
   %is_iq1_m = index.cmp eq, %weight_format, %iq1_m_format : index
   %is_q2 = index.cmp eq, %weight_format, %q2_format : index
   %is_q3 = index.cmp eq, %weight_format, %c3 : index
-  %is_q4 = index.cmp eq, %weight_format, %c4 : index
+  %q4_row64_format = index.constant 44 : index
+  %q6_row64_format = index.constant 46 : index
+  %is_q4_native = index.cmp eq, %weight_format, %c4 : index
+  %is_q4_row64 = index.cmp eq, %weight_format, %q4_row64_format : index
+  %is_q4 = scalar.ori %is_q4_native, %is_q4_row64 : i1
   %is_q5 = index.cmp eq, %weight_format, %c5 : index
-  %is_q6 = index.cmp eq, %weight_format, %c6 : index
+  %is_q6_native = index.cmp eq, %weight_format, %c6 : index
+  %is_q6_row64 = index.cmp eq, %weight_format, %q6_row64_format : index
+  %is_q6 = scalar.ori %is_q6_native, %is_q6_row64 : i1
   %is_q4_0 = index.cmp eq, %weight_format, %q4_0_format : index
   %is_q4_1 = index.cmp eq, %weight_format, %q4_1_format : index
   %is_q5_0 = index.cmp eq, %weight_format, %q5_0_format : index
@@ -11922,14 +11928,26 @@ func.def inline @ggml_dequant_f32_vector4(%iq4nl_table: vector<16xi8>, %iq3s_gri
     scf.yield %zero : vector<4xf32>
   }
   %q4_values = scf.if %is_q4 -> (vector<4xf32>) {
-    %values = func.call @ggml_q4k_f32_vector4(%weight, %row_byte_base, %quant_block, %quant_group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf32>)
-    scf.yield %values : vector<4xf32>
+    %values_q4 = scf.if %is_q4_row64 -> (vector<4xf32>) {
+      %row64_q4 = func.call @ggml_q4k_native_row64_f32_vector4(%weight, %row, %input_size, %quant_block, %quant_group, %packet) : (buffer, index, index, index, index, index) -> (vector<4xf32>)
+      scf.yield %row64_q4 : vector<4xf32>
+    } else {
+      %native_q4 = func.call @ggml_q4k_f32_vector4(%weight, %row_byte_base, %quant_block, %quant_group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+      scf.yield %native_q4 : vector<4xf32>
+    }
+    scf.yield %values_q4 : vector<4xf32>
   } else {
     scf.yield %zero : vector<4xf32>
   }
   %q6_values = scf.if %is_q6 -> (vector<4xf32>) {
-    %values = func.call @ggml_q6k_f32_vector4(%weight, %row_byte_base, %quant_block, %quant_group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf32>)
-    scf.yield %values : vector<4xf32>
+    %values_q6 = scf.if %is_q6_row64 -> (vector<4xf32>) {
+      %row64_q6 = func.call @ggml_q6k_native_row64_f32_vector4(%weight, %row, %input_size, %quant_block, %quant_group, %packet) : (buffer, index, index, index, index, index) -> (vector<4xf32>)
+      scf.yield %row64_q6 : vector<4xf32>
+    } else {
+      %native_q6 = func.call @ggml_q6k_f32_vector4(%weight, %row_byte_base, %quant_block, %quant_group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+      scf.yield %native_q6 : vector<4xf32>
+    }
+    scf.yield %values_q6 : vector<4xf32>
   } else {
     scf.yield %zero : vector<4xf32>
   }
