@@ -700,6 +700,12 @@ target_link_libraries(test-rocmfp4 PRIVATE ggml m)
 add_test(NAME test-rocmfp4 COMMAND test-rocmfp4)
 # loader-level: --dequant-rocmfp4 f16 must reach the constructor (its refusal runs there) and must turn
 # mmap off for a converted tensor. Flag on/off x mmap on/off.
+# a CIRU K=2560 tensor still written as type 43 is refused by name, upstream's FP8 (the new 43) is not
+add_executable(test-ciru-old43 test-ciru-old43.cpp)
+target_include_directories(test-ciru-old43 PRIVATE ../include ../src ../ggml/include ../ggml/src)
+target_link_libraries(test-ciru-old43 PRIVATE llama ggml)
+add_test(NAME test-ciru-old43 COMMAND test-ciru-old43)
+
 add_executable(test-rocmfp4-load test-rocmfp4-load.cpp)
 target_include_directories(test-rocmfp4-load PRIVATE ../include ../src ../ggml/include ../ggml/src)
 target_link_libraries(test-rocmfp4-load PRIVATE llama ggml)

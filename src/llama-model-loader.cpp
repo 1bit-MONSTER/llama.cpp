@@ -1,5 +1,7 @@
 #include "llama-model-loader.h"
 
+#include "llama-ciru-old43.h"
+
 #include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -597,6 +599,7 @@ llama_model_loader::llama_model_loader(
             // ROCmFP4/ROCmFPX tensors have a CPU reference dequant but no vec_dot, so a model that carries
             // them cannot be computed anywhere yet. Refuse it here with a name, not later with a placement
             // error or a NULL vec_dot (engine#3851).
+            llama_ciru_refuse_old43(ctx, cur);
             if (cur->type == GGML_TYPE_C1_G16_K2048 || cur->type == GGML_TYPE_C1_G16_K512) {
                 throw std::runtime_error(format(
                         "tensor '%s' is a C1_G16 tensor (ggml type %d): it decodes only with its c1_rows and "
@@ -816,6 +819,7 @@ llama_model_loader::llama_model_loader(
             // ROCmFP4/ROCmFPX tensors have a CPU reference dequant but no vec_dot, so a model that carries
             // them cannot be computed anywhere yet. Refuse it here with a name, not later with a placement
             // error or a NULL vec_dot (engine#3851).
+            llama_ciru_refuse_old43(ctx, cur);
             if (cur->type == GGML_TYPE_C1_G16_K2048 || cur->type == GGML_TYPE_C1_G16_K512) {
                 throw std::runtime_error(format(
                         "tensor '%s' is a C1_G16 tensor (ggml type %d): it decodes only with its c1_rows and "
