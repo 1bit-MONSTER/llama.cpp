@@ -4,6 +4,7 @@
 #include "ggml-impl.h"
 #include "ggml.h"
 #include "graph/graph-matcher.h"
+#include "graph/op-params.h"
 #include "dispatch_registration/immutable-program-resource.h"
 #include "iq-codebook-resource.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -22,6 +24,13 @@ namespace {
 
 // AMD's tiled/skinny pair-input SWIGLU refs: their registrations below name them, and the merge kept the uses
 // while dropping the declarations from this file's header block.
+static std::string gated_f32_config(float value) {
+    std::ostringstream out;
+    out.precision(9);
+    out << value;
+    return out.str();
+}
+
 static constexpr KernelCatalogRef kMulMatIdTiledSwiGLUF32F32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_id_tiled_pair_input_f32_swiglu_publish_f32");
 static constexpr KernelCatalogRef kMulMatIdSkinnySwiGLUF32F32Kernel =
@@ -97,6 +106,14 @@ static KQuantMoeDecodeMode kquant_moe_decode_mode() {
 static bool kquant_moe_decode_format(CommonMulMatWeightFormat format) {
     switch (format) {
         case CommonMulMatWeightFormat::IQ3_XXS:
+        // engine#4044 / DSV4-Flash: the routed gate/up pair is IQ2_XXS x86 and down is Q2_K x43 in
+        // DeepSeek-V4-Flash-IQ2XXS-w2Q2K (measured 12-15: mul_mat_id = 82% of the 512-token prefill graph, 17% of a
+        // decode token). The corpus kquant_decode_f32.loom has these formats' lane functions and codebook staging
+        // (IQ2_XXS 24 / IQ2_XS 25 at :3408-3537, :6129), so the fused kernel can take them; opt-in via
+        // GGML_HRX_KQUANT_MOE_DECODE=all until the A/B on that file lands.
+        case CommonMulMatWeightFormat::IQ2_XXS:
+        case CommonMulMatWeightFormat::IQ2_XS:
+        case CommonMulMatWeightFormat::Q2K:
         case CommonMulMatWeightFormat::IQ4_XS:
         case CommonMulMatWeightFormat::Q4K:
         case CommonMulMatWeightFormat::Q5K:
@@ -134,6 +151,11 @@ struct MulMatIdSwiGLUMatch {
     int64_t                     expert_count       = 0;
     CommonMulMatWeightFormat    gate_format        = CommonMulMatWeightFormat::Q4K;
     CommonMulMatWeightFormat    up_format          = CommonMulMatWeightFormat::Q4K;
+    // DeepSeek-V4 clamps gate/up before the SwiGLU (swiglu_clamp_exp); the two CLAMP nodes are absorbed into the
+    // one-token kquant decode, which applies the same limit (gate <= L, |up| <= L). Null / 0 for every other MoE.
+    const GraphNode *           gate_clamp_node    = nullptr;
+    const GraphNode *           up_clamp_node      = nullptr;
+    float                       swiglu_clamp       = 0.0f;
 
     bool matched() const {
         return input != nullptr && route_ids != nullptr && gate_weight != nullptr && up_weight != nullptr &&
@@ -149,13 +171,50 @@ static MulMatIdSwiGLUMatch match_mul_mat_id_swiglu(const DispatchMatchContext & 
         return match;
     }
 
+    // One CLAMP node may sit between a MUL_MAT_ID output and the GLU (DeepSeek-V4's swiglu_clamp_exp: the gate is
+    // clamped to [-inf, L] and the up to [-L, L] before ggml_swiglu_split, src/llama-graph.cpp ffn_moe_gate_clamped /
+    // ffn_moe_up_clamped). It is absorbed below, so the fused one-token decode applies the limit itself.
+    auto clamp_node_between = [&context](const GraphNode * node, ValueId producer_output, const GraphNode *& clamp_out,
+                                         float & lo, float & hi) -> bool {
+        clamp_out = nullptr;
+        if (node == nullptr || node->op != GGML_OP_CLAMP) {
+            return true;
+        }
+        const ClampParams * params = node->inputs.size() == 1 && node->inputs[0] == producer_output
+                                         ? op_params_as<ClampParams>(node->params)
+                                         : nullptr;
+        size_t node_index = 0;
+        if (params == nullptr || !context.graph.index().node_index(node, node_index) ||
+            node_index >= context.covered_nodes.size() || context.covered_nodes[node_index]) {
+            return false;
+        }
+        lo        = params->min;
+        hi        = params->max;
+        clamp_out = node;
+        return true;
+    };
+
     const std::vector<const GraphNode *> & root_consumers = context.graph.index().consumers(context.root_node->output);
-    if (root_consumers.size() != 1 || root_consumers.front() == nullptr || root_consumers.front()->op != GGML_OP_GLU) {
+    if (root_consumers.size() != 1 || root_consumers.front() == nullptr) {
         return {};
     }
 
+    const GraphNode * root_clamp = nullptr;
+    float             root_clamp_lo = 0.0f;
+    float             root_clamp_hi = 0.0f;
+    if (!clamp_node_between(root_consumers.front(), context.root_node->output, root_clamp, root_clamp_lo, root_clamp_hi)) {
+        return {};
+    }
     const GraphNode * glu_node = root_consumers.front();
-    if (glu_node->inputs.size() != 2 || !common_mul_mat_id_is_swiglu_params(glu_node->params)) {
+    if (root_clamp != nullptr) {
+        const std::vector<const GraphNode *> & clamp_consumers = context.graph.index().consumers(root_clamp->output);
+        if (clamp_consumers.size() != 1 || clamp_consumers.front() == nullptr) {
+            return {};
+        }
+        glu_node = clamp_consumers.front();
+    }
+    if (glu_node->op != GGML_OP_GLU || glu_node->inputs.size() != 2 ||
+        !common_mul_mat_id_is_swiglu_params(glu_node->params)) {
         return {};
     }
 
@@ -165,14 +224,34 @@ static MulMatIdSwiGLUMatch match_mul_mat_id_swiglu(const DispatchMatchContext & 
         return {};
     }
 
-    const bool root_is_gate = glu_node->inputs[0] == context.root_node->output;
-    const bool root_is_up   = glu_node->inputs[1] == context.root_node->output;
+    const ValueId    root_glu_input = root_clamp != nullptr ? root_clamp->output : context.root_node->output;
+    const bool       root_is_gate   = glu_node->inputs[0] == root_glu_input;
+    const bool       root_is_up     = glu_node->inputs[1] == root_glu_input;
     if (!root_is_gate && !root_is_up) {
         return {};
     }
 
     const ValueId     peer_output_id = root_is_gate ? glu_node->inputs[1] : glu_node->inputs[0];
-    const GraphNode * peer_node      = context.graph.index().producer(peer_output_id);
+    const GraphNode * peer_top       = context.graph.index().producer(peer_output_id);
+    if (peer_top == nullptr) {
+        return {};
+    }
+    const GraphNode * peer_clamp    = nullptr;
+    float             peer_clamp_lo = 0.0f;
+    float             peer_clamp_hi = 0.0f;
+    const GraphNode * peer_node     = peer_top;
+    if (peer_top->op == GGML_OP_CLAMP) {
+        if (peer_top->inputs.size() != 1) {
+            return {};
+        }
+        const ValueId     peer_clamp_input = peer_top->inputs[0];
+        const GraphNode * peer_producer   = context.graph.index().producer(peer_clamp_input);
+        if (peer_producer == nullptr ||
+            !clamp_node_between(peer_top, peer_clamp_input, peer_clamp, peer_clamp_lo, peer_clamp_hi)) {
+            return {};
+        }
+        peer_node = peer_producer;
+    }
     if (peer_node == nullptr || peer_node == context.root_node || peer_node->op != GGML_OP_MUL_MAT_ID) {
         return {};
     }
@@ -183,9 +262,15 @@ static MulMatIdSwiGLUMatch match_mul_mat_id_swiglu(const DispatchMatchContext & 
         return {};
     }
 
-    const std::vector<const GraphNode *> & peer_consumers = context.graph.index().consumers(peer_output_id);
-    if (peer_consumers.size() != 1 || peer_consumers.front() != glu_node) {
+    const std::vector<const GraphNode *> & peer_consumers = context.graph.index().consumers(peer_node->output);
+    if (peer_consumers.size() != 1 || peer_consumers.front() != (peer_clamp != nullptr ? peer_clamp : glu_node)) {
         return {};
+    }
+    if (peer_clamp != nullptr) {
+        const std::vector<const GraphNode *> & peer_clamp_consumers = context.graph.index().consumers(peer_clamp->output);
+        if (peer_clamp_consumers.size() != 1 || peer_clamp_consumers.front() != glu_node) {
+            return {};
+        }
     }
 
     const CommonMulMatIdMatch peer = common_match_mul_mat_id_any_format(context.graph, peer_node, context.plan);
@@ -224,6 +309,20 @@ static MulMatIdSwiGLUMatch match_mul_mat_id_swiglu(const DispatchMatchContext & 
     match.expert_count       = root.expert_count;
     match.gate_format        = root_is_gate ? root.weight_format : peer.weight_format;
     match.up_format          = root_is_gate ? peer.weight_format : root.weight_format;
+    // The fused kernel implements the DeepSeek-V4 pair only: gate clamped to [-inf, L] and up to [-L, L], same L > 0.
+    if (root_clamp != nullptr || peer_clamp != nullptr) {
+        const float gate_lo = root_is_gate ? root_clamp_lo : peer_clamp_lo;
+        const float gate_hi = root_is_gate ? root_clamp_hi : peer_clamp_hi;
+        const float up_lo   = root_is_gate ? peer_clamp_lo : root_clamp_lo;
+        const float up_hi   = root_is_gate ? peer_clamp_hi : root_clamp_hi;
+        if (root_clamp == nullptr || peer_clamp == nullptr || !(up_hi > 0.0f) || gate_lo > -1.0e30f ||
+            gate_hi != up_hi || up_lo != -up_hi) {
+            return {};
+        }
+        match.gate_clamp_node = root_is_gate ? root_clamp : peer_clamp;
+        match.up_clamp_node   = root_is_gate ? peer_clamp : root_clamp;
+        match.swiglu_clamp    = up_hi;
+    }
     return match;
 }
 
@@ -301,7 +400,17 @@ static bool append_kquant_moe_decode(const DispatchMatchContext & context, const
     dispatch.bindings.push_back({ match.gate_weight->id, 0, match.gate_weight->byte_count });
     dispatch.bindings.push_back({ match.up_weight->id, 0, match.up_weight->byte_count });
     dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
+    dispatch.kernel.compile_parameters.emplace("ggml.kquant_moe_swiglu_decode.gate_clamp",
+                                               gated_f32_config(match.swiglu_clamp));
+    dispatch.kernel.compile_parameters.emplace("ggml.kquant_moe_swiglu_decode.up_clamp",
+                                               gated_f32_config(match.swiglu_clamp));
     std::vector<const GraphNode *> nodes = { match.gate_node, match.up_node, match.glu_node };
+    if (match.gate_clamp_node != nullptr) {
+        nodes.push_back(match.gate_clamp_node);
+    }
+    if (match.up_clamp_node != nullptr) {
+        nodes.push_back(match.up_clamp_node);
+    }
     nodes.insert(nodes.end(), extra_nodes.begin(), extra_nodes.end());
     for (const GraphNode * node : nodes) {
         if (!append_covered_node_index_once(context.graph, context.covered_nodes, node, dispatch_match.covered_nodes)) {
@@ -320,16 +429,30 @@ static bool match_mul_mat_id_swiglu_dispatch(const DispatchMatchContext & contex
     if (!match.matched()) {
         return false;
     }
-    const bool gate_format_unsupported = requires_unsupported_routed_codebook(match.gate_format);
-    const bool up_format_unsupported   = requires_unsupported_routed_codebook(match.up_format);
-    const bool unsupported_format      = gate_format_unsupported || up_format_unsupported;
-    if (unsupported_format) {
+    // The routed pair WMMA kernels have no codebook lane for IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS, so those formats stay refused
+    // for that path (the default). The one-token kquant decode does take IQ2_XXS/IQ2_XS, and only under
+    // GGML_HRX_KQUANT_MOE_DECODE=all (kquant_moe_decode_selected is false in the default IQ3_XXS mode) - so default
+    // behaviour is unchanged for every format.
+    const bool codebook_refused = requires_unsupported_routed_codebook(match.gate_format) ||
+                                  requires_unsupported_routed_codebook(match.up_format);
+    const bool kquant_selected  = kquant_moe_decode_selected(match);
+    if (codebook_refused && !kquant_selected) {
         return false;
     }
 
-    // A refused append (it clears what it added) falls through to the WMMA kernel instead of dropping the pair.
-    if (kquant_moe_decode_selected(match) && append_kquant_moe_decode(context, match, dispatch_match, match.output_size, 0)) {
+    // A refused append (it clears what it added) falls through to the WMMA kernel for formats the pair kernels serve.
+    if (kquant_selected && append_kquant_moe_decode(context, match, dispatch_match, match.output_size, 0)) {
         return true;
+    }
+    if (codebook_refused) {
+        // selected but the append was refused (shape / contiguity): never fall through to a WMMA pair without a codebook lane
+        return false;
+    }
+    // The clamp nodes exist only in this match because the fused one-token decode would absorb them; the WMMA pair
+    // kernels have no clamp, so a clamped match that did not take the kquant decode (prefill / multi-token) is left
+    // to the unfused graph (mat_id -> clamp -> glu) rather than dropping the clamp.
+    if (match.gate_clamp_node != nullptr || match.up_clamp_node != nullptr) {
+        return false;
     }
 
     const CommonMulMatIdMatch   routed = routing_match_for_swiglu(match);
