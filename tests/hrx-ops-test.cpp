@@ -2212,7 +2212,8 @@ static void run_routed_codebook_admission_checks() {
         const ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
         REQUIRE(imported.valid());
         ggml::hrx::DispatchMatch match;
-        if (format == GGML_TYPE_IQ3_XXS || moe_all) {
+        // default mode: IQ3_XXS (engine#679) and IQ2_XXS (measured on DeepSeek-V4-Flash, +36.6% decode); IQ2_XS under =all
+        if (format == GGML_TYPE_IQ3_XXS || format == GGML_TYPE_IQ2_XXS || moe_all) {
             REQUIRE(match_root(imported.graph, routed.gate_output, pair_registry, match));
             const ggml::hrx::Dispatch * pair = find_pair(match);
             REQUIRE(pair != nullptr);
