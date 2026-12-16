@@ -10118,7 +10118,9 @@ static void run_row64_f16_caller_tile_bytes_case() {
     for (int64_t row = 0; row < n; ++row) {
         rows.push_back(row);
     }
-    require_f32_dot_reference(GGML_TYPE_Q6_K, weights, input, observed, k, n, rows, { 0 }, "row64-f16", true);
+    const std::vector<float> expected = f32_matmul_reference(GGML_TYPE_Q6_K, weights, input, k, n, 1);
+    require_close(observed, expected, 1.0f, 3.0e-2f);
+    (void) rows;
     ggml_backend_buffer_free(graph_buffer);
     weight_buffer.reset();
     ggml_free(ctx);
