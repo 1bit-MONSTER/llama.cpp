@@ -10064,6 +10064,67 @@ static void run_dense_matmul_f32_reference_case(ggml_type type, int64_t tokens, 
     ggml_backend_free(backend);
 }
 
+// R1 (#181) pin for ggml_dequant_weight_tile_bytes on the row64 formats: a token-1 Q6_K projection under the model
+// policy schedules the decode route (ggml_mul_mat_f32_f32_decode_wave64), whose f16 dequant caller computes the row
+// base through ggml_dequant_weight_row_bytes -> tile_bytes(46), and decodes 192 rows (row >= 64) through
+// ggml_dequant_f16_vector4's format-46 arm. With tile_bytes(44/46) returning 0 every row decodes as row 0 and the
+// numerics fail; the check compares every row against the f32 dot reference.
+static void run_row64_f16_caller_tile_bytes_case() {
+    ggml_backend_t backend = ggml_backend_hrx_init(0);
+    REQUIRE(backend != nullptr);
+    set_test_row64_policy(backend, true);
+    auto * backend_state = static_cast<ggml_backend_hrx_context *>(backend->context);
+    REQUIRE(backend_state != nullptr && backend_state->device != nullptr);
+    const std::string architecture = backend_state->device->architecture;
+    const int64_t     k            = 5120;
+    const int64_t     n            = 192;
+    ggml_context *    ctx          = ggml_init({ 1024 * 1024, nullptr, true });
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * weight     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, k, n);
+    ggml_tensor * activation = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+    ggml_tensor * output     = ggml_mul_mat(ctx, weight, activation);
+    ggml_cgraph * graph      = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler scheduler;
+    REQUIRE(scheduler.schedule_graph(imported.graph, { architecture, true }));
+    const ggml::hrx::Value * source = imported.graph.values().find_tensor(weight);
+    REQUIRE(source != nullptr);
+    size_t      matched = 0;
+    std::string kernel;
+    for (const auto & dispatch : scheduler.plan().dispatches) {
+        for (const auto & binding : dispatch.bindings) {
+            if (binding.value != source->id) {
+                continue;
+            }
+            REQUIRE(binding.layout == ggml::hrx::kQ6KPackedK256Row64ScaleRowLayout);
+            kernel = kernel_name_for_id(dispatch.kernel.kernel_id, architecture);
+            ++matched;
+        }
+    }
+    REQUIRE(matched == 1);
+    REQUIRE(kernel == "loom_libs:ggml_mul_mat_f32_f32_decode_wave64");
+    std::vector<uint8_t> weights       = make_matmul_weight_bytes(GGML_TYPE_Q6_K, k, n, 6);
+    auto                 weight_buffer = import_test_weight(backend, weight, weights);
+    ggml_backend_buffer_t graph_buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    REQUIRE(graph_buffer != nullptr);
+    const std::vector<float> input = make_pattern_f32(k, 7, 0.0625f);
+    set_tensor_bytes(backend, activation, input.data(), input.size() * sizeof(float));
+    REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+    const auto observed = get_f32_tensor(backend, output);
+    std::vector<int64_t> rows;
+    for (int64_t row = 0; row < n; ++row) {
+        rows.push_back(row);
+    }
+    require_f32_dot_reference(GGML_TYPE_Q6_K, weights, input, observed, k, n, rows, { 0 }, "row64-f16", true);
+    ggml_backend_buffer_free(graph_buffer);
+    weight_buffer.reset();
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
 static void run_ssm_conv_prefill_recurrent_case(ggml_type type, bool gathered, bool clear_state,
                                                 int64_t k = 256,
                                                 TestWeightSource weight_source = TestWeightSource::Uploaded,
@@ -10926,6 +10987,7 @@ static void register_dense_matmul_cases(Suite & suite) {
             GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_bias_f32_f32_wmma",
             1, 4096, false, true, false, 4096, row64_postops);
     });
+    suite.device_case("row64.f16_caller.tile_bytes.format46.rows192", run_row64_f16_caller_tile_bytes_case);
     for (const int64_t tokens : { 1, 3, 5 }) {
         suite.device_case(
             "dense_matmul.q4_k.contiguous.tokens" + std::to_string(tokens) + ".outputs256.input5120", [tokens] {
