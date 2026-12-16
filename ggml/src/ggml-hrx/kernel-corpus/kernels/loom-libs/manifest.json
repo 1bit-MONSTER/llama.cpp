@@ -15387,8 +15387,49 @@
    "compile_dependencies": [
     "motifs/elementwise/binary_apply.loom"
    ]
+  },
+  {
+   "name": "ggml_add_f16",
+   "family": "loom_libs",
+   "symbol": "ggml_add_f16",
+   "source": "ops/binary_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "lhs",
+    "rhs",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/binary_f32.loom"
+    ],
+    "library_sources": [
+     "motifs/elementwise/binary_apply.loom"
+    ]
+   },
+   "compile_dependencies": [
+    "motifs/elementwise/binary_apply.loom"
+   ]
   }
- 
+
  ],
  "link_modules": [
   {
