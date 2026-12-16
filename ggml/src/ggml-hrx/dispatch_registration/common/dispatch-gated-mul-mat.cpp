@@ -762,10 +762,27 @@ static bool match_mul_mat_swiglu_dispatch(const DispatchMatchContext & context, 
         }
         return format;
     };
+    // R1 (#181, b148 3939e6be4): row64 format under the model policy for direct, aligned Q4_K/Q6_K weights.
+    const auto row64_format = [&](const Value & weight, CommonMulMatWeightFormat format) {
+        const bool supported = format == CommonMulMatWeightFormat::Q4K ||
+                               format == CommonMulMatWeightFormat::Q6K;
+        const bool use_row64 = context.row64_weight_policy && weight.alias_source.value < 0 &&
+                               match.input_size % 256 == 0 && match.output_size % 64 == 0 && supported &&
+                               dispatch_weight_layout_eligible(weight);
+        if (!use_row64) {
+            return format;
+        }
+        return format == CommonMulMatWeightFormat::Q4K ? CommonMulMatWeightFormat::Q4KRow64
+                                                        : CommonMulMatWeightFormat::Q6KRow64;
+    };
+    const CommonMulMatWeightFormat gate_effective =
+        row64_format(*match.gate_weight, match.gate_format);
+    const CommonMulMatWeightFormat up_effective =
+        row64_format(*match.up_weight, match.up_format);
     const CommonMulMatWeightFormat gate_bound =
-        pack_q4 ? CommonMulMatWeightFormat::Q4KRow64 : tail_format(*match.gate_weight, match.gate_format);
+        pack_q4 ? CommonMulMatWeightFormat::Q4KRow64 : tail_format(*match.gate_weight, gate_effective);
     const CommonMulMatWeightFormat up_bound =
-        pack_q4 ? CommonMulMatWeightFormat::Q4KRow64 : tail_format(*match.up_weight, match.up_format);
+        pack_q4 ? CommonMulMatWeightFormat::Q4KRow64 : tail_format(*match.up_weight, up_effective);
     dispatch.kernel = make_kernel_specialization(publish_q8 ? kMulMatSwiGLUQ4Q8OutputKernel :
         use_q8 ? kMulMatSwiGLUQ4Q8LowTokenDotKernel :
         (use_direct_dot ? kMulMatSwiGLUF32F32LowTokenDotKernel : kMulMatSwiGLUF32F32WmmaKernel));
