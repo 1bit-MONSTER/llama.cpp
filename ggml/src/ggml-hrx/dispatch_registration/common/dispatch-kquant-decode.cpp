@@ -261,6 +261,14 @@ bool match_kquant_swiglu_decode(const DispatchMatchContext & context, DispatchMa
         few_token_batch_reads_packed(graph, root)) {
         return false;
     }
+    // R1 (#181) row64 model policy: same decline as the plain decode route so gate/up stay in one layout.
+    const bool row64_policy_format = root.weight_format == CommonMulMatWeightFormat::Q4K ||
+                                     root.weight_format == CommonMulMatWeightFormat::Q6K;
+    if (context.row64_weight_policy && row64_policy_format && root.weight->alias_source.value < 0 &&
+        root.input_size % 256 == 0 && root.output_size % 64 == 0 &&
+        dispatch_weight_layout_eligible(*root.weight)) {
+        return false;
+    }
 
     // The root's only consumer is a SwiGLU whose other operand is a matching MUL_MAT of the same input.
     const std::vector<const GraphNode *> & root_consumers = graph.index().consumers(context.root_node->output);
@@ -351,6 +359,16 @@ bool match_kquant_mul_mat_decode_impl(const DispatchMatchContext & context, Disp
         !value_ready(context, root.input->id) ||
         has_q8_alternate(context, *root.input, root.input_size, root.token_count) ||
         few_token_batch_reads_packed(graph, root)) {
+        return false;
+    }
+    // R1 (#181) row64 model policy: this route reads the stored layout. For an eligible direct aligned Q4_K/Q6_K
+    // dense projection the policy-aware Loom routes must serve it too, otherwise prefill (row64 pack) and decode
+    // (native here) hold the same weight in two layouts. Decline here and let common.mul_mat(.postops) take it.
+    const bool row64_policy_format = root.weight_format == CommonMulMatWeightFormat::Q4K ||
+                                     root.weight_format == CommonMulMatWeightFormat::Q6K;
+    if (context.row64_weight_policy && row64_policy_format && root.weight->alias_source.value < 0 &&
+        root.input_size % 256 == 0 && root.output_size % 64 == 0 &&
+        dispatch_weight_layout_eligible(*root.weight)) {
         return false;
     }
 

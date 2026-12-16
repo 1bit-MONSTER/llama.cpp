@@ -1109,6 +1109,17 @@ const llm_tensor_info & llm_tensor_info_for(llm_tensor tensor);
 bool llm_arch_is_recurrent      (const llm_arch & arch);
 bool llm_arch_is_hybrid         (const llm_arch & arch);
 bool llm_arch_is_diffusion      (const llm_arch & arch);
+
+// R1 (#181, b148): this preference keeps compatible HRX consumers on one weight layout. Other architectures keep their
+// existing dispatch choices.
+inline bool llm_arch_prefers_hrx_row64_weights(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_QWEN35:
+            return true;
+        default:
+            return false;
+    }
+}
 bool llm_arch_supports_sm_tensor(const llm_arch & arch);
 bool llm_arch_supports_rs_rollback(const llm_arch & arch);
 bool llm_arch_supports_mixed_batch(const llm_arch & arch);

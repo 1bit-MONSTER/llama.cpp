@@ -6974,7 +6974,7 @@ static void run_quantized_conv4_dispatch_checks() {
         REQUIRE((fused != plan.dispatches.end()) == test.fused);
         if (test.fused) {
             REQUIRE(fused->bindings.size() == (test.gathered_state ? 5 : 6));
-            require_compile_parameter(*fused, "ggml.mul_mat.weight_format", test.type == GGML_TYPE_Q4_K ? "4" : "6");
+            require_compile_parameter(*fused, "ggml.mul_mat.weight_format", test.type == GGML_TYPE_Q4_K ? "44" : "6");
             if (test.gathered_state) {
                 const auto finish = std::find_if(plan.dispatches.begin(), plan.dispatches.end(), [](const auto & dispatch) {
                     return kernel_name_for_id(dispatch.kernel.kernel_id) ==
@@ -16504,6 +16504,9 @@ int main(int argc, char ** argv) {
         { "get_rows_token_capacity_class", [] { run_get_rows_token_capacity_class_checks(); } },
         { "graph_traversal", [] { run_graph_traversal_checks(); } },
         { "qwen_token_embedding_dispatch", [] { run_qwen_token_embedding_dispatch_checks(); } },
+        { "scalar_3d_get_rows_dispatch", [] { run_scalar_3d_get_rows_dispatch_checks(); } },
+        { "standalone_repeat_get_rows_scalar_3d_dispatch", [] { run_standalone_repeat_get_rows_scalar_3d_dispatch_checks(); } },
+        { "mul_mat_id_expert_scale_dispatch", [] { run_mul_mat_id_expert_scale_dispatch_checks(); } },
         { "gather_add_dispatch", [] { run_gather_add_dispatch_checks(); } },
         { "qwen_flash_attention_dispatch", [] { run_qwen_flash_attention_dispatch_checks(); } },
         { "qwen_attention_postprocess_dispatch", [] { run_qwen_attention_postprocess_dispatch_checks(); } },
