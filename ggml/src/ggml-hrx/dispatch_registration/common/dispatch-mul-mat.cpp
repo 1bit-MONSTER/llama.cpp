@@ -772,12 +772,17 @@ static bool build_q6_k_prefill_wave32_dispatch(const CommonMulMatMatch & match,
                                                KernelCatalogRef          kernel,
                                                size_t                    root_index,
                                                DispatchMatch &           dispatch_match,
-                                               bool                      packed_rows = false) {
+                                               bool                      packed_rows = false,
+                                               bool                      row64_weight = false) {
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(kernel);
     if (packed_rows) {
         // engine #2137: the kernel reads the packed row layout decode reads (dispatch-q4k-packed-tail.h)
         dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_q6_k_packed.weight_layout", "2");
+    }
+    if (row64_weight || packed_rows) {
+        // R1 (#181, b148 3939e6be4): the weight is bound in the packed row64 scale-row layout.
+        dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_q6_k_packed.weight_format", "46");
     }
     dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
     dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_q6_k_packed.input_size",
@@ -789,7 +794,7 @@ static bool build_q6_k_prefill_wave32_dispatch(const CommonMulMatMatch & match,
                                                common_to_config_value(match.token_count));
     common_set_f16_prefill_activation_scale(dispatch, input_scale_log2);
     dispatch.bindings.push_back({ input, 0, input_bytes });
-    if (packed_rows) {
+    if (packed_rows || row64_weight) {
         dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count, kQ6KPackedK256Row64ScaleRowLayout,
                                       match.weight->type, match.input_size, match.output_size,
                                       match.weight->byte_count });
@@ -807,10 +812,28 @@ static bool match_q6_k_prefill_wave32_dispatch(const DispatchMatchContext & cont
                                                DispatchMatch &              dispatch_match) {
     const CommonMulMatMatch match = common_match_mul_mat_any_format(
         context.graph, context.root_node, kMulMatQ6KF32WmmaPrefillWave32Kernel, false);
-    if (!match.matched() || match.weight->type != GGML_TYPE_Q6_K || match.weight->alias_source.value >= 0 ||
-        match.token_count < 128 || match.token_count > 2048 || match.token_count % 128 != 0 ||
-        match.input_size % 256 != 0 || match.output_size % 64 != 0) {
+    if (!match.matched()) {
         return false;
+    }
+    const bool q6_weight = match.weight->type == GGML_TYPE_Q6_K;
+    const bool direct_weight = match.weight->alias_source.value < 0;
+    const bool aligned_input = match.input_size % 256 == 0;
+    const bool aligned_output = match.output_size % 64 == 0;
+    if (!(q6_weight && direct_weight && aligned_input && aligned_output)) {
+        return false;
+    }
+    // R1 (#181, b148 3939e6be4): short prompts (64..127 tokens) with a row64-eligible weight under the model policy;
+    // they use masked M128 tiles without a separate activation copy.
+    const bool row64_weight = context.row64_weight_policy && dispatch_weight_layout_eligible(*match.weight);
+    const bool short_row64 = match.token_count >= 64 && match.token_count < 128 && row64_weight;
+    const bool ordinary_prefill = match.token_count >= 128 && match.token_count <= 2048 && match.token_count % 128 == 0;
+    if (!(short_row64 || ordinary_prefill)) {
+        return false;
+    }
+    if (short_row64) {
+        return build_q6_k_prefill_wave32_dispatch(match, match.input->id, match.input->byte_count, 0,
+                                                  kMulMatQ6KF32WmmaPrefillWave32Kernel, context.root_index,
+                                                  dispatch_match, false, row64_weight);
     }
 
     const bool packed_input = common_mul_mat_uses_k16_major_f16(
@@ -842,7 +865,7 @@ static bool match_q6_k_prefill_wave32_dispatch(const DispatchMatchContext & cont
                                               from_packed ? kMulMatQ6KF16WmmaPrefillFromPackedKernel
                                                           : kMulMatQ6KF16WmmaPrefillWave32Kernel,
                                               context.root_index,
-                                              dispatch_match, packed_rows);
+                                              dispatch_match, packed_rows, row64_weight);
 }
 
 static bool match_iq3_xxs_skinny_publish_dispatch(const DispatchMatchContext & context,
