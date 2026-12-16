@@ -21,6 +21,7 @@
 #include "qwen4exp-hrx-support.h"
 #include "hrx_runtime.h"
 #include "hrx-api-compat.h"
+#include "hrx-interop-utils.h"
 #include "kernel-corpus/kernel-corpus.h"
 #include "binary-limits.h"
 #include "loom-jit.h"
@@ -170,6 +171,10 @@ static void release_device_resources(ggml_backend_hrx_device_context * context) 
         hrx_stream_release(context->buffer_stream);
         context->buffer_stream = nullptr;
     }
+    if (context->transfer_queue != nullptr && context->transfer_queue != context->queue) {
+        hrx_queue_release(context->transfer_queue);
+    }
+    context->transfer_queue = nullptr;
     if (context->queue != nullptr) {
         hrx_queue_release(context->queue);
         context->queue = nullptr;
@@ -416,21 +421,21 @@ static bool buffer_copy(ggml_backend_buffer_t buffer, const ggml_tensor * source
     const bool source_imported      = source_context->imported;
     const bool destination_imported = destination_context->imported;
     const bool both_imported = source_imported && destination_imported;
-    // The transfer calls take a queue now, not a device. These run on the device's compute queue (family 0, the queue
-    // the streams here already use): the old hrx_synchronous_h2d/d2h picked libhrx's own transfer queue with an empty
-    // wait list, i.e. an unordered submission; the same queue the dispatches use is strictly more ordered, never less,
-    // and it is the only queue this context owns. `_linear` is the same call with the length passed explicitly.
+    // The transfer calls take a queue now, not a device. They run on the device context's transfer-role queue (R6,
+    // b148 cc14d8bbf; on this device the same family-0 queue the streams use). `_linear` is the same call with the
+    // length passed explicitly.
     if (both_imported) {
         std::memmove(destination_context->base + destination_offset, source_context->base + source_offset, size);
     } else if (source_imported) {
-        if (!HRX_CHECK(hrx_synchronous_h2d_linear(destination_context->device->queue,
+        if (!HRX_CHECK(hrx_synchronous_h2d_linear(destination_context->device->transfer_queue,
                                                   source_context->base + source_offset,
                                                   destination_context->buffer, destination_offset, size))) {
             return false;
         }
     } else if (destination_imported) {
-        if (!HRX_CHECK(hrx_synchronous_d2h_linear(source_context->device->queue, source_context->buffer, source_offset,
-                                                  destination_context->base + destination_offset, size))) {
+        if (!HRX_CHECK(hrx_synchronous_d2h_linear(source_context->device->transfer_queue, source_context->buffer,
+                                                  source_offset, destination_context->base + destination_offset,
+                                                  size))) {
             return false;
         }
     } else {
@@ -2279,6 +2284,17 @@ static std::unique_ptr<ggml_backend_hrx_reg_context> create_registry_context() {
         }
         device_ctx->queue                = queue;
         device_ctx->queue_family_ordinal = 0;
+        // R6 (b148 cc14d8bbf): synchronous copies run on a transfer-role queue; fall back to the compute queue when a
+        // device advertises none.
+        hrx_queue_t found_transfer = nullptr;
+        if (!ggml::hrx::find_transfer_queue(hrx_device, found_transfer).has_value() && found_transfer != nullptr) {
+            if (found_transfer != queue) {
+                hrx_queue_retain(found_transfer);
+            }
+            device_ctx->transfer_queue = found_transfer;
+        } else {
+            device_ctx->transfer_queue = queue;
+        }
         const std::optional<std::string> name =
             device_string_property(hrx_device, HRX_DEVICE_PROPERTY_NAME, "query HRX device name");
         const std::optional<std::string> architecture =

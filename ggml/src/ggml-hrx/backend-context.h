@@ -48,6 +48,9 @@ struct ggml_backend_hrx_device_context {
     hrx_queue_t                                    queue = nullptr;
     // The queue family ordinal the queue above belongs to; the device-address query needs it back (dmabuf export).
     uint32_t                                       queue_family_ordinal = 0;
+    // R6 (b148 cc14d8bbf): the queue synchronous copies run on, from a family advertising HRX_QUEUE_ROLE_TRANSFER
+    // (on this device the same object as `queue`); retained by this context.
+    hrx_queue_t                                    transfer_queue = nullptr;
     std::string                                    name;
     std::string                                    description;
     std::string                                    architecture;
