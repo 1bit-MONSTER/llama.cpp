@@ -238,3 +238,33 @@ kernel.def target(@ggml_binary_swiglu_i4_gfx11_wave32) export("ggml_binary_swigl
   }
   kernel.return
 }
+
+config.decl @ggml.fill_f32.value : f32
+
+// FILL of a packed F32 tensor: out[i] = value. DeepSeek-V4's HC Sinkhorn builds its eps with ggml_fill (1 element
+// per call) and the kq mask with -INFINITY; without this export the FILL nodes had no HRX matcher and ran on the CPU.
+kernel.def target(@ggml_binary_f32_gfx11_wave64) export("ggml_fill_f32") @ggml_fill_f32(%element_count: index) {
+  %one = index.constant 1 : index
+  %twofiftysix = index.constant 256 : index
+  %rounding = index.constant 255 : index
+  %rounded = index.add %element_count, %rounding : index
+  %workgroup_count = index.div %rounded, %twofiftysix : index
+  kernel.launch.config workgroups(%workgroup_count, %one, %one) workgroup_size(%twofiftysix, %one, %one) : index
+} launch(%element_count: index, %output: buffer) {
+  %count = index.assume %element_count [range(%element_count, 1, 536870912)] : index
+  %value = config.get @ggml.fill_f32.value : f32
+  %workgroup = kernel.workgroup.id<x> : index
+  %workitem = kernel.workitem.id<x> : index
+  %twofiftysix = index.constant 256 : index
+  %zero_offset = index.constant 0 : offset
+  %workgroup_base = index.mul %workgroup, %twofiftysix : index
+  %linear0 = index.add %workgroup_base, %workitem : index
+  %linear = index.assume %linear0 [range(%linear0, 0, 536871167)] : index
+  %in_bounds = index.cmp ult, %linear, %count : index
+  %output_view = buffer.view %output[%zero_offset] : buffer -> view<[%count]xf32>
+  scf.if %in_bounds {
+    %bounded = index.assume %linear [lt(%linear, %count)] : index
+    view.store %value, %output_view[%bounded] : f32, view<[%count]xf32>
+  }
+  kernel.return
+}
