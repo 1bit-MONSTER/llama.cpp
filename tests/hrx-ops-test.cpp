@@ -7082,12 +7082,15 @@ static auto prepare_test_weight(ggml_backend_t backend, ggml_tensor * weight, st
     return buffer;
 }
 
-static void require_weight_cache_stats(ggml_backend_t backend, TestWeightSource source, uint64_t weight_count) {
+static void require_weight_cache_stats(ggml_backend_t backend, TestWeightSource source, uint64_t weight_count,
+                                       bool uploaded_row64_repack = false) {
     ggml_backend_hrx_cache_stats stats = {};
     REQUIRE(ggml_backend_hrx_get_cache_stats(backend, &stats));
     REQUIRE(stats.weight_duplicate_warnings == 0);
-    // Imported host weights need materialization; uploaded weights already have device storage.
-    const uint64_t materializations = source == TestWeightSource::Imported ? weight_count : 0;
+    // Imported host weights need materialization; uploaded weights already have device storage. In our fork the
+    // row64 model policy binds a packed layout: an uploaded native weight gets one repack materialization.
+    const uint64_t materializations = (source == TestWeightSource::Imported ? weight_count : 0) +
+                                      (source == TestWeightSource::Uploaded && uploaded_row64_repack ? 1 : 0);
     REQUIRE(stats.weight_materializations == materializations);
     REQUIRE(stats.weight_live_allocations == materializations);
 }
@@ -7473,11 +7476,11 @@ static void run_dense_matmul_swiglu_cpu_reference_case(ggml_type    gate_weight_
                                                        int64_t      input_size = kQwenHiddenSize,
                                                        bool         verify_uploaded_native = false,
                                                        bool         import_weights = false,
+                                                       const char * addon_route = nullptr,
+                                                       const char * loom_route  = nullptr,
                                                        bool         row64_weight_policy = false,
                                                        bool         varying_input = false,
-                                                       float        reference_absolute_tolerance = 1.0e-4f,
-                                                       const char * addon_route = nullptr,
-                                                       const char * loom_route  = nullptr) {
+                                                       float        reference_absolute_tolerance = 1.0e-4f) {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
     REQUIRE(hrx_backend != nullptr);
@@ -7588,7 +7591,8 @@ static void run_dense_matmul_swiglu_cpu_reference_case(ggml_type    gate_weight_
     require_reference_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output),
                             reference_absolute_tolerance);
     require_weight_cache_stats(hrx_backend,
-                               import_weights ? TestWeightSource::Imported : TestWeightSource::Uploaded, 2);
+                               import_weights ? TestWeightSource::Imported : TestWeightSource::Uploaded, 2,
+                               row64_weight_policy && !import_weights);
     if (verify_uploaded_native) {
         const auto after = backend_state->host_weights.stats();
         REQUIRE(after.misses == before.misses);
@@ -8106,7 +8110,7 @@ static void run_dense_matmul_postops_cpu_reference_case(ggml_type    weight_type
         }
         require_reference_close(get_f32_tensor(hrx_backend, hrx_postops), expected);
     }
-    require_weight_cache_stats(hrx_backend, options.weight_source, 1);
+    require_weight_cache_stats(hrx_backend, options.weight_source, 1, options.prefer_row64);
 
     ggml_backend_buffer_free(cpu_buffer);
     ggml_backend_buffer_free(hrx_buffer);
@@ -9838,8 +9842,16 @@ static void run_qwen27_matmul_policy_route_case(ggml_type type, int64_t tokens) 
                     // under the policy); the small-token dense shapes (1/66/128 tokens) are claimed by our HIP
                     // add-on or kquant decode routes (dispatch-kquant-decode.cpp), which read the stored layout
                     // (b148's vector-decode row64 route is not in our fork).
-                    const bool row64_like = type == GGML_TYPE_Q6_K && tokens == 512;
-                    const char * expected = (row64_like && policy.prefer_row64) ? row64 : ggml::hrx::kNativeWeightLayout;
+                    // In our fork the row64 policy takes effect on the Loom routes (skinnny/tiled/wmma/prefill);
+                    // the HIP add-on and the kquant decode route read the stored layout (b148's vector-decode route
+                    // is not in our fork). Decide the expectation from the scheduled kernel so the case holds in
+                    // both the add-on build and the engine-CI non-add-on build.
+                    const std::string kname = kernel_name_for_id(dispatch.kernel.kernel_id, "gfx1151");
+                    const bool addon_kernel = kname.rfind("hip:", 0) == 0;
+                    const bool kquant_decode = kname == "loom_libs:ggml_kquant_mul_mat_decode_f32" ||
+                                               kname == "loom_libs:ggml_kquant_mul_mat_decode_tokens_f32";
+                    const bool row64_route = policy.prefer_row64 && !addon_kernel && !kquant_decode;
+                    const char * expected = row64_route ? row64 : ggml::hrx::kNativeWeightLayout;
                     REQUIRE(binding.layout == expected);
                     ++matched;
                 }
@@ -10108,7 +10120,7 @@ static void run_ssm_conv_prefill_recurrent_case(ggml_type type, bool gathered, b
                                       { 0, 127, 255, 511 }, "SSM", false, 0.03f);
         }
     }
-    require_weight_cache_stats(backend, weight_source, 2);
+    require_weight_cache_stats(backend, weight_source, 2, prefer_row64);
     ggml_backend_buffer_free(ab);
     ggml_backend_buffer_free(bb);
     aw.reset();
@@ -10381,7 +10393,7 @@ static void register_basic_ops_cases(Suite & suite) {
             // Allow 1e-7 absolute error for F16 arithmetic; varied inputs keep the 1% relative bound.
             run_dense_matmul_swiglu_cpu_reference_case(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K,
                 "loom_libs:ggml_mul_mat_swiglu_f32_f32_wmma",
-                66, 192, GGML_GLU_OP_SWIGLU, 768, false, true, true, varying_input,
+                66, 192, GGML_GLU_OP_SWIGLU, 768, false, true, nullptr, nullptr, true, varying_input,
                 varying_input ? 0.0f : 1.0e-7f);
         });
     }
@@ -10901,12 +10913,12 @@ static void register_dense_matmul_cases(Suite & suite) {
     }
     suite.device_case("qwen35.q6_row64_tiled_residual.tokens29", [row64_postops] {
         run_dense_matmul_postops_cpu_reference_case(
-            GGML_TYPE_Q6_K, "loom_libs:ggml_mul_mat_bias_add_f32_f32_wmma",
+            GGML_TYPE_Q6_K, "loom_libs:ggml_mul_mat_add_f32_f32_wmma",
             29, 1024, false, true, false, 3584, row64_postops);
     });
     suite.device_case("minicpmv46.q4_row64_tiled_residual.tokens46", [row64_postops] {
         run_dense_matmul_postops_cpu_reference_case(
-            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_bias_add_f32_f32_wmma",
+            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_add_f32_f32_wmma",
             46, 1024, false, true, false, 2048, row64_postops);
     });
     suite.device_case("qwen9.q4_row64_f32_residual.k4096", [row64_postops] {
