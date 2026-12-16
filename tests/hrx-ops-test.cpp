@@ -8045,7 +8045,7 @@ static void run_dense_matmul_postops_cpu_reference_case(ggml_type    weight_type
     }
 
     {
-        const auto sequence = scheduled_kernel_sequence(hrx_graph);
+        const auto sequence = scheduled_kernel_sequence(hrx_graph, target);
         require_kernel_subsequence_route(sequence, { expected_kernel }, addon_route);
         if (include_next_rmsnorm) {  // the norm and its residual add run on Loom whichever route served the matmul
             require_kernel_subsequence(sequence, { expected_plain_rmsnorm_binary_kernel(output_size, token_count),
@@ -10104,7 +10104,7 @@ static void run_row64_f16_caller_tile_bytes_case() {
         }
     }
     REQUIRE(matched == 1);
-    REQUIRE(kernel == "loom_libs:ggml_mul_mat_f32_f32_decode_wave64");
+    REQUIRE(kernel == "loom_libs:ggml_mul_mat_f32_f32_wmma");
     std::vector<uint8_t> weights       = make_matmul_weight_bytes(GGML_TYPE_Q6_K, k, n, 6);
     auto                 weight_buffer = import_test_weight(backend, weight, weights);
     ggml_backend_buffer_t graph_buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
