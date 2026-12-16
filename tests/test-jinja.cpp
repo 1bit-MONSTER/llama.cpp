@@ -2844,7 +2844,7 @@ static void test_splat_arguments(testing & t) {
 
     test_template_error(t, "kwargs splat of a non-mapping is rejected",
         "{{ dict(**[1, 2]) }}",
-        "** argument must be a mapping"
+        "Argument after ** must be an object, got Array"
     );
 }
 

@@ -133,11 +133,42 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
             return blocks;
         }
 
+        // fork: Inkling's own tokens may appear inside a JSON string argument (a block closer in a code string,
+        // say) without ending the block. The parser already reads them as string text; the grammar's json-string
+        // char class does not match a named token, so the args get a JSON grammar whose strings also take them.
+        std::string string_tokens;
+        for (const auto & piece : data.preserved_tokens) {
+            const auto id = inputs.specials.token_id(piece);
+            if (id != LLAMA_TOKEN_NULL) {
+                string_tokens += " | <[" + std::to_string(id) + "]>";
+            }
+        }
+        auto args_json = p.json();
+        if (!string_tokens.empty()) {
+            const std::string string_gbnf = R"(( [^"\\] | "\\" ( ["\\/ bfnrt] | "u" [0-9a-fA-F]{4} ))" + string_tokens + " )*";
+            auto args_string = p.rule("inkling-args-string", [&]() {
+                return p.literal("\"") + p.gbnf(p.string_content('"'), string_gbnf) + p.literal("\"");
+            });
+            auto args_value = p.ref("inkling-args-value");
+            auto args_object = p.rule("inkling-args-object", [&]() {
+                auto ws      = p.space();
+                auto member  = args_string + ws + p.literal(":") + ws + args_value;
+                auto members = member + p.zero_or_more(ws + p.literal(",") + ws + member);
+                return p.literal("{") + ws + (p.literal("}") | (members + ws + p.literal("}")));
+            });
+            auto args_array = p.rule("inkling-args-array", [&]() {
+                auto ws       = p.space();
+                auto elements = args_value + p.zero_or_more(ws + p.literal(",") + ws + args_value);
+                return p.literal("[") + ws + (p.literal("]") | (elements + ws + p.literal("]")));
+            });
+            args_json = p.rule("inkling-args-value", args_object | args_array | args_string | p.json_number() | p.json_bool() | p.json_null());
+        }
+
         // the call takes the name in the JSON
         auto tool_json = p.token(TOOL_JSON);
         auto tool_body = [&](const common_peg_parser & json_name) {
             return p.tool_open(p.literal("{")) << p.json_member("name", p.literal("\"") + p.tool_name(json_name) + p.literal("\"")) << p.literal(",")
-                                               << p.json_member("args", p.tool_args(p.json())) << p.tool_close(p.literal("}")) + end;
+                                               << p.json_member("args", p.tool_args(args_json)) << p.tool_close(p.literal("}")) + end;
         };
 
         if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
