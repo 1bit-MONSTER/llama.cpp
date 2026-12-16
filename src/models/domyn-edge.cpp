@@ -62,11 +62,17 @@ void llama_model_domyn_edge::load_arch_tensors(llama_model_loader &) {
     }
 }
 
-// The SWA layers use the global rope base and scale. Upstream expresses that as a get_rope_params
-// override; this fork has no such hook, and load_arch_hparams below sets rope_freq_base_train_swa to
-// the train base, which is what get_rope_freq_base() reads for an SWA layer -- same graph.
+llama_rope_params llama_model_domyn_edge::get_rope_params(const llama_cparams & cparams, int il) const {
+    auto res = llama_model::get_rope_params(cparams, il);
 
-llama_model_domyn_edge::graph::graph(const llama_model & model, const llm_graph_params & params)
+    // the SWA layers use the global base and scale
+    res.freq_base  = cparams.rope_freq_base;
+    res.freq_scale = cparams.rope_freq_scale;
+
+    return res;
+}
+
+llama_model_domyn_edge::graph::graph(const llm_graph_params & params)
     : llm_graph_context(params) {
     ggml_tensor * cur;
     ggml_tensor * inpL    = build_inp_embd(model.tok_embd);
@@ -82,11 +88,6 @@ llama_model_domyn_edge::graph::graph(const llama_model & model, const llm_graph_
         const int64_t n_head_il    = hparams.n_head(il);
         const int64_t n_head_kv_il = hparams.n_head_kv(il);
         const float   kq_scale     = 1.0f / sqrtf((float)n_embd_head);
-
-        // per-layer-type rope: the SWA layers carry their own head size and rot dims
-        const float freq_base_l  = model.get_rope_freq_base (cparams, il);
-        const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
-        const int64_t n_rot_l    = hparams.n_rot_swa > 0 && hparams.is_swa(il) ? hparams.n_rot_swa : n_rot;
 
         ggml_tensor * residual = inpL;
 
@@ -104,21 +105,15 @@ llama_model_domyn_edge::graph::graph(const llama_model & model, const llm_graph_
         Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
         cb(Kcur, "Kcur_normed", il);
 
-        // the rope pattern from the metadata decides which layers rotate at all
-        if (hparams.has_rope(il)) {
-            Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr,
-                    n_rot_l, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
-                    ext_factor, attn_factor, beta_fast, beta_slow);
-            cb(Qcur, "Qcur_rope", il);
+        // build_rope already applies RoPE only if the current layer is a RoPE layer
+        Qcur = build_rope(Qcur, inp_pos, il);
+        cb(Qcur, "Qcur_rope", il);
 
-            Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr,
-                    n_rot_l, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
-                    ext_factor, attn_factor, beta_fast, beta_slow);
-            cb(Kcur, "Kcur_rope", il);
-        }
+        Kcur = build_rope(Kcur, inp_pos, il);
+        cb(Kcur, "Kcur_rope", il);
 
         cur = build_attn(inp_attn,
-                layer.wo, NULL, layer.wo_s,
+                layer.wo, NULL,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         cb(cur, "attn_out", il);
 
@@ -140,10 +135,9 @@ llama_model_domyn_edge::graph::graph(const llama_model & model, const llm_graph_
 
         // SwiGLU FFN
         cur = build_ffn(cur,
-                layer.ffn_up,   NULL, NULL,
-                layer.ffn_gate, NULL, NULL,
+                layer.ffn_up,   NULL,
+                layer.ffn_gate, NULL,
                 layer.ffn_down, NULL, NULL,
-                NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
 
@@ -160,11 +154,11 @@ llama_model_domyn_edge::graph::graph(const llama_model & model, const llm_graph_
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
 
 std::unique_ptr<llm_graph_context> llama_model_domyn_edge::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }

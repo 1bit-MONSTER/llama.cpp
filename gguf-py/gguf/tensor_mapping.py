@@ -57,8 +57,6 @@ class TensorNameMap:
 
         # Normalization of token embeddings
         MODEL_TENSOR.TOKEN_EMBD_NORM: (
-            "model.embed_tokens.embed_norm",                             # inkling2
-            "model.embed_norm",                                          # inkling2
             "word_embeddings_layernorm",  # bloom
             "embeddings.LayerNorm",       # bert
             "embeddings.norm",            # modern-bert
@@ -70,6 +68,8 @@ class TensorNameMap:
             "model.layers.0.pre_norm",    # rwkv7
             "backbone.norm",              # wavtokenizer
             "model.embedding_norm",       # lfm2
+            "model.embed_tokens.embed_norm", # inkling2
+            "model.embed_norm",           # inkling2
         ),
 
         # Position embeddings
@@ -83,7 +83,6 @@ class TensorNameMap:
 
         # Output
         MODEL_TENSOR.OUTPUT: (
-            "model.unembed",                                             # inkling2
             "de_embedding_proj",    # pico_decoder
             "embed_out",                 # gptneox
             "lm_head",                   # gpt2 mpt falcon llama-hf baichuan qwen mamba dbrx jais nemotron exaone olmoe olmo2 phimoe plamo2 llama4
@@ -97,6 +96,7 @@ class TensorNameMap:
             "model.transformer.ff_out",  # llada
             "head.decoder",              # modern-bert
             "embedding_projection",      # embeddinggemma2
+            "model.unembed",             # inkling2
         ),
         MODEL_TENSOR.DENSE_2_OUT: (
             "dense_2_out",  # embeddinggemma
@@ -130,6 +130,11 @@ class TensorNameMap:
             "final_norm",                              # modern-bert
             "model.norm",                              # cogvlm
             "model.embedding_norm",                    # lfm3
+        ),
+
+        MODEL_TENSOR.OUTPUT_RES_QUERY: (
+            "model.final_input.query",      # inkling2
+            "model.attn_res.output_query",  # inkling2
         ),
 
         # Rope frequencies
@@ -232,20 +237,12 @@ class TensorNameMap:
         MODEL_TENSOR.RES_SCALE_IN: (
             "model.input_hidden_states",  # zaya1
         ),
-        MODEL_TENSOR.OUTPUT_RES_QUERY: (
-            "model.final_input.query",                                   # inkling2
-            "model.attn_res.output_query",                               # inkling2
-        ),
-
     }
 
     block_mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
         # Attention norm
         MODEL_TENSOR.ATTN_NORM: (
             "layers.{bid}.mixer_connection.norm",                   # metis16
-            "model.layers.{bid}.attn_norm",                              # inkling2
-            "model.layers.{bid}.pre_attention_norm",                     # domynedge
-            "layers.{bid}.attention_norm",    # pico_decoder
             "model.decoder.layers.{bid}.self_attn_layer_norm",    # opt
             "model.lilicorr.layers.{bid}.attn_norm",                # lilicorr
             "gpt_neox.layers.{bid}.input_layernorm",                # gptneox
@@ -281,6 +278,8 @@ class TensorNameMap:
             "model.layers.{bid}.attention_layernorm",               # apertus
             "model.layers.{bid}.pre_attention_layernorm",           # kormo
             "head.layers.{bid}.norm1",  # laya
+            "model.layers.{bid}.attn_norm",                         # inkling2
+            "model.layers.{bid}.pre_attention_norm",                # domynedge
         ),
 
         # Attention norm 2
@@ -326,7 +325,6 @@ class TensorNameMap:
         MODEL_TENSOR.ATTN_Q: (
             "model.layers.{bid}.attn.wq_du",                             # inkling2
             "layers.{bid}.attention.q_proj",    # pico_decoder
-            "transformer.h.{bid}.attn.attention.q_proj",    # gpt-neo
             "model.decoder.layers.{bid}.self_attn.q_proj",    # opt
             "model.layers.{bid}.self_attn.q_proj",                       # llama-hf nemotron olmoe olmo2 phimoe
             "model.layers.{bid}.attention.q_proj",                       # bailingmoe3
@@ -349,9 +347,7 @@ class TensorNameMap:
 
         # Attention key
         MODEL_TENSOR.ATTN_K: (
-            "model.layers.{bid}.attn.wk_dv",                             # inkling2
             "layers.{bid}.attention.k_proj",    # pico_decoder
-            "transformer.h.{bid}.attn.attention.k_proj",    # gpt-neo
             "model.decoder.layers.{bid}.self_attn.k_proj",    # opt
             "model.layers.{bid}.self_attn.k_proj",                     # llama-hf nemotron olmoe olmo2 phimoe
             "model.layers.{bid}.attention.k_proj",                     # bailingmoe3
@@ -371,13 +367,13 @@ class TensorNameMap:
             "layers.{bid}.self_attn.k_proj",                           # qwen3-embedding
             "backbone.layers.{bid}.mixer.k_proj",                      # nemotron-h
             "model.blocks.{bid}.attn.attn_key",                        # talkie
+            "model.layers.{bid}.attn.wk_dv",                           # inkling2
         ),
 
         # Attention value
         MODEL_TENSOR.ATTN_V: (
             "model.layers.{bid}.attn.wv_dv",                             # inkling2
             "layers.{bid}.attention.v_proj",    # pico_decoder
-            "transformer.h.{bid}.attn.attention.v_proj",    # gpt-neo
             "model.decoder.layers.{bid}.self_attn.v_proj",    # opt
             "model.layers.{bid}.self_attn.v_proj",                       # llama-hf nemotron olmoe olmo2 phimoe
             "model.layers.{bid}.attention.v_proj",                       # bailingmoe3
@@ -400,9 +396,7 @@ class TensorNameMap:
 
         # Attention output
         MODEL_TENSOR.ATTN_OUT: (
-            "model.layers.{bid}.attn.wo_ud",                             # inkling2
             "layers.{bid}.attention.o_proj",    # pico_decoder
-            "transformer.h.{bid}.attn.attention.out_proj",    # gpt-neo
             "model.decoder.layers.{bid}.self_attn.out_proj",    # opt
             "model.lilicorr.layers.{bid}.attn.out_proj",                    # lilicorr
             "gpt_neox.layers.{bid}.attention.dense",                        # gptneox
@@ -444,6 +438,7 @@ class TensorNameMap:
             "model.blocks.{bid}.attn.attn_resid",                           # talkie
             "head.layers.{bid}.self_attn.out_proj",  # laya
             "layers.{bid}.mixer.out",                                       # metis16
+            "model.layers.{bid}.attn.wo_ud",                                # inkling2
         ),
 
         # Attention output norm
@@ -483,7 +478,6 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.ATTN_GATE: (
-            "model.layers.{bid}.attn.gate_attn",                         # inkling2
             "model.layers.{bid}.self_attn.gate_proj", # afmoe muse-glimmer
             "model.layers.{bid}.linear_attn.in_proj_z",  # qwen3.5
             "layers.{bid}.linear_attn.in_proj_z",        # qwen3.5 text
@@ -491,18 +485,146 @@ class TensorNameMap:
             "model.layers.{bid}.self_attn.output_gate",  # minimax-01
             "model.layers.{bid}.self_attn.linear_gate",  # hy-v4
             "model.layers.{bid}.self_attn.attn_gate_proj",  # k2-horizon
+            "model.layers.{bid}.attn.gate_attn",         # inkling2
         ),
 
         MODEL_TENSOR.ATTN_VRES_LAMBDA: (
             "model.layers.{bid}.self_attn.value_res_lambda",  # ricursive
         ),
 
+        MODEL_TENSOR.ATTN_REL: (
+            "model.layers.{bid}.self_attn.r_proj",  # inkling2
+            "model.layers.{bid}.attn.wr_du",        # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_REL_BIAS: (
+            "model.layers.{bid}.self_attn.rel_logits_proj.proj",  # inkling2
+            "model.layers.{bid}.attn.rel_logits_proj.proj",       # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_Q_CLIP: (
+            "model.layers.{bid}.self_attn.q_l2_clip.scale",  # inkling2
+            "model.layers.{bid}.attn.q_l2_clip.scale",       # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_REL_CLIP: (
+            "model.layers.{bid}.self_attn.rel_l2_clip.scale",  # inkling2
+            "model.layers.{bid}.attn.rel_l2_clip.scale",       # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_SINK_PROJ: (
+            "model.layers.{bid}.self_attn.sink_proj",  # inkling2
+            "model.layers.{bid}.attn.attn_sink_proj",  # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_Q_INP_NORM: (
+            "model.layers.{bid}.q_input_layernorm",  # inkling2
+            "model.layers.{bid}.q_input_norm",       # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_K_INP_NORM: (
+            "model.layers.{bid}.k_input_layernorm",  # inkling2
+            "model.layers.{bid}.k_input_norm",       # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_V_INP_NORM: (
+            "model.layers.{bid}.v_input_layernorm",  # inkling2
+            "model.layers.{bid}.v_input_norm",       # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_K_CONV: (
+            "model.layers.{bid}.self_attn.k_sconv.conv1d",  # inkling2
+            "model.layers.{bid}.attn.k_sconv",              # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_V_CONV: (
+            "model.layers.{bid}.self_attn.v_sconv.conv1d",  # inkling2
+            "model.layers.{bid}.attn.v_sconv",              # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_K_CONV_PROJ: (
+            "model.layers.{bid}.self_attn.k_sconv.weight_proj",  # inkling2
+            "model.layers.{bid}.attn.k_sconv.weight_proj",       # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_V_CONV_PROJ: (
+            "model.layers.{bid}.self_attn.v_sconv.weight_proj",  # inkling2
+            "model.layers.{bid}.attn.v_sconv.weight_proj",       # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_POST_CONV: (
+            "model.layers.{bid}.post_attention_convolution.conv1d",  # inkling2
+            "model.layers.{bid}.attn_sconv",                         # inkling2
+        ),
+
+        MODEL_TENSOR.ATTN_RES_QUERY: (
+            "model.layers.{bid}.attention_input.query",  # inkling2
+        ),
+
+        MODEL_TENSOR.LOOP_Q_CTRL_DOWN: (
+            "model.layers.{bid}.q_controller.down_proj",       # inkling2_loop
+            "model.layers.{bid}.controllers.attn.down_weight",  # inkling2_loop
+        ),
+
+        MODEL_TENSOR.LOOP_Q_CTRL_GAIN: (
+            "model.layers.{bid}.q_controller.gain_proj",       # inkling2_loop
+            "model.layers.{bid}.controllers.attn.gain_weight",  # inkling2_loop
+        ),
+
+        MODEL_TENSOR.LOOP_Q_CTRL_FORGET: (
+            "model.layers.{bid}.q_controller.forget_proj",       # inkling2_loop
+            "model.layers.{bid}.controllers.attn.forget_weight",  # inkling2_loop
+        ),
+
+        MODEL_TENSOR.LOOP_K_CTRL_DOWN: (
+            "model.layers.{bid}.k_controller.down_proj",    # inkling2_loop
+            "model.layers.{bid}.controllers.k.down_weight",  # inkling2_loop
+        ),
+
+        MODEL_TENSOR.LOOP_K_CTRL_GAIN: (
+            "model.layers.{bid}.k_controller.gain_proj",    # inkling2_loop
+            "model.layers.{bid}.controllers.k.gain_weight",  # inkling2_loop
+        ),
+
+        MODEL_TENSOR.LOOP_K_CTRL_FORGET: (
+            "model.layers.{bid}.k_controller.forget_proj",    # inkling2_loop
+            "model.layers.{bid}.controllers.k.forget_weight",  # inkling2_loop
+        ),
+
+        MODEL_TENSOR.LOOP_V_CTRL_DOWN: (
+            "model.layers.{bid}.v_controller.down_proj",    # inkling2_loop
+            "model.layers.{bid}.controllers.v.down_weight",  # inkling2_loop
+        ),
+
+        MODEL_TENSOR.LOOP_V_CTRL_GAIN: (
+            "model.layers.{bid}.v_controller.gain_proj",    # inkling2_loop
+            "model.layers.{bid}.controllers.v.gain_weight",  # inkling2_loop
+        ),
+
+        MODEL_TENSOR.LOOP_V_CTRL_FORGET: (
+            "model.layers.{bid}.v_controller.forget_proj",    # inkling2_loop
+            "model.layers.{bid}.controllers.v.forget_weight",  # inkling2_loop
+        ),
+
+        MODEL_TENSOR.LOOP_FFN_CTRL_DOWN: (
+            "model.layers.{bid}.mlp_controller.down_proj",    # inkling2_loop
+            "model.layers.{bid}.controllers.mlp.down_weight",  # inkling2_loop
+        ),
+
+        MODEL_TENSOR.LOOP_FFN_CTRL_GAIN: (
+            "model.layers.{bid}.mlp_controller.gain_proj",    # inkling2_loop
+            "model.layers.{bid}.controllers.mlp.gain_weight",  # inkling2_loop
+        ),
+
+        MODEL_TENSOR.LOOP_FFN_CTRL_FORGET: (
+            "model.layers.{bid}.mlp_controller.forget_proj",    # inkling2_loop
+            "model.layers.{bid}.controllers.mlp.forget_weight",  # inkling2_loop
+        ),
+
         # Feed-forward norm
         MODEL_TENSOR.FFN_NORM: (
             "layers.{bid}.moe_connection.norm",                              # metis16
-            "model.layers.{bid}.mlp_norm",                               # inkling2
             "layers.{bid}.swiglu_norm",    # pico_decoder
-            "transformer.h.{bid}.ln_2",    # gpt-neo
             "model.decoder.layers.{bid}.final_layer_norm",    # opt
             "model.lilicorr.layers.{bid}.mlp_norm",                          # lilicorr
             "model.lilicorr.feature_mlp.{bid}.norm",                         # lilicorr
@@ -530,6 +652,7 @@ class TensorNameMap:
             "model.layers.{bid}.pre_mlp_layernorm",                          # kormo
             "layers.{bid}.mlp_norm",                                         # modern-bert
             "head.layers.{bid}.norm2",  # laya
+            "model.layers.{bid}.mlp_norm",                                   # inkling2
         ),
 
         # Pre feed-forward norm
@@ -625,7 +748,6 @@ class TensorNameMap:
         # Feed-forward up
         MODEL_TENSOR.FFN_UP: (
             "layers.{bid}.swiglu.w_1",    # pico_decoder
-            "transformer.h.{bid}.mlp.c_fc",    # gpt-neo
             "model.decoder.layers.{bid}.fc1",    # opt
             "model.lilicorr.layers.{bid}.mlp.up_proj",                # lilicorr
             "model.lilicorr.feature_mlp.{bid}.up_proj",               # lilicorr
@@ -660,8 +782,7 @@ class TensorNameMap:
             "model.layers.{bid}.residual_mlp.w3",                     # arctic
             "encoder.layers.{bid}.mlp.dense_h_to_4h",                 # chatglm
             "transformer.h.{bid}.mlp.c_fc_1",                         # exaone
-            "model.layers.{bid}.feed_forward.up_proj",                 # llama4 jamba granite-hybrid
-            "model.layers.{bid}.feedforward.up_proj",                  # domynedge
+            "model.layers.{bid}.feed_forward.up_proj",                # llama4 jamba granite-hybrid
             "model.layers.{bid}.feedforward.up_proj",                 # domynedge
             "model.layers.{bid}.feed_forward.gate_up_proj",           # zamba2 (fused)
             "transformer_encoder.{bid}.ffn.w12",                      # neobert
@@ -780,6 +901,16 @@ class TensorNameMap:
             "layers.{bid}.moe.latent_up",                                  # metis16
         ),
 
+        MODEL_TENSOR.FFN_POST_CONV: (
+            "model.layers.{bid}.post_mlp_convolution.conv1d",  # inkling2
+            "model.layers.{bid}.mlp_sconv",                    # inkling2
+        ),
+
+        MODEL_TENSOR.FFN_RES_QUERY: (
+            "model.layers.{bid}.mlp_input.query",  # inkling2
+            "model.attn_res.mlp_queries.{bid}",    # inkling2
+        ),
+
         MODEL_TENSOR.STREAM_EMBD: (
             "stream_embeddings",  # metis16
         ),
@@ -869,7 +1000,6 @@ class TensorNameMap:
         # Feed-forward down
         MODEL_TENSOR.FFN_DOWN: (
             "layers.{bid}.swiglu.w_2",    # pico_decoder
-            "transformer.h.{bid}.mlp.c_proj",    # gpt-neo
             "model.decoder.layers.{bid}.fc2",    # opt
             "model.lilicorr.layers.{bid}.mlp.down_proj",              # lilicorr
             "model.lilicorr.feature_mlp.{bid}.down_proj",             # lilicorr
@@ -1953,9 +2083,16 @@ class TensorNameMap:
             "vision_model.radio_model.model.patch_generator.cls_token.token", # Nemotron Nano v2 VL
             "vision_model.embeddings.cls_register_token", # Nemotron Omni
             "model.vision_model.embeddings.class_embedding", # Deepseek-OCR
+            "model.vision_tower.embeddings.class_embedding", # inkling2
+            "model.visual.backbone.embeddings.class_embedding", # inkling2
+        ),
+
+        MODEL_TENSOR.V_ENC_ROPE_FREQS: (
+            "visual.rope_freqs",
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_PATCH: (
+            "visual.embeddings.patch_embedding", # mage-vl
             "vision.patch_embed.proj", # deepseek4v
             "model.vision_tower.vision_model.embeddings.patch_embedding", # Granite4Vision
             "vision_tower.vision_model.embeddings.patch_embedding",
@@ -1980,6 +2117,7 @@ class TensorNameMap:
             "vision_model.conv1", # Step3-VL
             "model.vision_embedder.patch_dense", # gemma4 unified
             "model.vision_tower.patch_embedder.patch_embedding", # muse-glimmer
+            "model.visual.backbone.embeddings.patch_embedding", # inkling2
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_NORM: (
@@ -1990,6 +2128,11 @@ class TensorNameMap:
 
         MODEL_TENSOR.V_ENC_EMBD_PATCH_NORM: (
             "model.vision_embedder.patch_ln{bid}", # gemma4 unified
+        ),
+
+        MODEL_TENSOR.V_ENC_EMBD_CLS_POS: (
+            "model.vision_tower.embeddings.cls_position_embedding", # inkling2
+            "model.visual.backbone.embeddings.cls_position_embedding", # inkling2
         ),
 
         MODEL_TENSOR.V_ENC_EMBD_POS: (
@@ -2010,6 +2153,7 @@ class TensorNameMap:
             "model.vision_tower.patch_embedder.position_embedding_table", # gemma4
             "vision_model.positional_embedding", # Step3-VL
             "model.vision_embedder.pos_embedding", # gemma4 unified
+            "model.visual.backbone.embeddings.position_embedding", # inkling2
         ),
 
         # TODO: I think these should all be moved to mapping_cfg?
@@ -2025,6 +2169,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_QKV: (
+            "visual.encoder.layers.{bid}.self_attn.qkv", # mage-vl
             "vision.blocks.{bid}.attn.wqkv", # deepseek4v
             "visual.blocks.{bid}.attn.qkv", # qwen3vl
             "vision_tower.blocks.{bid}.attn.qkv", # dots.ocr
@@ -2056,6 +2201,7 @@ class TensorNameMap:
             "vision_model.model.layers.{bid}.self_attn.q_proj.linear", # gemma4
             "model.qwen2_model.model.model.layers.{bid}.self_attn.q_proj", # Deepseek-OCR-2 qwen2
             "model.vision_tower.layers.{bid}.attn.q_proj", # muse-glimmer
+            "model.visual.backbone.layers.{bid}.self_attn.q_proj", # inkling2
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_Q_NORM: (
@@ -2087,6 +2233,7 @@ class TensorNameMap:
             "vision_model.model.layers.{bid}.self_attn.k_proj.linear", # gemma4
             "model.qwen2_model.model.model.layers.{bid}.self_attn.k_proj", # Deepseek-OCR-2 qwen2
             "model.vision_tower.layers.{bid}.attn.k_proj", # muse-glimmer
+            "model.visual.backbone.layers.{bid}.self_attn.k_proj", # inkling2
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_K_NORM: (
@@ -2118,9 +2265,11 @@ class TensorNameMap:
             "vision_model.model.layers.{bid}.self_attn.v_proj.linear", # gemma4
             "model.qwen2_model.model.model.layers.{bid}.self_attn.v_proj", # Deepseek-OCR-2 qwen2
             "model.vision_tower.layers.{bid}.attn.v_proj", # muse-glimmer
+            "model.visual.backbone.layers.{bid}.self_attn.v_proj", # inkling2
         ),
 
         MODEL_TENSOR.V_ENC_INPUT_NORM: (
+            "visual.encoder.layers.{bid}.layer_norm1", # mage-vl
             "vision_model.encoder.layer.{bid}.norm1", # Nemotron Omni
             "vision.blocks.{bid}.norm1", # deepseek4v
             "model.vision_tower.vision_model.encoder.layers.{bid}.layer_norm1", # Granite4Vision
@@ -2146,9 +2295,12 @@ class TensorNameMap:
             "vision_model.transformer.resblocks.{bid}.ln_1", # Step3-VL
             "model.qwen2_model.model.model.layers.{bid}.input_layernorm", # Deepseek-OCR-2 qwen2
             "model.vision_tower.layers.{bid}.norm1", # muse-glimmer
+            "model.vision_tower.layers.{bid}.layernorm_before", # inkling2
+            "model.visual.backbone.layers.{bid}.ln_1", # inkling2
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_O: (
+            "visual.encoder.layers.{bid}.self_attn.proj", # mage-vl
             "vision_model.encoder.layer.{bid}.attention.output.dense", # Nemotron Omni
             "vision.blocks.{bid}.attn.wo", # deepseek4v
             "model.vision_tower.vision_model.encoder.layers.{bid}.self_attn.out_proj", # Granite4Vision
@@ -2176,6 +2328,7 @@ class TensorNameMap:
             "vision_encoder.blocks.{bid}.attn.proj", # dots3note
             "vision_model.transformer.resblocks.{bid}.attn.out_proj", # Step3-VL
             "model.vision_tower.layers.{bid}.attn.proj", # muse-glimmer
+            "model.visual.backbone.layers.{bid}.self_attn.out_proj", # inkling2
         ),
 
         MODEL_TENSOR.V_ENC_ATTN_SINKS: (
@@ -2183,6 +2336,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_POST_ATTN_NORM: (
+            "visual.encoder.layers.{bid}.layer_norm2", # mage-vl
             "vision_model.encoder.layer.{bid}.norm2", # Nemotron Omni
             "vision.blocks.{bid}.norm2", # deepseek4v
             "model.vision_tower.vision_model.encoder.layers.{bid}.layer_norm2", # Granite4Vision
@@ -2209,9 +2363,12 @@ class TensorNameMap:
             "vision_model.transformer.resblocks.{bid}.ln_2", # Step3-VL
             "model.qwen2_model.model.model.layers.{bid}.post_attention_layernorm", # Deepseek-OCR-2 qwen2
             "model.vision_tower.layers.{bid}.norm2", # muse-glimmer
+            "model.vision_tower.layers.{bid}.layernorm_after", # inkling2
+            "model.visual.backbone.layers.{bid}.ln_2", # inkling2
         ),
 
         MODEL_TENSOR.V_ENC_FFN_UP: (
+            "visual.encoder.layers.{bid}.mlp.fc1", # mage-vl
             "vision_model.encoder.layer.{bid}.mlp.fc1", # Nemotron Omni
             "vision.blocks.{bid}.mlp.w1_up", # deepseek4v (split from fused w1)
             "vision_encoder.blocks.{bid}.mlp.fc3", # dots3note
@@ -2238,6 +2395,7 @@ class TensorNameMap:
             "vision_model.transformer.resblocks.{bid}.mlp.c_fc", # Step3-VL
             "model.qwen2_model.model.model.layers.{bid}.mlp.up_proj", # Deepseek-OCR-2 qwen2
             "model.vision_tower.layers.{bid}.mlp.fc1", # muse-glimmer
+            "model.visual.backbone.layers.{bid}.mlp.c_fc", # inkling2
         ),
 
         MODEL_TENSOR.V_ENC_FFN_GATE: (
@@ -2252,6 +2410,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_ENC_FFN_DOWN: (
+            "visual.encoder.layers.{bid}.mlp.fc2", # mage-vl
             "vision_model.encoder.layer.{bid}.mlp.fc2", # Nemotron Omni
             "vision.blocks.{bid}.mlp.w2", # deepseek4v
             "vision_encoder.blocks.{bid}.mlp.fc2", # dots3note
@@ -2278,6 +2437,7 @@ class TensorNameMap:
             "vision_model.model.layers.{bid}.mlp.down_proj", # gemma4
             "vision_model.transformer.resblocks.{bid}.mlp.c_proj", # Step3-VL
             "model.vision_tower.layers.{bid}.mlp.fc2", # muse-glimmer
+            "model.visual.backbone.layers.{bid}.mlp.c_proj", # inkling2
         ),
 
 
@@ -2316,6 +2476,8 @@ class TensorNameMap:
             "vision_tower.vision_model.encoder.layers.{bid}.ls1", # InternVL
             "model.vision_tower.encoder.layer.{bid}.lambda_1", # Intern-S1
             "vision_model.transformer.resblocks.{bid}.ls_1", # Step3-VL
+            "model.vision_tower.layers.{bid}.lambda_1", # inkling2
+            "model.visual.backbone.layers.{bid}.ls_1", # inkling2
         ),
 
         MODEL_TENSOR.V_LAYER_SCALE_2: (
@@ -2323,6 +2485,8 @@ class TensorNameMap:
             "vision_tower.vision_model.encoder.layers.{bid}.ls2", # InternVL
             "model.vision_tower.encoder.layer.{bid}.lambda_2", # Intern-S1
             "vision_model.transformer.resblocks.{bid}.ls_2", # Step3-VL
+            "model.vision_tower.layers.{bid}.lambda_2", # inkling2
+            "model.visual.backbone.layers.{bid}.ls_2", # inkling2
         ),
 
         MODEL_TENSOR.V_LAYER_OUT_SCALE: (
@@ -2330,6 +2494,7 @@ class TensorNameMap:
         ),
 
         MODEL_TENSOR.V_PRE_NORM: (
+            "visual.layernorm_pre", # mage-vl
             "vision_tower.vision_model.pre_layrnorm",
             "vision_tower.ln_pre", # pixtral-hf
             "vision_encoder.ln_pre", # pixtral
@@ -2339,6 +2504,8 @@ class TensorNameMap:
             "vision_encoder.patch_embed.norm", # dots3note
             "vision_model.ln_pre", # Step3-VL
             "model.vision_tower.ln_pre", # muse-glimmer
+            "model.vision_tower.pre_layernorm", # inkling2
+            "model.visual.backbone.ln_pre", # inkling2
         ),
 
         MODEL_TENSOR.V_POST_NORM: (
@@ -2362,6 +2529,7 @@ class TensorNameMap:
             "vision_tower.post_trunk_norm", # dots.ocr
             "vision_encoder.post_trunk_norm", # dots3note
             "vit.perceive.after_rms", # HunyuanVL
+            "mm_projector.post_norm", # Kimi-K3.1
         ),
 
         MODEL_TENSOR.V_MM_INP_PROJ: (
@@ -2723,6 +2891,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.A_ENC_INP_PROJ: (
             "conformer.subsample_conv_projection.input_proj_linear", # gemma4
+            "perception.encoder.asr_encoder.pre_encode.proj", # nemotron-transcribe (feature stacking)
             "encoder.input_linear",
         ),
 
@@ -2737,13 +2906,16 @@ class TensorNameMap:
             "speaker_encoder.mfa.conv", # qwen3tts speaker encoder: multi-layer feature aggregation
         ),
 
-        MODEL_TENSOR.A_PRE_NORM: (),
+        MODEL_TENSOR.A_PRE_NORM: (
+            "perception.encoder.asr_encoder.embed_norm", # nemotron-transcribe
+        ),
 
         MODEL_TENSOR.A_POST_NORM: (
             "audio_tower.layer_norm", # ultravox
             "audio_tower.norm", # voxtral realtime
             "audio_encoder.dots_encoder.speech_encoder.layer_norm", # dots3note
             "audio_tower.ln_post", # qwen2omni
+            "perception.encoder.asr_encoder.final_norm", # nemotron-transcribe
             "encoder.layer_norm", # mimo-audio-tokenizer
             "encoder.lfm.lfm.embedding_norm", # lfm3a
         ),
@@ -2786,10 +2958,12 @@ class TensorNameMap:
 
         MODEL_TENSOR.A_ENC_ATTN_Q_NORM: (
             "encoder.lfm.lfm.layers.{bid}.self_attn.q_layernorm", # lfm3a
+            "perception.encoder.asr_encoder.layers.{bid}.attn.q_norm", # nemotron-transcribe
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_K_NORM: (
             "encoder.lfm.lfm.layers.{bid}.self_attn.k_layernorm", # lfm3a
+            "perception.encoder.asr_encoder.layers.{bid}.attn.k_norm", # nemotron-transcribe
         ),
 
         MODEL_TENSOR.A_ENC_ATTN_K_REL: (
@@ -2820,6 +2994,7 @@ class TensorNameMap:
             "encoder.lfm.lfm.layers.{bid}.operator_norm", # lfm3a
             "conformer.layers.{bid}.attention.pre_attn_norm", # gemma3n
             "sound_encoder.encoder.layers.{bid}.norm_self_att", # parakeet
+            "perception.encoder.asr_encoder.layers.{bid}.norm1", # nemotron-transcribe
             "encoder.layers.{bid}.attn.pre_norm", # granite_speech
             "encoder.layers.{bid}.self_attn_layer_norm", # mimo-audio-tokenizer
         ),
@@ -2833,6 +3008,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.attention.post", # gemma3n
             "conformer.layers.{bid}.self_attn.post", # gemma4
             "sound_encoder.encoder.layers.{bid}.self_attn.o_proj", # parakeet
+            "perception.encoder.asr_encoder.layers.{bid}.attn.out_proj", # nemotron-transcribe
             "encoder.layers.{bid}.attn.to_out", # granite_speech
             "encoder.layers.{bid}.self_attn.out_proj", # mimo-audio-tokenizer
         ),
@@ -2844,6 +3020,7 @@ class TensorNameMap:
             "encoder.lfm.lfm.layers.{bid}.ffn_norm", # lfm3a
             "conformer.layers.{bid}.attention.post_norm", # gemma3n
             "sound_encoder.encoder.layers.{bid}.norm_out", # parakeet
+            "perception.encoder.asr_encoder.layers.{bid}.norm2", # nemotron-transcribe
             "encoder.layers.{bid}.post_norm", # granite_speech
             "encoder.layers.{bid}.final_layer_norm", # mimo-audio-tokenizer
         ),
@@ -2874,6 +3051,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.ffw_layer_start.ffw_layer_1", # gemma3n
             "conformer.layers.{bid}.feed_forward1.ffw_layer_1", # gemma4
             "sound_encoder.encoder.layers.{bid}.feed_forward1.linear1", # parakeet
+            "perception.encoder.asr_encoder.layers.{bid}.ffn.net.0", # nemotron-transcribe
             "encoder.layers.{bid}.ff1.up_proj", # granite_speech
             "encoder.layers.{bid}.fc1", # mimo-audio-tokenizer
         ),
@@ -2893,6 +3071,7 @@ class TensorNameMap:
             "conformer.layers.{bid}.ffw_layer_start.ffw_layer_2", # gemma3n
             "conformer.layers.{bid}.feed_forward1.ffw_layer_2", # gemma4
             "sound_encoder.encoder.layers.{bid}.feed_forward1.linear2", # parakeet
+            "perception.encoder.asr_encoder.layers.{bid}.ffn.net.3", # nemotron-transcribe
             "encoder.layers.{bid}.ff1.down_proj", # granite_speech
             "encoder.layers.{bid}.fc2", # mimo-audio-tokenizer
         ),
@@ -2923,6 +3102,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.A_ENC_DOWNSAMPLE_CONV: (
             "encoder.down_sample_layer.0", # mimo-audio-tokenizer
+            "audio_encoder_proj.temporal", # higgs-audio
         ),
 
         MODEL_TENSOR.A_ENC_DOWNSAMPLE_NORM: (
@@ -2976,6 +3156,7 @@ class TensorNameMap:
             "mlp.model.{bid}", # lfm3a
             "audio_tower.proj{bid}", # qwen3omni
             "sound_projection.linear{bid}", # parakeet (linear1, linear2)
+            "audio_encoder_proj.linear{bid}", # higgs-audio (linear1, linear2)
         ),
 
         MODEL_TENSOR.A_MMPROJ_FC: (
@@ -2983,6 +3164,7 @@ class TensorNameMap:
             "audio_tower.proj", # qwen2omni
             "model.audio_tower.output_proj", # gemma4
             "speaker_encoder.fc", # qwen3tts speaker encoder: final speaker embedding projection
+            "perception.proj", # nemotron-transcribe
         ),
 
         MODEL_TENSOR.A_MM_NORM_PRE: (
@@ -3105,11 +3287,84 @@ class TensorNameMap:
 
         MODEL_TENSOR.A_ENC_MEL_FILTERS: (
             "sound_encoder.encoder.feature_extractor.featurizer.fb", # parakeet
+            "perception.preprocessor.featurizer.fb", # nemotron-transcribe
         ),
 
         MODEL_TENSOR.A_ENC_WINDOW: (
             "sound_encoder.encoder.feature_extractor.featurizer.window", # parakeet
+            "perception.preprocessor.featurizer.window", # nemotron-transcribe
         ),
+
+        MODEL_TENSOR.A_ENC_ATTN_QKV: (
+            "perception.encoder.asr_encoder.layers.{bid}.attn.w_qkv", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_INP_PROJ: (
+            "perception.encoder.diarization_model.encoder.pre_encode.proj", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_PRE_NORM: (
+            "perception.encoder.diarization_model.encoder.embed_norm", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_POST_NORM: (
+            "perception.encoder.diarization_model.encoder.final_norm", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_ATTN_NORM: (
+            "perception.encoder.diarization_model.encoder.layers.{bid}.norm1", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_ATTN_QKV: (
+            "perception.encoder.diarization_model.encoder.layers.{bid}.attn.w_qkv", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_ATTN_OUT: (
+            "perception.encoder.diarization_model.encoder.layers.{bid}.attn.out_proj", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_FFN_NORM: (
+            "perception.encoder.diarization_model.encoder.layers.{bid}.norm2", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_FFN_UP: (
+            "perception.encoder.diarization_model.encoder.layers.{bid}.ffn.net.0", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_FFN_DOWN: (
+            "perception.encoder.diarization_model.encoder.layers.{bid}.ffn.net.3", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_HEAD_PROJ: (
+            "perception.encoder.diarization_model.sortformer_modules.encoder_proj", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_HEAD_UPSAMPLE: (
+            "perception.encoder.diarization_model.sortformer_modules.subpixel_upsample", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_HEAD_FC1: (
+            "perception.encoder.diarization_model.sortformer_modules.first_hidden_to_hidden", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_HEAD_FC2: (
+            "perception.encoder.diarization_model.sortformer_modules.single_hidden_to_spks", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_SPK_SIL_EMB: (
+            "perception.encoder.diarization_model.sortformer_modules.learnable_sil_emb", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_FUSION_ASR_NORM: (
+            "perception.encoder.asr_norm", # nemotron-transcribe
+        ),
+
+        MODEL_TENSOR.A_FUSION_SPK_NORM: (
+            "perception.encoder.diar_norm", # nemotron-transcribe
+        ),
+
+        # generated in conversion code (nemotron-transcribe)
+        MODEL_TENSOR.A_FUSION_SPK_KERNEL: (),
 
         MODEL_TENSOR.A_MM_EMBEDDING: (
             "model.embed_audio.embedding", # gemma3n
@@ -3220,145 +3475,6 @@ class TensorNameMap:
         MODEL_TENSOR.ATTN_V_EXP: (
             "model.layers.{bid}.self_attn.v_experts",  # k2-horizon
         ),
-        MODEL_TENSOR.ATTN_REL: (
-            "model.layers.{bid}.self_attn.r_proj",                       # inkling2
-            "model.layers.{bid}.attn.wr_du",                             # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_REL_BIAS: (
-            "model.layers.{bid}.self_attn.rel_logits_proj.proj",         # inkling2
-            "model.layers.{bid}.attn.rel_logits_proj.proj",              # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_Q_CLIP: (
-            "model.layers.{bid}.self_attn.q_l2_clip.scale",              # inkling2
-            "model.layers.{bid}.attn.q_l2_clip.scale",                   # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_REL_CLIP: (
-            "model.layers.{bid}.self_attn.rel_l2_clip.scale",            # inkling2
-            "model.layers.{bid}.attn.rel_l2_clip.scale",                 # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_SINK_PROJ: (
-            "model.layers.{bid}.self_attn.sink_proj",                    # inkling2
-            "model.layers.{bid}.attn.attn_sink_proj",                    # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_Q_INP_NORM: (
-            "model.layers.{bid}.q_input_layernorm",                      # inkling2
-            "model.layers.{bid}.q_input_norm",                           # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_K_INP_NORM: (
-            "model.layers.{bid}.k_input_layernorm",                      # inkling2
-            "model.layers.{bid}.k_input_norm",                           # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_V_INP_NORM: (
-            "model.layers.{bid}.v_input_layernorm",                      # inkling2
-            "model.layers.{bid}.v_input_norm",                           # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_K_CONV: (
-            "model.layers.{bid}.self_attn.k_sconv.conv1d",               # inkling2
-            "model.layers.{bid}.attn.k_sconv",                           # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_V_CONV: (
-            "model.layers.{bid}.self_attn.v_sconv.conv1d",               # inkling2
-            "model.layers.{bid}.attn.v_sconv",                           # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_K_CONV_PROJ: (
-            "model.layers.{bid}.self_attn.k_sconv.weight_proj",          # inkling2
-            "model.layers.{bid}.attn.k_sconv.weight_proj",               # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_V_CONV_PROJ: (
-            "model.layers.{bid}.self_attn.v_sconv.weight_proj",          # inkling2
-            "model.layers.{bid}.attn.v_sconv.weight_proj",               # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_POST_CONV: (
-            "model.layers.{bid}.post_attention_convolution.conv1d",      # inkling2
-            "model.layers.{bid}.attn_sconv",                             # inkling2
-        ),
-
-        MODEL_TENSOR.ATTN_RES_QUERY: (
-            "model.layers.{bid}.attention_input.query",                  # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_Q_CTRL_DOWN: (
-            "model.layers.{bid}.q_controller.down_proj",                 # inkling2
-            "model.layers.{bid}.controllers.attn.down_weight",           # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_Q_CTRL_GAIN: (
-            "model.layers.{bid}.q_controller.gain_proj",                 # inkling2
-            "model.layers.{bid}.controllers.attn.gain_weight",           # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_Q_CTRL_FORGET: (
-            "model.layers.{bid}.q_controller.forget_proj",               # inkling2
-            "model.layers.{bid}.controllers.attn.forget_weight",         # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_K_CTRL_DOWN: (
-            "model.layers.{bid}.k_controller.down_proj",                 # inkling2
-            "model.layers.{bid}.controllers.k.down_weight",              # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_K_CTRL_GAIN: (
-            "model.layers.{bid}.k_controller.gain_proj",                 # inkling2
-            "model.layers.{bid}.controllers.k.gain_weight",              # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_K_CTRL_FORGET: (
-            "model.layers.{bid}.k_controller.forget_proj",               # inkling2
-            "model.layers.{bid}.controllers.k.forget_weight",            # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_V_CTRL_DOWN: (
-            "model.layers.{bid}.v_controller.down_proj",                 # inkling2
-            "model.layers.{bid}.controllers.v.down_weight",              # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_V_CTRL_GAIN: (
-            "model.layers.{bid}.v_controller.gain_proj",                 # inkling2
-            "model.layers.{bid}.controllers.v.gain_weight",              # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_V_CTRL_FORGET: (
-            "model.layers.{bid}.v_controller.forget_proj",               # inkling2
-            "model.layers.{bid}.controllers.v.forget_weight",            # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_FFN_CTRL_DOWN: (
-            "model.layers.{bid}.mlp_controller.down_proj",               # inkling2
-            "model.layers.{bid}.controllers.mlp.down_weight",            # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_FFN_CTRL_GAIN: (
-            "model.layers.{bid}.mlp_controller.gain_proj",               # inkling2
-            "model.layers.{bid}.controllers.mlp.gain_weight",            # inkling2
-        ),
-
-        MODEL_TENSOR.LOOP_FFN_CTRL_FORGET: (
-            "model.layers.{bid}.mlp_controller.forget_proj",             # inkling2
-            "model.layers.{bid}.controllers.mlp.forget_weight",          # inkling2
-        ),
-
-        MODEL_TENSOR.FFN_POST_CONV: (
-            "model.layers.{bid}.post_mlp_convolution.conv1d",            # inkling2
-            "model.layers.{bid}.mlp_sconv",                              # inkling2
-        ),
-
-        MODEL_TENSOR.FFN_RES_QUERY: (
-            "model.layers.{bid}.mlp_input.query",                        # inkling2
-            "model.attn_res.mlp_queries.{bid}",                          # inkling2
-        ),
-
     }
 
     # architecture-specific block mappings

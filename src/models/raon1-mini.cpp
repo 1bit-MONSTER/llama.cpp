@@ -4,8 +4,6 @@
 
 #include "llama-memory-recurrent.h"
 
-#include <algorithm>
-
 void llama_model_raon1_mini::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,    hparams.n_embd_head_k_mla_impl);
@@ -178,7 +176,7 @@ void llama_model_raon1_mini::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_raon1_mini::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
 // decay gate from x = f_b(f_a(cur)) + dt_bias; ssm_a holds -exp(A_log)
@@ -200,47 +198,6 @@ ggml_tensor * llama_model_raon1_mini::graph::build_rda_gate(ggml_tensor * x, ggm
     return ggml_neg(ctx0, ggml_softplus(ctx0, ggml_neg(ctx0, x)));
 }
 
-// causal conv1d over one of Q/K/V; `qkv` selects which third of the conv state row is used.
-// Same as kimi-k3's (this tree has no shared build_kda_conv1d): group s of the conv state holds
-// the window s tokens back, for the recurrent rollback ([TAG_RECURRENT_ROLLBACK_SPLITS]).
-static ggml_tensor * raon1_conv1d(ggml_cgraph * gf, ggml_context * ctx0,
-                                  ggml_tensor * conv_states_all, ggml_tensor * conv_state_all,
-                                  int64_t qkv, ggml_tensor * x_proj, ggml_tensor * conv_w,
-                                  int64_t d_conv, int64_t head_dim, int64_t n_head,
-                                  int64_t n_seq_tokens, int64_t n_seqs, int64_t n_tokens, int64_t kv_head,
-                                  int64_t mem_size, int64_t K_rs) {
-    const int64_t d_inner         = head_dim * n_head;
-    const int64_t conv_state_size = (d_conv - 1) * d_inner;
-    const int64_t n_embd_r_total  = 3 * conv_state_size;
-
-    ggml_tensor * conv_state_x = ggml_view_3d(ctx0, conv_state_all, d_conv - 1, d_inner, n_seqs,
-        (d_conv - 1)   * ggml_element_size(conv_state_all),
-        n_embd_r_total * ggml_element_size(conv_state_all),
-        qkv * conv_state_size * ggml_element_size(conv_state_all));
-
-    ggml_tensor * x_3d   = ggml_reshape_3d(ctx0, x_proj, d_inner, n_seq_tokens, n_seqs);
-    ggml_tensor * conv_x = ggml_concat(ctx0, conv_state_x, ggml_transpose(ctx0, x_3d), 0);
-
-    for (int64_t s = 0; s < K_rs; ++s) {
-        const int64_t s_idx = std::max<int64_t>(0, n_seq_tokens - s);
-        ggml_tensor * conv_x_s = ggml_view_3d(ctx0, conv_x, d_conv - 1, d_inner, n_seqs,
-            conv_x->nb[1], conv_x->nb[2], s_idx * conv_x->nb[0]);
-        ggml_build_forward_expand(gf,
-            ggml_cpy(ctx0, conv_x_s,
-                ggml_view_3d(ctx0, conv_states_all, d_conv - 1, d_inner, n_seqs,
-                    (d_conv - 1)   * ggml_element_size(conv_states_all),
-                    n_embd_r_total * ggml_element_size(conv_states_all),
-                    ((s * mem_size + kv_head) * n_embd_r_total + qkv * conv_state_size) * ggml_element_size(conv_states_all))));
-    }
-
-    ggml_tensor * conv_weight = ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner);
-    ggml_tensor * Xcur = ggml_ssm_conv(ctx0, conv_x, conv_weight);
-    Xcur = ggml_reshape_2d(ctx0, Xcur, d_inner, n_tokens);
-    Xcur = ggml_silu(ctx0, Xcur);
-
-    return ggml_reshape_4d(ctx0, Xcur, head_dim, n_head, n_seq_tokens, n_seqs);
-}
-
 // Raon delta attention: a gated delta-rule layer whose write gate differs from its erase gate
 ggml_tensor * llama_model_raon1_mini::graph::build_rda_layer(
         ggml_tensor * cur, const llama_layer & layer, llm_graph_input_rs * inp_rs, int il) {
@@ -250,20 +207,15 @@ ggml_tensor * llama_model_raon1_mini::graph::build_rda_layer(
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
     const int64_t n_seqs       = ubatch.n_seqs;
 
-    const auto *  mctx_cur = inp_rs->mctx;
-    const int64_t kv_head  = mctx_cur->get_head();
-    const int64_t mem_size = mctx_cur->get_size();
-    const int64_t K_rs     = (int64_t) cparams.n_rs_seq + 1;
-
-    ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+    ggml_tensor * conv_states_all = inp_rs->mctx->get_r_l(il);
     ggml_tensor * conv_states_seq = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
 
-    ggml_tensor * Qcur = raon1_conv1d(gf, ctx0, conv_states_all, conv_states_seq, 0, build_lora_mm(layer.wq, cur),
-            layer.ssm_q_conv, d_conv, head_dim, n_head, n_seq_tokens, n_seqs, n_tokens, kv_head, mem_size, K_rs);
-    ggml_tensor * Kcur = raon1_conv1d(gf, ctx0, conv_states_all, conv_states_seq, 1, build_lora_mm(layer.wk, cur),
-            layer.ssm_k_conv, d_conv, head_dim, n_head, n_seq_tokens, n_seqs, n_tokens, kv_head, mem_size, K_rs);
-    ggml_tensor * Vcur = raon1_conv1d(gf, ctx0, conv_states_all, conv_states_seq, 2, build_lora_mm(layer.wv, cur),
-            layer.ssm_v_conv, d_conv, head_dim, n_head, n_seq_tokens, n_seqs, n_tokens, kv_head, mem_size, K_rs);
+    ggml_tensor * Qcur = build_kda_conv1d(inp_rs, conv_states_all, conv_states_seq, 0, build_lora_mm(layer.wq, cur),
+            layer.ssm_q_conv, d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+    ggml_tensor * Kcur = build_kda_conv1d(inp_rs, conv_states_all, conv_states_seq, 1, build_lora_mm(layer.wk, cur),
+            layer.ssm_k_conv, d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+    ggml_tensor * Vcur = build_kda_conv1d(inp_rs, conv_states_all, conv_states_seq, 2, build_lora_mm(layer.wv, cur),
+            layer.ssm_v_conv, d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
     cb(Qcur, "rda_q_conv", il);
     cb(Kcur, "rda_k_conv", il);
     cb(Vcur, "rda_v_conv", il);
@@ -296,7 +248,7 @@ ggml_tensor * llama_model_raon1_mini::graph::build_rda_layer(
     ggml_tensor * g2 = build_lora_mm(layer.ssm_g, cur);
 
     // scan and state update
-    ggml_tensor * ssm_states_all = mctx_cur->get_s_l(il);
+    ggml_tensor * ssm_states_all = inp_rs->mctx->get_s_l(il);
     ggml_tensor * state = build_rs(inp_rs, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head, n_seqs);
 
@@ -425,7 +377,7 @@ ggml_tensor * llama_model_raon1_mini::graph::build_mla_layer(
     q = ggml_concat(ctx0, q_nope, q_extra, 0);
     latent = ggml_reshape_3d(ctx0, latent, rank, 1, n_tokens);
     ggml_tensor * k = ggml_concat(ctx0, latent, extra, 0);
-    ggml_tensor * out = build_attn(inp_attn_k, nullptr, nullptr, nullptr, q, k, latent,
+    ggml_tensor * out = build_attn(inp_attn_k, nullptr, nullptr, q, k, latent,
             nullptr, nullptr, layer.wv_b, 1.0f/sqrtf(nk), il);
     out = ggml_mul(ctx0, out, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, cur)));
     cb(out, "mla_gated", il);
@@ -456,8 +408,7 @@ ggml_tensor * llama_model_raon1_mini::graph::build_situ_ffn(
     return cur;
 }
 
-llama_model_raon1_mini::graph::graph(const llama_model & model, const llm_graph_params & params) :
-    llm_build_delta_net_base(params), model(model) {
+llama_model_raon1_mini::graph::graph(const llm_graph_params & params) : llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nm = hc - 1;
     helmert = nullptr;

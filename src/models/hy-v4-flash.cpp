@@ -552,7 +552,7 @@ llama_model_hy_v4_flash::graph::build_hc_pre(
 
     ggml_tensor * flat = ggml_reshape_2d(ctx0, x, hc * n_embd, nt);
     ggml_tensor * flat_norm = ggml_rms_norm(ctx0, flat, hparams.f_norm_rms_eps);
-    ggml_tensor * mixes = ggml_mul_mat(ctx0, hc_fn, flat_norm);
+    ggml_tensor * mixes = build_lora_mm(hc_fn, flat_norm);
     cb(mixes, "hc_mixes", il);
 
     ggml_tensor * scale_pre  = hy_v4_flash_view_1d(ctx0, hc_scale, 1, 0);
@@ -617,7 +617,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_hc_head(
 
     ggml_tensor * flat = ggml_reshape_2d(ctx0, x, hc * n_embd, nt);
     ggml_tensor * flat_norm = ggml_rms_norm(ctx0, flat, hparams.f_norm_rms_eps);
-    ggml_tensor * mixes = ggml_mul_mat(ctx0, hc_fn, flat_norm);
+    ggml_tensor * mixes = build_lora_mm(hc_fn, flat_norm);
     cb(mixes, "hc_head_mixes", -1);
 
     ggml_tensor * pre = ggml_mul(ctx0, mixes, hc_scale);
@@ -804,41 +804,10 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
         cells = ggml_concat(ctx0, cells, tail, 0);
     }
 
-    ggml_tensor * sel = build_cells_mask(kq_mask, cells, il);
+    ggml_tensor * sel = build_top_k_mask(kq_mask, cells, il);
     cb(sel, "indexer_sel", il);
 
     return sel;
-}
-
-// keep the -inf of the original mask everywhere except on the picked cells
-// mirrors the non-fused path of build_attn for the DSA input, where top_k is a [n_top, n_batch] index tensor
-// and here `cells` is the same shape, already expanded to the pools' cells
-ggml_tensor * llama_model_hy_v4_flash::graph::build_cells_mask(
-        ggml_tensor * kq_mask, ggml_tensor * cells, int il) const {
-    cells = ggml_cont(ctx0, cells);
-
-    // [1, n_kv, n_batch, n_stream]
-    ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
-    kq_mask_all = ggml_view_4d(ctx0, kq_mask_all, 1, kq_mask_all->ne[0], kq_mask_all->ne[1], kq_mask_all->ne[3],
-            kq_mask_all->nb[0], kq_mask_all->nb[1], kq_mask_all->nb[2], 0);
-
-    // [n_sel, n_batch] -> [n_sel, n_batch, n_stream, 1]
-    ggml_tensor * cells_4d = ggml_reshape_4d(ctx0, cells, cells->ne[0], cells->ne[1], 1, 1);
-    if (kq_mask->ne[3] > 1) {
-        cells_4d = ggml_cont(ctx0, ggml_repeat_4d(ctx0, cells_4d, cells->ne[0], cells->ne[1], 1, kq_mask->ne[3]));
-    }
-    ggml_tensor * cells_idx = ggml_view_4d(ctx0, cells_4d, cells_4d->ne[0], cells_4d->ne[1], cells_4d->ne[3], 1,
-            cells_4d->nb[1], cells_4d->nb[2], cells_4d->nb[3], 0);
-
-    ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, cells_4d->ne[0], cells_4d->ne[1], cells_4d->ne[3]);
-    zeros = ggml_fill(ctx0, zeros, 0.0f);
-
-    // set_rows: [1, n_kv, n_batch, n_stream] <- zeros at the picked cells
-    ggml_tensor * mask = ggml_set_rows(ctx0, kq_mask_all, zeros, cells_idx);
-    mask = ggml_view_4d(ctx0, mask, mask->ne[1], mask->ne[2], 1, mask->ne[3],
-            mask->nb[2], mask->nb[3], mask->nb[3], 0);
-
-    return ggml_add(ctx0, mask, kq_mask);
 }
 
 ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
@@ -883,19 +852,16 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
         q_pe = hy_v4_flash_rope_to_neox(ctx0, q_pe);
         k_pe = hy_v4_flash_rope_to_neox(ctx0, k_pe);
     }
-    // same rope the sibling hy_v4 arch applies: the layer's own base, so a cparams override reaches it
-    q_pe = ggml_rope_ext(ctx0, q_pe, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow);
+    q_pe = build_rope(q_pe, inp_pos, il);
     cb(q_pe, "q_pe", il);
-    k_pe = ggml_rope_ext(ctx0, k_pe, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow);
+    k_pe = build_rope(k_pe, inp_pos, il);
     cb(k_pe, "k_pe", il);
 
     kv_cmpr = build_norm(kv_cmpr, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(kv_cmpr, "kv_cmpr", il);
 
     q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
-    ggml_tensor * q_nope_absorbed = ggml_mul_mat(ctx0, layer.wk_b, q_nope);
+    ggml_tensor * q_nope_absorbed = build_lora_mm(layer.wk_b, q_nope);
     q_nope_absorbed = ggml_permute(ctx0, q_nope_absorbed, 0, 2, 1, 3);
 
     // rope goes last so build_rope_shift() can shift the cache in place
@@ -909,7 +875,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
 
     if (hparams.is_swa(il)) {
         attn = build_attn(inp_attn->get_swa(),
-                nullptr, nullptr, nullptr,
+                nullptr, nullptr,
                 Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, layer.wv_b, kq_scale, il);
     } else {
         // as build_attn of the DSA input, with the cells of the picked pools instead of a top-k of cells
@@ -921,19 +887,15 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
         ggml_build_forward_expand(gf, Kcur);
         ggml_build_forward_expand(gf, mctx_mla->cpy_k(ctx0, Kcur, inp_dsa->get_k_idxs_mla(), il));
 
-        // the mask the layer would use, of the same type as the indexer mask, as build_attn does
-        ggml_tensor * kq_mask = inp_dsa->get_kq_mask_mla();
-        if (inp_dsa->get_kq_mask_lid()->type == kq_mask->type) {
-            kq_mask = inp_dsa->get_kq_mask_lid();
-        }
-
         ggml_tensor * sel = build_pool_select(cur, qr, inp_pos, freq_base_l, layer,
-                inp_attn, inp_pool, kq_mask, il);
+                inp_attn, inp_pool, inp_dsa->self_attn_mask_mla.raw, il);
+
+        const int64_t n_sel = hparams.indexer_top_k;
 
         ggml_tensor * k = mctx_mla->get_k(ctx0, il);
         ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-        attn = build_attn_mha(Qcur, k, v, nullptr, sel, layer.attn_sinks, layer.wv_b, sel->ne[0], kq_scale, il);
+        attn = build_attn_mha(Qcur, k, v, sel, nullptr, nullptr, nullptr, layer.attn_sinks, layer.wv_b, n_sel, kq_scale, il);
     }
     cb(attn, "attn_kqv", il);
 
@@ -983,9 +945,9 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_latent_moe(
     }
 
     ggml_tensor * shexp = build_ffn(cur,
-            layer.ffn_up_shexp,   NULL, NULL,
-            layer.ffn_gate_shexp, NULL, NULL,
-            layer.ffn_down_shexp, NULL, NULL,
+            layer.ffn_up_shexp,   NULL,
+            layer.ffn_gate_shexp, NULL,
+            layer.ffn_down_shexp, NULL,
             NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
     cb(shexp, "ffn_shexp", il);
 
@@ -1075,9 +1037,9 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
-                    layer.ffn_up,   NULL, NULL,
-                    layer.ffn_gate, NULL, NULL,
-                    layer.ffn_down, NULL, NULL,
+                    layer.ffn_up,   NULL,
+                    layer.ffn_gate, NULL,
+                    layer.ffn_down, NULL,
                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
         } else {
             cur = build_latent_moe(model, cur, il);

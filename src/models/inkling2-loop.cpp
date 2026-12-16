@@ -73,12 +73,12 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
     for (uint32_t il = core_start; il < core_end; ++il) {
         auto & l = loop_layers[il - core_start];
         // the q, k, v and ffn message queries
-        l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NOT_REQUIRED);
+        l.msg_query = create_tensor(tn(LLM_TENSOR_LOOP_MSG_QUERY, "weight", il), {n_embd, LOOP_CTRL_COUNT}, TENSOR_NOT_REQUIRED | TENSOR_NO_SCALE);
         if (!l.msg_query) {
             if (!msg_res) {
                 const int64_t n_core = core_end - core_start;
-                msg_res = create_tensor(tn(LLM_TENSOR_LOOP_RES_QUERY,    "weight"), {n_embd, 2*n_core}, 0);
-                msg_kv  = create_tensor(tn(LLM_TENSOR_LOOP_KV_RES_QUERY, "weight"), {n_embd, 2*n_core}, 0);
+                msg_res = create_tensor(tn(LLM_TENSOR_LOOP_RES_QUERY,    "weight"), {n_embd, 2*n_core}, TENSOR_NO_SCALE);
+                msg_kv  = create_tensor(tn(LLM_TENSOR_LOOP_KV_RES_QUERY, "weight"), {n_embd, 2*n_core}, TENSOR_NO_SCALE);
             }
             l.msg_res = msg_res;
             l.msg_kv  = msg_kv;
@@ -107,7 +107,7 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
 // the four queries of loop layer i: the file's own loop_msg_query when it has one, else the upstream export's
@@ -126,14 +126,15 @@ ggml_tensor * llama_model_inkling2_loop::graph::loop_msg(const loop_layer & loop
     return ggml_concat(ctx0, qk, vf, 1);
 }
 
-llama_model_inkling2_loop::graph::graph(const llama_model_inkling2_loop & m, const llm_graph_params & params) : llama_model_inkling2::graph(m, params, no_build{}) {
+llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama_model_inkling2::graph(params, no_build{}) {
+    const auto & m = static_cast<const llama_model_inkling2_loop &>(model);
     const int start = m.core_start;
     const int end   = m.core_end;
 
     auto * cur = build_inputs();
     std::vector<ggml_tensor *> blocks;
 
-    // DFlash2/DSpark target features are indexed by layer visit, not by cache slot
+    // DSpark target features are indexed by layer visit, not by cache slot
     int visit = 0;
 
     for (int il = 0; il < start; ++il) {
