@@ -1470,14 +1470,20 @@ static bool build_mul_mat_dispatch(const DispatchMatchContext & context,
     // Packing reads the activation through its own conversion, so it must not be combined with the row-padded densify
     // below: that path binds the packed transient as the activation and packing would overwrite it with a pass over the
     // strided source. Element-wise weights never pack, so this only rules out an untested combination.
-    const bool pack_rows = match.token_count <= 5 && match.output_size % 64 == 0 &&
-                           match.weight->alias_source.value < 0 && !match.strided_activation &&
-                           !weight_has_native_layout_reader(context.graph, *match.weight) &&
-                           dispatch_weight_layout_eligible(*match.weight);  // AMD
+    const bool has_aligned_input = match.input_size % 256 == 0;
+    const bool has_aligned_output = match.output_size % 64 == 0;
+    const bool has_direct_weight = match.weight->alias_source.value < 0;
+    const bool can_transform_weight = dispatch_weight_layout_eligible(*match.weight);
+    const bool layout_ok = has_direct_weight && !match.strided_activation &&
+                           !weight_has_native_layout_reader(context.graph, *match.weight) && can_transform_weight;
+    const bool parent_pack_rows = match.token_count <= 5 && has_aligned_output && layout_ok;  // AMD
+    // R1 (#181, b148 3939e6be4): row64 weights under the model policy for aligned dense mats.
+    const bool target_pack_rows = context.row64_weight_policy && has_aligned_input && has_aligned_output && layout_ok;
+    const bool pack_rows = parent_pack_rows || target_pack_rows;
     const bool can_pack_q4 = pack_rows && match.weight_format == CommonMulMatWeightFormat::Q4K;
     const bool can_pack_q6 = pack_rows && match.weight_format == CommonMulMatWeightFormat::Q6K;
-    bool       pack_q4     = false;
-    bool       pack_q6     = false;
+    bool       pack_q4     = target_pack_rows && can_pack_q4;
+    bool       pack_q6     = target_pack_rows && can_pack_q6;
     DispatchBinding activation = { match.input->id, 0, match.input->byte_count };
     if (match.strided_activation) {
         // The producer handed us a row-padded view (each row dense, the rows gapped). The kernels bind a packed 2-D tile,
@@ -1492,14 +1498,14 @@ static bool build_mul_mat_dispatch(const DispatchMatchContext & context,
         dispatch_match.dispatches.push_back(std::move(densify));
         activation = { packed_activation, 0, packed_bytes };
     }
-    if (can_pack_q4 || can_pack_q6) {
+    if ((can_pack_q4 || can_pack_q6) && match.token_count <= 5) {
         if (common_prepare_q8_1_x4_input(context, *match.input, match.input_size, match.token_count,
                                          dispatch_match, activation, q8_policy)) {
             pack_q4 = can_pack_q4;
             pack_q6 = can_pack_q6;
             dispatch.kernel.compile_parameters.emplace("ggml.mul_mat.activation_format",
                                                        std::to_string(GGML_TYPE_Q8_1));
-        } else if (q8_policy == CommonQ8ActivationPolicy::AllowStandaloneQuantize) {
+        } else if (q8_policy == CommonQ8ActivationPolicy::AllowStandaloneQuantize && !target_pack_rows) {
             return false;
         }
     }
@@ -1610,17 +1616,25 @@ static bool match_mul_mat_postops_dispatch(const DispatchMatchContext & context,
                                                common_to_config_value(match.input_size));
     dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_postops.output_size",
                                                common_to_config_value(match.output_size));
-    const bool pack_rows = match.token_count <= 5 && match.output_size % 64 == 0 &&
-                           match.weight->alias_source.value < 0 && dispatch_weight_layout_eligible(*match.weight);  // AMD: layout eligibility
+    const bool has_aligned_input = match.input_size % 256 == 0;
+    const bool has_aligned_output = match.output_size % 64 == 0;
+    const bool has_direct_weight = match.weight->alias_source.value < 0;
+    const bool can_transform_weight = dispatch_weight_layout_eligible(*match.weight);  // AMD: layout eligibility
+    const bool parent_pack_rows = match.token_count <= 5 && has_aligned_output && has_direct_weight &&
+                                  can_transform_weight;
+    // R1 (#181, b148 3939e6be4): row64 weights under the model policy for aligned dense mats.
+    const bool target_pack_rows = context.row64_weight_policy && has_aligned_input && has_aligned_output &&
+                                  has_direct_weight && can_transform_weight;
+    const bool pack_rows = parent_pack_rows || target_pack_rows;
     const bool can_pack_q4 = pack_rows && match.weight_format == CommonMulMatWeightFormat::Q4K;
     const bool can_pack_q6 = pack_rows && match.weight_format == CommonMulMatWeightFormat::Q6K;
-    bool       pack_q4     = false;
-    bool       pack_q6     = false;
+    bool       pack_q4     = target_pack_rows && can_pack_q4;
+    bool       pack_q6     = target_pack_rows && can_pack_q6;
     DispatchBinding activation = { match.input->id, 0, match.input->byte_count };
     if (match.requires_q8_activation && !can_pack_q4 && !can_pack_q6) {
         return false;
     }
-    if (can_pack_q4 || can_pack_q6) {
+    if ((can_pack_q4 || can_pack_q6) && match.token_count <= 5) {
         if (common_prepare_q8_1_x4_input(context, *match.input, match.input_size, match.token_count,
                                          dispatch_match, activation,
                                          CommonQ8ActivationPolicy::ExistingAlternateOnly)) {
@@ -1630,7 +1644,8 @@ static bool match_mul_mat_postops_dispatch(const DispatchMatchContext & context,
                                                        std::to_string(GGML_TYPE_Q8_1));
         }
     }
-    if (match.requires_q8_activation && !pack_q4 && !pack_q6) {
+    const bool has_q8_activation = activation.value != match.input->id;
+    if (match.requires_q8_activation && !has_q8_activation) {
         return false;
     }
     if (!pack_q4 && !pack_q6 &&
