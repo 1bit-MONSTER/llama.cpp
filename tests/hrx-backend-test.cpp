@@ -14052,6 +14052,23 @@ static void run_graph_match_empty_expert_views_checks() {
     REQUIRE(!lookup.program->match_current_graph(*graph).valid());
     last_view->view_offs -= sizeof(float);
     REQUIRE(lookup.program->match_current_graph(*graph).valid());
+    // Non-empty source (#140): an empty view whose slot offset lies past the source's byte span still accesses no
+    // bytes, so the span bounds check is skipped for it; a changed recorded alias offset must still fail.
+    ggml_tensor * full_source  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 8, 1);
+    ggml_tensor * full_experts = ggml_scale(ctx, full_source, 2.0f);
+    ggml_cgraph * full_graph   = ggml_new_graph(ctx);
+    full_graph->uid            = 3004;
+    ggml_build_forward_expand(full_graph, full_experts);
+    ggml_tensor * past_end_view = ggml_view_2d(ctx, full_experts, 2048, 0, full_experts->nb[2],
+                                               full_experts->nb[2] + sizeof(float));
+    ggml_build_forward_expand(full_graph, past_end_view);
+    auto full_lookup = cache.get_or_build(*full_graph, ggml::hrx::get_qwen_kernel_corpus(), "gfx1151");
+    REQUIRE(full_lookup.valid());
+    REQUIRE(full_lookup.program->match_current_graph(*full_graph).valid());
+    past_end_view->view_offs += sizeof(float);
+    REQUIRE(!full_lookup.program->match_current_graph(*full_graph).valid());
+    past_end_view->view_offs -= sizeof(float);
+    REQUIRE(full_lookup.program->match_current_graph(*full_graph).valid());
     ggml_free(ctx);
 }
 
@@ -16609,6 +16626,7 @@ int main(int argc, char ** argv) {
         { "command_program_kernel_dump", [] { run_command_program_kernel_dump_checks(); } },
         { "command_shape_hash", [] { run_command_shape_hash_checks(); } },
         { "graph_program_cache_uid_mismatch", [] { run_graph_program_cache_uid_mismatch_checks(); } },
+        { "graph_match_empty_expert_views", [] { run_graph_match_empty_expert_views_checks(); } },
         { "graph_match_hash_collision", [] { run_graph_match_hash_collision_checks(); } },
         { "graph_match_bijection", [] { run_graph_match_bijection_checks(); } },
         { "validated_graph_uid_match", [] { run_validated_graph_uid_match_checks(); } },
