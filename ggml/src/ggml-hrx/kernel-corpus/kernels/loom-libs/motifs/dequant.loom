@@ -11550,9 +11550,15 @@ func.def inline @ggml_dequant_f16_vector4(%iq4nl_table: vector<16xi8>, %iq3s_gri
   %is_iq1_m = index.cmp eq, %weight_format, %iq1_m_format : index
   %is_q2 = index.cmp eq, %weight_format, %q2_format : index
   %is_q3 = index.cmp eq, %weight_format, %c3 : index
-  %is_q4 = index.cmp eq, %weight_format, %c4 : index
+  %q4_row64_format = index.constant 44 : index
+  %q6_row64_format = index.constant 46 : index
+  %is_q4_native = index.cmp eq, %weight_format, %c4 : index
+  %is_q4_row64 = index.cmp eq, %weight_format, %q4_row64_format : index
+  %is_q4 = scalar.ori %is_q4_native, %is_q4_row64 : i1
   %is_q5 = index.cmp eq, %weight_format, %c5 : index
-  %is_q6 = index.cmp eq, %weight_format, %c6 : index
+  %is_q6_native = index.cmp eq, %weight_format, %c6 : index
+  %is_q6_row64 = index.cmp eq, %weight_format, %q6_row64_format : index
+  %is_q6 = scalar.ori %is_q6_native, %is_q6_row64 : i1
   %is_q4_0 = index.cmp eq, %weight_format, %q4_0_format : index
   %is_q4_1 = index.cmp eq, %weight_format, %q4_1_format : index
   %is_q5_0 = index.cmp eq, %weight_format, %q5_0_format : index
@@ -11629,13 +11635,37 @@ func.def inline @ggml_dequant_f16_vector4(%iq4nl_table: vector<16xi8>, %iq3s_gri
     scf.yield %zero : vector<4xf16>
   }
   %q4_values = scf.if %is_q4 -> (vector<4xf16>) {
-    %values = func.call @ggml_q4k_f16_vector4(%weight, %row_byte_base, %quant_block, %quant_group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf16>)
+    %values = scf.if %is_q4_row64 -> (vector<4xf16>) {
+      %row_bytes = func.call @ggml_dequant_weight_row_bytes(%weight_format, %input_size) : (index, index) -> (offset)
+      %row_byte_index = index.cast %row_byte_base : offset to i64
+      %row_stride = index.cast %row_bytes : offset to i64
+      %row_i64 = scalar.divui %row_byte_index, %row_stride : i64
+      %row = index.cast %row_i64 : i64 to index
+      %wide = func.call @ggml_q4k_native_row64_f32_vector4(%weight, %row, %input_size, %quant_block, %quant_group, %packet) : (buffer, index, index, index, index, index) -> (vector<4xf32>)
+      %values = vector.fptrunc %wide : vector<4xf32> to vector<4xf16>
+      scf.yield %values : vector<4xf16>
+    } else {
+      %values = func.call @ggml_q4k_f16_vector4(%weight, %row_byte_base, %quant_block, %quant_group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf16>)
+      scf.yield %values : vector<4xf16>
+    }
     scf.yield %values : vector<4xf16>
   } else {
     scf.yield %zero : vector<4xf16>
   }
   %q6_values = scf.if %is_q6 -> (vector<4xf16>) {
-    %values = func.call @ggml_q6k_f16_vector4(%weight, %row_byte_base, %quant_block, %quant_group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf16>)
+    %values = scf.if %is_q6_row64 -> (vector<4xf16>) {
+      %row_bytes = func.call @ggml_dequant_weight_row_bytes(%weight_format, %input_size) : (index, index) -> (offset)
+      %row_byte_index = index.cast %row_byte_base : offset to i64
+      %row_stride = index.cast %row_bytes : offset to i64
+      %row_i64 = scalar.divui %row_byte_index, %row_stride : i64
+      %row = index.cast %row_i64 : i64 to index
+      %wide = func.call @ggml_q6k_native_row64_f32_vector4(%weight, %row, %input_size, %quant_block, %quant_group, %packet) : (buffer, index, index, index, index, index) -> (vector<4xf32>)
+      %values = vector.fptrunc %wide : vector<4xf32> to vector<4xf16>
+      scf.yield %values : vector<4xf16>
+    } else {
+      %values = func.call @ggml_q6k_f16_vector4(%weight, %row_byte_base, %quant_block, %quant_group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf16>)
+      scf.yield %values : vector<4xf16>
+    }
     scf.yield %values : vector<4xf16>
   } else {
     scf.yield %zero : vector<4xf16>
