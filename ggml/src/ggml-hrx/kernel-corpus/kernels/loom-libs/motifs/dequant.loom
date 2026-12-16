@@ -11285,9 +11285,15 @@ func.def inline @ggml_dequant_weight_tile_bytes(%weight_format: index) -> (offse
   %q2_format = index.constant 12 : index
   %is_q2 = index.cmp eq, %weight_format, %q2_format : index
   %is_q3 = index.cmp eq, %weight_format, %c3 : index
-  %is_q4 = index.cmp eq, %weight_format, %c4 : index
+  %q4_row64_format = index.constant 44 : index
+  %q6_row64_format = index.constant 46 : index
+  %is_q4_native = index.cmp eq, %weight_format, %c4 : index
+  %is_q4_row64 = index.cmp eq, %weight_format, %q4_row64_format : index
+  %is_q4 = scalar.ori %is_q4_native, %is_q4_row64 : i1
   %is_q5 = index.cmp eq, %weight_format, %c5 : index
-  %is_q6 = index.cmp eq, %weight_format, %c6 : index
+  %is_q6_native = index.cmp eq, %weight_format, %c6 : index
+  %is_q6_row64 = index.cmp eq, %weight_format, %q6_row64_format : index
+  %is_q6 = scalar.ori %is_q6_native, %is_q6_row64 : i1
   %is_q4_0 = index.cmp eq, %weight_format, %q4_0_format : index
   %is_q4_1 = index.cmp eq, %weight_format, %q4_1_format : index
   %is_q5_0 = index.cmp eq, %weight_format, %q5_0_format : index
