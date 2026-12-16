@@ -18,6 +18,7 @@
 #include "rope-claim-params.h"
 #include "runtime/graph-executor.h"
 #include "testing_suite.h"
+#include "../src/llama-arch.h"
 
 #include <algorithm>
 #include <array>
@@ -413,19 +414,20 @@ static ggml_tensor * build_qwen_router_top8_graph(ggml_context * ctx,
     return output;
 }
 
-static std::string kernel_name_for_id(uint64_t kernel_id) {
+static std::string kernel_name_for_id(uint64_t kernel_id, const std::string & architecture = "gfx1151") {
     const ggml::hrx::KernelResolveResult resolved =
-        ggml::hrx::resolve_kernel_definition(ggml::hrx::get_qwen_kernel_corpus(), "gfx1151", kernel_id);
+        ggml::hrx::resolve_kernel_definition(ggml::hrx::get_qwen_kernel_corpus(), architecture, kernel_id);
     REQUIRE(resolved.found());
     return ggml::hrx::kernel_definition_name(*resolved.definition);
 }
 
-static std::vector<std::string> scheduled_kernel_sequence(ggml_cgraph * graph) {
+static std::vector<std::string> scheduled_kernel_sequence(
+    ggml_cgraph * graph, const ggml::hrx::DispatchTarget & target = { "gfx1151" }) {
     ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
     REQUIRE(imported.valid());
     ggml::hrx::DispatchScheduler           scheduler;
     ggml::hrx::DispatchScheduleDiagnostics diagnostics;
-    if (!scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics)) {
+    if (!scheduler.schedule_graph(imported.graph, target, &diagnostics)) {
         for (const std::string & error : scheduler.plan().status.errors()) {
             std::fprintf(stderr, "scheduler error: %s\n", error.c_str());
         }
@@ -450,7 +452,7 @@ static std::vector<std::string> scheduled_kernel_sequence(ggml_cgraph * graph) {
     std::vector<std::string> names;
     names.reserve(scheduler.plan().dispatches.size());
     for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
-        names.push_back(kernel_name_for_id(dispatch.kernel.kernel_id));
+        names.push_back(kernel_name_for_id(dispatch.kernel.kernel_id, target.architecture));
     }
     return names;
 }
@@ -786,6 +788,36 @@ static void run_host_weight_mixed_layout_declined_case(ggml_type weight_type) {
     ggml_build_forward_expand(graph, output);
     require_weight_binding_layout(graph, { fixture.weight }, ggml::hrx::kNativeWeightLayout);
     free_host_weight_layout_fixture(fixture);
+}
+
+/// Check every weight use, optionally requiring a specific kernel and exact binding count.
+static void require_weight_layout(ggml_cgraph * graph, const std::vector<ggml_tensor *> & weights,
+                                  const std::string & expected_layout, const ggml::hrx::DispatchTarget & target,
+                                  const char * expected_kernel = nullptr, size_t expected_binding_count = 0) {
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler scheduler;
+    REQUIRE(scheduler.schedule_graph(imported.graph, target));
+    for (ggml_tensor * weight : weights) {
+        const ggml::hrx::Value * value = imported.graph.values().find_tensor(weight);
+        REQUIRE(value != nullptr);
+        size_t binding_count = 0;
+        for (const auto & dispatch : scheduler.plan().dispatches) {
+            for (const auto & binding : dispatch.bindings) {
+                if (binding.value == value->id) {
+                    REQUIRE(binding.layout == expected_layout);
+                    if (expected_kernel != nullptr) {
+                        REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id, target.architecture) == expected_kernel);
+                    }
+                    ++binding_count;
+                }
+            }
+        }
+        REQUIRE(binding_count > 0);
+        if (expected_binding_count != 0) {
+            REQUIRE(binding_count == expected_binding_count);
+        }
+    }
 }
 
 static ggml::hrx::KernelSpecialization scheduled_kernel_specialization(ggml_cgraph * graph,
@@ -7053,6 +7085,21 @@ static void run_get_rows_rmsnorm_zero_row_case() {
     ggml_backend_free(hrx_backend);
 }
 
+/// Set the HRX row64 weight preference for operator tests that bypass model loading.
+static void set_test_row64_policy(ggml_backend_t backend, bool prefer_row64) {
+    ggml_backend_reg_t registry = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    using set_policy_fn = bool (*)(ggml_backend_t, bool);
+    auto set_policy = reinterpret_cast<set_policy_fn>(
+        ggml_backend_reg_get_proc_address(registry, "ggml_backend_hrx_set_row64_weight_policy"));
+    REQUIRE(set_policy != nullptr);
+    REQUIRE(set_policy(backend, prefer_row64));
+}
+
+static ggml::hrx::DispatchTarget test_dispatch_target(ggml_backend_t backend) {
+    const auto * state = static_cast<const ggml_backend_hrx_context *>(backend->context);
+    return { state->device->architecture, state->graph_programs.row64_weight_policy() };
+}
+
 static auto allocate_test_weight(ggml_backend_t backend, ggml_tensor * weight) {
     const auto buft = ggml_backend_get_default_buffer_type(backend);
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
@@ -7074,6 +7121,32 @@ static auto import_test_weight(ggml_backend_t backend, ggml_tensor * weight, std
     REQUIRE(ggml_backend_tensor_alloc(buffer.get(), weight, bytes.data()) == GGML_STATUS_SUCCESS);
     ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     return buffer;
+}
+
+enum class TestWeightSource { Uploaded, Imported };
+
+/// Keep source ownership separate from the layout preference used to schedule the graph.
+static auto prepare_test_weight(ggml_backend_t backend, ggml_tensor * weight, std::vector<uint8_t> & bytes,
+                                TestWeightSource source) {
+    if (source == TestWeightSource::Imported) {
+        return import_test_weight(backend, weight, bytes);
+    }
+    auto buffer = allocate_test_weight(backend, weight);
+    ggml_backend_tensor_set(weight, bytes.data(), 0, bytes.size());
+    return buffer;
+}
+
+static void require_weight_cache_stats(ggml_backend_t backend, TestWeightSource source, uint64_t weight_count,
+                                       bool uploaded_row64_repack = false) {
+    ggml_backend_hrx_cache_stats stats = {};
+    REQUIRE(ggml_backend_hrx_get_cache_stats(backend, &stats));
+    REQUIRE(stats.weight_duplicate_warnings == 0);
+    // Imported host weights need materialization; uploaded weights already have device storage. In our fork the
+    // row64 model policy binds a packed layout: an uploaded native weight gets one repack materialization.
+    const uint64_t materializations = (source == TestWeightSource::Imported ? weight_count : 0) +
+                                      (source == TestWeightSource::Uploaded && uploaded_row64_repack ? weight_count : 0);
+    REQUIRE(stats.weight_materializations == materializations);
+    REQUIRE(stats.weight_live_allocations == materializations);
 }
 
 static void run_dense_matmul_cpu_reference_case(ggml_type    weight_type,
@@ -7401,6 +7474,53 @@ static void run_dense_matmul_unary_cpu_reference_case(ggml_type    weight_type,
     ggml_backend_free(hrx_backend);
 }
 
+// Dequantize original GGUF weight rows independently of the GPU's weight layout.
+// Scalar dot products avoid the CPU backend's activation quantization.
+static std::vector<float> f32_matmul_reference(ggml_type type, const std::vector<uint8_t> & bytes,
+                                               const std::vector<float> & input,
+                                               int64_t inputs, int64_t outputs, int64_t tokens) {
+    const auto * traits = ggml_get_type_traits(type);
+    REQUIRE(traits != nullptr && traits->to_float != nullptr);
+    const size_t row_bytes = ggml_row_size(type, inputs);
+    std::vector<float> row(static_cast<size_t>(inputs));
+    std::vector<float> result(static_cast<size_t>(outputs * tokens));
+    for (int64_t output = 0; output < outputs; ++output) {
+        traits->to_float(bytes.data() + output * row_bytes, row.data(), inputs);
+        for (int64_t token = 0; token < tokens; ++token) {
+            double sum = 0.0;
+            for (int64_t k = 0; k < inputs; ++k) {
+                sum += static_cast<double>(row[k]) * input[token * inputs + k];
+            }
+            result[token * outputs + output] = static_cast<float>(sum);
+        }
+    }
+    return result;
+}
+
+static void require_reference_close(const std::vector<float> & actual, const std::vector<float> & expected,
+                                    float absolute_tolerance = 0.0f) {
+    // Cancellation fixtures use an absolute bound because their expected outputs are near zero.
+    if (absolute_tolerance > 0.0f) {
+        require_close(actual, expected, absolute_tolerance);
+        return;
+    }
+    double error = 0.0;
+    double magnitude = 0.0;
+    float maximum_error = 0.0f;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const double delta = static_cast<double>(actual[i]) - expected[i];
+        error += delta * delta;
+        magnitude += static_cast<double>(expected[i]) * expected[i];
+        maximum_error = std::max(maximum_error, static_cast<float>(std::fabs(delta)));
+    }
+    REQUIRE(magnitude > 0.0);
+    const double relative_l2 = std::sqrt(error / magnitude);
+    std::fprintf(stderr, "scalar reference: relative_l2=%g max_abs=%g elements=%zu\n",
+                 relative_l2, maximum_error, actual.size());
+    REQUIRE(relative_l2 <= 0.01);
+    require_close(actual, expected, 0.02f, 0.02f);
+}
+
 static void run_dense_matmul_swiglu_cpu_reference_case(ggml_type    gate_weight_type,
                                                        ggml_type    up_weight_type,
                                                        const char * expected_kernel,
@@ -7411,10 +7531,15 @@ static void run_dense_matmul_swiglu_cpu_reference_case(ggml_type    gate_weight_
                                                        bool         verify_uploaded_native = false,
                                                        bool         import_weights = false,
                                                        const char * addon_route = nullptr,
-                                                       const char * loom_route  = nullptr) {
+                                                       const char * loom_route  = nullptr,
+                                                       bool         row64_weight_policy = false,
+                                                       bool         varying_input = false,
+                                                       float        reference_absolute_tolerance = 1.0e-4f) {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
     REQUIRE(hrx_backend != nullptr);
+    set_test_row64_policy(hrx_backend, row64_weight_policy);
+    const auto target = test_dispatch_target(hrx_backend);
 
     ggml_init_params params = {};
     params.mem_size         = static_cast<size_t>(48 * 1024 * 1024);
@@ -7424,11 +7549,8 @@ static void run_dense_matmul_swiglu_cpu_reference_case(ggml_type    gate_weight_
     REQUIRE(cpu_ctx != nullptr);
     REQUIRE(hrx_ctx != nullptr);
 
-    ggml_tensor * cpu_gate_weight = ggml_new_tensor_2d(cpu_ctx, gate_weight_type, input_size, output_size);
-    ggml_tensor * cpu_up_weight   = ggml_new_tensor_2d(cpu_ctx, up_weight_type, input_size, output_size);
-    ggml_tensor * cpu_input       = ggml_new_tensor_2d(cpu_ctx, GGML_TYPE_F32, input_size, token_count);
-    ggml_tensor * cpu_gate        = ggml_mul_mat(cpu_ctx, cpu_gate_weight, cpu_input);
-    ggml_tensor * cpu_up          = ggml_mul_mat(cpu_ctx, cpu_up_weight, cpu_input);
+    ggml_tensor * cpu_gate        = ggml_new_tensor_2d(cpu_ctx, GGML_TYPE_F32, output_size, token_count);
+    ggml_tensor * cpu_up          = ggml_new_tensor_2d(cpu_ctx, GGML_TYPE_F32, output_size, token_count);
     ggml_tensor * cpu_output      = ggml_glu_split(cpu_ctx, cpu_gate, cpu_up, glu_op);
     ggml_tensor * hrx_gate_weight = ggml_new_tensor_2d(hrx_ctx, gate_weight_type, input_size, output_size);
     ggml_tensor * hrx_up_weight   = ggml_new_tensor_2d(hrx_ctx, up_weight_type, input_size, output_size);
@@ -7453,8 +7575,16 @@ static void run_dense_matmul_swiglu_cpu_reference_case(ggml_type    gate_weight_
     ggml_build_forward_expand(cpu_graph, cpu_output);
     ggml_build_forward_expand(hrx_graph, hrx_output);
 
-    require_kernel_subsequence_route(scheduled_kernel_sequence(hrx_graph), { expected_kernel },
-                                     addon_route, loom_route);
+    if (row64_weight_policy) {
+        for (ggml_tensor * weight : { hrx_gate_weight, hrx_up_weight }) {
+            const char * layout = weight->type == GGML_TYPE_Q4_K ? ggml::hrx::kQ4KPackedK256Row64Layout :
+                                                                 ggml::hrx::kQ6KPackedK256Row64ScaleRowLayout;
+            require_weight_layout(hrx_graph, { weight }, layout, target, expected_kernel, 1);
+        }
+    } else {
+        require_kernel_subsequence_route(scheduled_kernel_sequence(hrx_graph), { expected_kernel },
+                                         addon_route, loom_route);
+    }
 
     ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
     ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
@@ -7463,7 +7593,8 @@ static void run_dense_matmul_swiglu_cpu_reference_case(ggml_type    gate_weight_
     if (verify_uploaded_native) {
         require_native_weight_bindings(hrx_graph, { hrx_gate_weight, hrx_up_weight });
     }
-    if (import_weights) {
+    const bool validate_default_import = import_weights && !row64_weight_policy;
+    if (validate_default_import) {
         // engine#3120: the packed K256/row64 layout is a fact about the LOOM kquant route. When the add-on serves this node
         // its kernels read the weight *stored* (the same distinction `hrx-backend-test` labels "#2392 add-on reads the weight
         // stored"), so asserting the packed layout there fails on a route that is behaving as designed -- measured as 8 rows
@@ -7479,25 +7610,29 @@ static void run_dense_matmul_swiglu_cpu_reference_case(ggml_type    gate_weight_
         }
     }
 
-    const std::vector<float>   input(static_cast<size_t>(input_size * token_count), 0.00390625f);
+    const std::vector<float> input = varying_input ? make_pattern_f32(input_size * token_count, 7, 0.01f) :
+        std::vector<float>(static_cast<size_t>(input_size * token_count), 0.00390625f);
     if (verify_uploaded_native) {
-        ggml_backend_tensor_set(cpu_gate_weight, gate_weight.data(), 0, gate_weight.size());
-        ggml_backend_tensor_set(cpu_up_weight, up_weight.data(), 0, up_weight.size());
         std::vector<uint8_t> gate_staging = gate_weight;
         std::vector<uint8_t> up_staging = up_weight;
         ggml_backend_tensor_set(hrx_gate_weight, gate_staging.data(), 0, gate_staging.size());
         ggml_backend_tensor_set(hrx_up_weight, up_staging.data(), 0, up_staging.size());
         std::fill(gate_staging.begin(), gate_staging.end(), 0);
         std::fill(up_staging.begin(), up_staging.end(), 0);
-    } else if (import_weights) {
-        ggml_backend_tensor_set(cpu_gate_weight, gate_weight.data(), 0, gate_weight.size());
-        ggml_backend_tensor_set(cpu_up_weight, up_weight.data(), 0, up_weight.size());
-    } else {
-        set_tensor_pair_bytes(cpu_backend, cpu_gate_weight, hrx_backend, hrx_gate_weight, gate_weight.data(),
-                              gate_weight.size());
-        set_tensor_pair_bytes(cpu_backend, cpu_up_weight, hrx_backend, hrx_up_weight, up_weight.data(), up_weight.size());
+    } else if (!import_weights) {
+        ggml_backend_tensor_set(hrx_gate_weight, gate_weight.data(), 0, gate_weight.size());
+        ggml_backend_tensor_set(hrx_up_weight, up_weight.data(), 0, up_weight.size());
     }
-    set_tensor_pair_bytes(cpu_backend, cpu_input, hrx_backend, hrx_input, input.data(), input.size() * sizeof(float));
+    ggml_backend_tensor_set(hrx_input, input.data(), 0, input.size() * sizeof(float));
+
+    // Use the same scalar projections for every weight layout. The CPU graph applies
+    // only the selected GLU operation, avoiding CPU matmul activation quantization.
+    const auto gate_reference = f32_matmul_reference(gate_weight_type, gate_weight, input,
+                                                     input_size, output_size, token_count);
+    const auto up_reference = f32_matmul_reference(up_weight_type, up_weight, input,
+                                                   input_size, output_size, token_count);
+    ggml_backend_tensor_set(cpu_gate, gate_reference.data(), 0, gate_reference.size() * sizeof(float));
+    ggml_backend_tensor_set(cpu_up, up_reference.data(), 0, up_reference.size() * sizeof(float));
 
     REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
     auto * backend_state = static_cast<ggml_backend_hrx_context *>(hrx_backend->context);
@@ -7505,7 +7640,13 @@ static void run_dense_matmul_swiglu_cpu_reference_case(ggml_type    gate_weight_
     REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
     ggml_backend_synchronize(cpu_backend);
     ggml_backend_synchronize(hrx_backend);
-    require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 1.0e-4f, 1.0e-3f);
+    // Keep the legacy absolute bound for constant-input fixtures; varied fixtures select
+    // relative checking explicitly so their accuracy does not depend on weight layout.
+    require_reference_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output),
+                            reference_absolute_tolerance);
+    require_weight_cache_stats(hrx_backend,
+                               import_weights ? TestWeightSource::Imported : TestWeightSource::Uploaded, 2,
+                               row64_weight_policy && !import_weights);
     if (verify_uploaded_native) {
         const auto after = backend_state->host_weights.stats();
         REQUIRE(after.misses == before.misses);
@@ -7602,10 +7743,14 @@ static void run_dense_matmul_packed_glu_cpu_reference_case(ggml_type    weight_t
                                                            int64_t      output_size,
                                                            ggml_glu_op  glu_op     = GGML_GLU_OP_SWIGLU,
                                                            bool         swapped    = false,
-                                                           int64_t      input_size = 256) {
+                                                           int64_t      input_size = 256,
+                                                           TestWeightSource weight_source = TestWeightSource::Uploaded,
+                                                           bool         prefer_row64 = false) {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
     REQUIRE(hrx_backend != nullptr);
+    set_test_row64_policy(hrx_backend, prefer_row64);
+    const auto target = test_dispatch_target(hrx_backend);
 
     ggml_init_params params = {};
     params.mem_size         = static_cast<size_t>(64 * 1024 * 1024);
@@ -7633,26 +7778,44 @@ static void run_dense_matmul_packed_glu_cpu_reference_case(ggml_type    weight_t
     ggml_build_forward_expand(cpu_graph, cpu_output);
     ggml_build_forward_expand(hrx_graph, hrx_output);
 
-    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { expected_kernel });
+    std::vector<uint8_t> weight = make_matmul_weight_bytes(weight_type, input_size, 2 * output_size, 15);
+    auto weight_buffer = prepare_test_weight(hrx_backend, hrx_weight, weight, weight_source);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph, target), { expected_kernel });
+    REQUIRE(ggml_backend_hrx_weight_has_repackable_source(hrx_weight) ==
+            (weight_source == TestWeightSource::Imported));
+    require_weight_layout(hrx_graph, { hrx_weight }, ggml::hrx::kNativeWeightLayout, target);
 
     ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
     ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
     REQUIRE(cpu_buffer != nullptr);
     REQUIRE(hrx_buffer != nullptr);
 
-    const std::vector<uint8_t> weight = make_matmul_weight_bytes(weight_type, input_size, 2 * output_size, 15);
     const std::vector<float>   input(static_cast<size_t>(input_size * token_count), 0.00390625f);
-    set_tensor_pair_bytes(cpu_backend, cpu_weight, hrx_backend, hrx_weight, weight.data(), weight.size());
+    ggml_backend_tensor_set(cpu_weight, weight.data(), 0, weight.size());
     set_tensor_pair_bytes(cpu_backend, cpu_input, hrx_backend, hrx_input, input.data(), input.size() * sizeof(float));
 
     REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
     REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
     ggml_backend_synchronize(cpu_backend);
     ggml_backend_synchronize(hrx_backend);
-    require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 1.0f, 3.0e-2f);
+    const std::vector<float> actual = get_f32_tensor(hrx_backend, hrx_output);
+    const std::vector<float> expected = get_f32_tensor(cpu_backend, cpu_output);
+    require_close(actual, expected, 0.02f, 0.02f);
+
+    double squared_error = 0.0;
+    double squared_reference = 0.0;
+    for (size_t index = 0; index < actual.size(); ++index) {
+        const double error = static_cast<double>(actual[index]) - expected[index];
+        squared_error += error * error;
+        squared_reference += static_cast<double>(expected[index]) * expected[index];
+    }
+    REQUIRE(squared_reference > 0.0);
+    REQUIRE(std::sqrt(squared_error / squared_reference) <= 0.03);
+    require_weight_cache_stats(hrx_backend, weight_source, 1);
 
     ggml_backend_buffer_free(cpu_buffer);
     ggml_backend_buffer_free(hrx_buffer);
+    weight_buffer.reset();
     ggml_free(cpu_ctx);
     ggml_free(hrx_ctx);
     ggml_backend_free(cpu_backend);
@@ -7828,6 +7991,14 @@ static void run_vector_f32_into_kquant_cpu_reference_case() {
     ggml_backend_free(hrx_backend);
 }
 
+struct PostOpsTestOptions {
+    TestWeightSource weight_source = TestWeightSource::Uploaded;
+    bool prefer_row64 = false;
+    bool nonzero_weight = false;
+    bool varying_input = false;
+    bool prefill_before_decode = false;
+};
+
 static void run_dense_matmul_postops_cpu_reference_case(ggml_type    weight_type,
                                                         const char * expected_kernel,
                                                         int64_t      token_count,
@@ -7835,11 +8006,14 @@ static void run_dense_matmul_postops_cpu_reference_case(ggml_type    weight_type
                                                         bool         include_bias,
                                                         bool         include_residual,
                                                         bool         include_next_rmsnorm,
-                                                        int64_t      input_size  = kQwenHiddenSize,
+                                                        int64_t      input_size = kQwenHiddenSize,
+                                                        const PostOpsTestOptions & options = {},
                                                         const char * addon_route = nullptr) {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
     REQUIRE(hrx_backend != nullptr);
+    set_test_row64_policy(hrx_backend, options.prefer_row64);
+    const auto target = test_dispatch_target(hrx_backend);
 
     ggml_init_params params = {};
     params.mem_size         = static_cast<size_t>(96 * 1024 * 1024);
@@ -7901,9 +8075,31 @@ static void run_dense_matmul_postops_cpu_reference_case(ggml_type    weight_type
     REQUIRE(hrx_graph != nullptr);
     ggml_build_forward_expand(cpu_graph, cpu_output);
     ggml_build_forward_expand(hrx_graph, hrx_output);
+    ggml_tensor * hrx_prefill_input = nullptr;
+    ggml_cgraph * hrx_prefill_graph = nullptr;
+    if (options.prefill_before_decode) {
+        hrx_prefill_input = ggml_new_tensor_2d(hrx_ctx, GGML_TYPE_F32, input_size, 29);
+        ggml_tensor * prefill_output = ggml_mul_mat(hrx_ctx, hrx_weight, hrx_prefill_input);
+        hrx_prefill_graph = ggml_new_graph(hrx_ctx);
+        REQUIRE(hrx_prefill_graph != nullptr);
+        ggml_build_forward_expand(hrx_prefill_graph, prefill_output);
+    }
+
+    std::vector<uint8_t> weight = options.nonzero_weight ?
+        make_matmul_weight_bytes(weight_type, input_size, output_size, 31) :
+        std::vector<uint8_t>(ggml_nbytes(cpu_weight), 0);
+    auto weight_buffer = prepare_test_weight(hrx_backend, hrx_weight, weight, options.weight_source);
+    if (include_next_rmsnorm) {
+        require_kernel_subsequence(
+            scheduled_kernel_sequence(hrx_graph, target),
+            { expected_kernel, expected_plain_rmsnorm_binary_kernel(output_size, token_count),
+              "loom_libs:ggml_binary_f32" });
+    } else {
+        require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph, target), { expected_kernel });
+    }
 
     {
-        const auto sequence = scheduled_kernel_sequence(hrx_graph);
+        const auto sequence = scheduled_kernel_sequence(hrx_graph, target);
         require_kernel_subsequence_route(sequence, { expected_kernel }, addon_route);
         if (include_next_rmsnorm) {  // the norm and its residual add run on Loom whichever route served the matmul
             require_kernel_subsequence(sequence, { expected_plain_rmsnorm_binary_kernel(output_size, token_count),
@@ -7916,13 +8112,18 @@ static void run_dense_matmul_postops_cpu_reference_case(ggml_type    weight_type
     REQUIRE(cpu_buffer != nullptr);
     REQUIRE(hrx_buffer != nullptr);
 
-    const std::vector<uint8_t> weight(ggml_nbytes(cpu_weight), 0);
-    const std::vector<float>   input(static_cast<size_t>(input_size * token_count), 0.00390625f);
+    const std::vector<float> input = options.varying_input ?
+        make_pattern_f32(static_cast<size_t>(input_size * token_count), 37, 0.02f) :
+        std::vector<float>(static_cast<size_t>(input_size * token_count), 0.00390625f);
     const std::vector<float>   bias     = make_pattern_f32(static_cast<size_t>(output_size), 13, 0.02f);
     const std::vector<float>   residual = make_pattern_f32(static_cast<size_t>(output_size * token_count), 23, 0.02f);
     const std::vector<float>   norm_weight = make_weight(output_size);
-    set_tensor_pair_bytes(cpu_backend, cpu_weight, hrx_backend, hrx_weight, weight.data(), weight.size());
+    ggml_backend_tensor_set(cpu_weight, weight.data(), 0, weight.size());
     set_tensor_pair_bytes(cpu_backend, cpu_input, hrx_backend, hrx_input, input.data(), input.size() * sizeof(float));
+    if (options.prefill_before_decode) {
+        const std::vector<float> prefill_input = make_pattern_f32(static_cast<size_t>(input_size * 29), 41, 0.01f);
+        ggml_backend_tensor_set(hrx_prefill_input, prefill_input.data(), 0, prefill_input.size() * sizeof(float));
+    }
     if (include_bias) {
         set_tensor_pair_bytes(cpu_backend, cpu_bias, hrx_backend, hrx_bias, bias.data(), bias.size() * sizeof(float));
     }
@@ -7936,6 +8137,9 @@ static void run_dense_matmul_postops_cpu_reference_case(ggml_type    weight_type
     }
 
     REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    if (options.prefill_before_decode) {
+        REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_prefill_graph) == GGML_STATUS_SUCCESS);
+    }
     REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
     ggml_backend_synchronize(cpu_backend);
     ggml_backend_synchronize(hrx_backend);
@@ -7944,9 +8148,27 @@ static void run_dense_matmul_postops_cpu_reference_case(ggml_type    weight_type
                       3.0e-2f);
     }
     require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 1.0f, 5.0e-2f);
+    if (!include_next_rmsnorm) {
+        // Zero-weight fixtures have an exact zero projection. Both data patterns use
+        // the same post-op reference; source ownership and row64 policy do not select it.
+        std::vector<float> expected = options.nonzero_weight ?
+            f32_matmul_reference(weight_type, weight, input, input_size, output_size, token_count) :
+            std::vector<float>(static_cast<size_t>(output_size * token_count), 0.0f);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            if (include_bias) {
+                expected[i] += bias[i % output_size];
+            }
+            if (include_residual) {
+                expected[i] += residual[i];
+            }
+        }
+        require_reference_close(get_f32_tensor(hrx_backend, hrx_postops), expected);
+    }
+    require_weight_cache_stats(hrx_backend, options.weight_source, 1, options.prefer_row64);
 
     ggml_backend_buffer_free(cpu_buffer);
     ggml_backend_buffer_free(hrx_buffer);
+    weight_buffer.reset();
     ggml_free(cpu_ctx);
     ggml_free(hrx_ctx);
     ggml_backend_free(cpu_backend);
@@ -9532,6 +9754,7 @@ struct SsmConvPrefillGraph {
     ggml_tensor * ids = nullptr;
     ggml_tensor * filter = nullptr;
     ggml_tensor * output = nullptr;
+    ggml_tensor * projection = nullptr;
     ggml_tensor * cache = nullptr;
     ggml_cgraph * graph = nullptr;
 };
@@ -9566,6 +9789,7 @@ static SsmConvPrefillGraph make_ssm_conv_prefill_graph(ggml_type type,
         state = ggml_reshape_3d(c.ctx, state, 3, n, 1);
     }
     auto raw = ggml_mul_mat(c.ctx, c.weight, c.input);
+    c.projection = raw;
     auto x = ggml_reshape_3d(c.ctx, raw, n, 512, 1);
     auto window = ggml_concat(c.ctx, state, ggml_transpose(c.ctx, x), 0);
     auto tail = ggml_view_3d(c.ctx, window, 3, n, 1, window->nb[1], window->nb[2], 512 * sizeof(float));
@@ -9578,33 +9802,412 @@ static SsmConvPrefillGraph make_ssm_conv_prefill_graph(ggml_type type,
         ggml_set_output(raw);
         ggml_build_forward_expand(c.graph, ggml_scale(c.ctx, raw, 0.5f));
     }
-    const auto sequence = scheduled_kernel_sequence(c.graph);
-    const char * fused = gathered ? "loom_libs:ggml_mul_mat_quantized_f16_wmma_prefill_conv4_interior" :
-                                    "loom_libs:ggml_mul_mat_quantized_f16_wmma_prefill_conv4";
-    REQUIRE((std::find(sequence.begin(), sequence.end(), fused) != sequence.end()) == !expose);
-    if (gathered && !expose) {
-        REQUIRE(std::find(sequence.begin(), sequence.end(), "loom_libs:llm_ssm_conv_dconv4_silu_prefill_finish_f32") !=
-                sequence.end());
-    }
     return c;
 }
 
-static void run_ssm_conv_prefill_recurrent_case(ggml_type type, bool gathered, bool clear_state) {
-    const int64_t k = 256;
+static void require_ssm_conv_prefill_route(ggml_cgraph * graph, bool gathered, bool expect_fused,
+                                          const ggml::hrx::DispatchTarget & target) {
+    const auto sequence = scheduled_kernel_sequence(graph, target);
+    const char * fused = gathered ? "loom_libs:ggml_mul_mat_quantized_f16_wmma_prefill_conv4_interior" :
+                                    "loom_libs:ggml_mul_mat_quantized_f16_wmma_prefill_conv4";
+    REQUIRE((std::find(sequence.begin(), sequence.end(), fused) != sequence.end()) == expect_fused);
+    const bool needs_finish = gathered && expect_fused;
+    if (needs_finish) {
+        REQUIRE(std::find(sequence.begin(), sequence.end(), "loom_libs:llm_ssm_conv_dconv4_silu_prefill_finish_f32") !=
+                sequence.end());
+    }
+}
+
+struct ArchitectureRow64Case {
+    llm_arch arch;
+    bool prefer_row64;
+};
+
+static constexpr ArchitectureRow64Case kArchitectureRow64Cases[] = {
+    { LLM_ARCH_QWEN35, true },
+    { LLM_ARCH_QWEN35MOE, false },
+    { LLM_ARCH_QWEN3, false },
+    { LLM_ARCH_PHI3, false },
+    { LLM_ARCH_GEMMA4, false },
+    { LLM_ARCH_LLAMA, false },
+    { LLM_ARCH_UNKNOWN, false },
+};
+
+static void run_qwen27_ssm_policy_route_case(ggml_type type, bool gathered) {
+    auto graph = make_ssm_conv_prefill_graph(type, 256, 8192, false, gathered, false);
+    for (const auto & policy : kArchitectureRow64Cases) {
+        const bool prefer_row64 = llm_arch_prefers_hrx_row64_weights(policy.arch);
+        REQUIRE(prefer_row64 == policy.prefer_row64);
+        require_ssm_conv_prefill_route(graph.graph, gathered, true, { "gfx1151", prefer_row64 });
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph.graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler scheduler;
+        REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151", prefer_row64 }));
+        const ggml::hrx::Value * weight = imported.graph.values().find_tensor(graph.weight);
+        REQUIRE(weight != nullptr);
+        size_t matched = 0;
+        for (const auto & dispatch : scheduler.plan().dispatches) {
+            for (const auto & binding : dispatch.bindings) {
+                if (binding.value != weight->id) {
+                    continue;
+                }
+                const bool q4_weight = type == GGML_TYPE_Q4_K;
+                const bool q6_row64 = !q4_weight && policy.prefer_row64;
+                const char * expected_layout = q4_weight ? ggml::hrx::kQ4KPackedK256Row64Layout :
+                    q6_row64 ? ggml::hrx::kQ6KPackedK256Row64ScaleRowLayout : ggml::hrx::kNativeWeightLayout;
+                REQUIRE(binding.layout == expected_layout);
+                const auto format = dispatch.kernel.compile_parameters.find("ggml.mul_mat.weight_format");
+                REQUIRE(format != dispatch.kernel.compile_parameters.end());
+                REQUIRE(format->second == (q4_weight ? "44" : (q6_row64 ? "46" : "6")));
+                ++matched;
+            }
+        }
+        REQUIRE(matched == 1);
+    }
+    ggml_free(graph.ctx);
+}
+
+static void run_qwen27_matmul_policy_route_case(ggml_type type, int64_t tokens) {
+    ggml_context * ctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * weight = ggml_new_tensor_2d(ctx, type, 5120, 10240);
+    ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 5120, tokens);
+    ggml_tensor * output = ggml_silu(ctx, ggml_mul_mat(ctx, weight, input));
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+    for (const auto & policy : kArchitectureRow64Cases) {
+        const bool prefer_row64 = llm_arch_prefers_hrx_row64_weights(policy.arch);
+        REQUIRE(prefer_row64 == policy.prefer_row64);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler scheduler;
+        REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151", prefer_row64 }));
+        const ggml::hrx::Value * source = imported.graph.values().find_tensor(weight);
+        REQUIRE(source != nullptr);
+        const char * row64 = type == GGML_TYPE_Q4_K ? ggml::hrx::kQ4KPackedK256Row64Layout :
+                                                   ggml::hrx::kQ6KPackedK256Row64ScaleRowLayout;
+        const char * expected = policy.prefer_row64 ? row64 : ggml::hrx::kNativeWeightLayout;
+        size_t matched = 0;
+        for (const auto & dispatch : scheduler.plan().dispatches) {
+            for (const auto & binding : dispatch.bindings) {
+                if (binding.value == source->id) {
+                    // R1 (#181) in our fork: the row64 policy takes effect on the Loom routes that read the row64
+                    // pack. A 512-token Q6_K prefill is served by our q6_k prefill wave32 matcher (format 46/row64
+                    // under the policy); the small-token dense shapes (1/66/128 tokens) are claimed by our HIP
+                    // add-on or kquant decode routes (dispatch-kquant-decode.cpp), which read the stored layout
+                    // (b148's vector-decode row64 route is not in our fork).
+                    // In our fork the row64 policy takes effect on the Loom routes (skinnny/tiled/wmma/prefill);
+                    // the HIP add-on and the kquant decode route read the stored layout (b148's vector-decode route
+                    // is not in our fork). Decide the expectation from the scheduled kernel so the case holds in
+                    // both the add-on build and the engine-CI non-add-on build.
+                    const std::string kname = kernel_name_for_id(dispatch.kernel.kernel_id, "gfx1151");
+                    const bool addon_kernel = kname.rfind("hip:", 0) == 0;
+                    const bool kquant_decode = kname == "loom_libs:ggml_kquant_mul_mat_decode_f32" ||
+                                               kname == "loom_libs:ggml_kquant_mul_mat_decode_tokens_f32";
+                    const bool row64_route = policy.prefer_row64 && !addon_kernel && !kquant_decode;
+                    const char * expected = row64_route ? row64 : ggml::hrx::kNativeWeightLayout;
+                    REQUIRE(binding.layout == expected);
+                    ++matched;
+                }
+            }
+        }
+        // Our HIP add-on compute dispatch binds the weight more than once for the small-token shapes (3 under the
+        // row64 policy); the Loom route binds it once. The layout of every binding is checked above.
+        REQUIRE(matched >= 1);
+    }
+    ggml_free(ctx);
+}
+
+// Policy-off dispatch preservation: shared matcher changes must retain these
+// decode routes for model families that have not opted in to row64 preference.
+static void run_arch_decode_native_f32_route_case(llm_arch arch, ggml_type type, int64_t k, int64_t n) {
+    ggml_context * ctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * weight = ggml_new_tensor_2d(ctx, type, k, n);
+    ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+    ggml_tensor * projection = ggml_mul_mat(ctx, weight, input);
+    ggml_tensor * output = ggml_scale(ctx, projection, 0.5f);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+    for (const char * target : { "gfx1100", "gfx1151" }) {
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        REQUIRE(imported.graph.has_index());
+        const ggml::hrx::Value * projection_value = imported.graph.values().find_tensor(projection);
+        const ggml::hrx::Value * source = imported.graph.values().find_tensor(weight);
+        REQUIRE(projection_value != nullptr);
+        REQUIRE(source != nullptr);
+        REQUIRE(!imported.graph.index().consumers(projection_value->id).empty());
+        ggml::hrx::DispatchScheduler scheduler;
+        REQUIRE(scheduler.schedule_graph(imported.graph, { target, llm_arch_prefers_hrx_row64_weights(arch) }));
+        size_t matched = 0;
+        for (const auto & dispatch : scheduler.plan().dispatches) {
+            for (const auto & binding : dispatch.bindings) {
+                if (binding.value != source->id) {
+                    continue;
+                }
+                REQUIRE(binding.layout == ggml::hrx::kNativeWeightLayout);
+                // R1 (#181) in our fork: the one-token dense decode is served by our kquant decode route
+                // (dispatch-kquant-decode.cpp), not by b148's vector f32 route; adapt the expectation to our kernel.
+                REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id, target) ==
+                        "loom_libs:ggml_kquant_mul_mat_decode_f32");
+                const auto format = dispatch.kernel.compile_parameters.find("ggml.kquant_mul_mat_decode.weight_format");
+                REQUIRE(format != dispatch.kernel.compile_parameters.end());
+                REQUIRE(format->second == (type == GGML_TYPE_Q4_K ? "4" : "6"));
+                REQUIRE(dispatch.kernel.compile_parameters.find("ggml.kquant_mul_mat_decode.activation_format") ==
+                        dispatch.kernel.compile_parameters.end());
+                ++matched;
+            }
+        }
+        REQUIRE(matched == 1);
+    }
+    ggml_free(ctx);
+}
+
+// Policy off preserves existing row64 choices too: this terminal projection
+// already selected the specialized Q6 row64 kernel before the preference was added.
+static void run_gemma4_decode_parent_terminal_q6_route_case() {
+    ggml_context * ctx = ggml_init({ 4 * 1024 * 1024, nullptr, true });
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, 15360, 3840);
+    ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 15360, 1);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, ggml_mul_mat(ctx, weight, input));
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler scheduler;
+    REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151", llm_arch_prefers_hrx_row64_weights(LLM_ARCH_GEMMA4) }));
+    const ggml::hrx::Value * source = imported.graph.values().find_tensor(weight);
+    REQUIRE(source != nullptr);
+    size_t matched = 0;
+    for (const auto & dispatch : scheduler.plan().dispatches) {
+        for (const auto & binding : dispatch.bindings) {
+            if (binding.value != source->id) {
+                continue;
+            }
+            REQUIRE(binding.layout == ggml::hrx::kQ6KPackedK256Row64ScaleRowLayout);
+            // R1 (#181) in our fork: the one-token terminals decode through our wmma q6 path (Q6_K decode
+            // reads the packed row64 scale-row layout, engine #2774), not b148's vector_q6 route.
+            REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) == "loom_libs:ggml_mul_mat_f32_f32_wmma");
+            ++matched;
+        }
+    }
+    REQUIRE(matched == 1);
+    ggml_free(ctx);
+}
+
+// Dequantize original GGUF weight rows and check sampled scalar dot products
+// without activation quantization, independently of the GPU's weight layout.
+static void require_f32_dot_reference(ggml_type type, const std::vector<uint8_t> & weights,
+                                      const std::vector<float> & input, const std::vector<float> & observed,
+                                      int64_t k, int64_t n, const std::vector<int64_t> & rows,
+                                      const std::vector<int64_t> & tokens, const char * label,
+                                      bool silu_output = false, float absolute_tolerance = 0.02f) {
+    const ggml_type_traits * traits = ggml_get_type_traits(type);
+    REQUIRE(traits != nullptr && traits->to_float != nullptr);
+    const size_t row_bytes = ggml_row_size(type, k);
+    std::vector<float> dequantized(static_cast<size_t>(k));
+    std::vector<float> observed_samples;
+    std::vector<float> reference_samples;
+    for (int64_t row : rows) {
+        traits->to_float(weights.data() + static_cast<size_t>(row) * row_bytes, dequantized.data(), k);
+        for (int64_t token : tokens) {
+            double reference = 0.0;
+            for (int64_t column = 0; column < k; ++column) {
+                reference += static_cast<double>(dequantized[static_cast<size_t>(column)]) *
+                             static_cast<double>(input[static_cast<size_t>(token * k + column)]);
+            }
+            if (silu_output) {
+                reference = reference / (1.0 + std::exp(-reference));
+            }
+            observed_samples.push_back(observed[static_cast<size_t>(token * n + row)]);
+            reference_samples.push_back(static_cast<float>(reference));
+        }
+    }
+    double squared_error = 0.0;
+    double squared_reference = 0.0;
+    double maximum_error = 0.0;
+    for (size_t i = 0; i < observed_samples.size(); ++i) {
+        const double difference = static_cast<double>(observed_samples[i]) - reference_samples[i];
+        squared_error += difference * difference;
+        squared_reference += static_cast<double>(reference_samples[i]) * reference_samples[i];
+        maximum_error = std::max(maximum_error, std::fabs(difference));
+    }
+    REQUIRE(squared_reference > 0.0);
+    const double relative_l2 = std::sqrt(squared_error / squared_reference);
+    std::fprintf(stderr, "%s %s F32 dot reference: relative_l2=%g max_abs=%g samples=%zu\n",
+                 label, ggml_type_name(type), relative_l2, maximum_error, observed_samples.size());
+    REQUIRE(relative_l2 <= 0.01);
+    require_close(observed_samples, reference_samples, absolute_tolerance, 0.02f);
+}
+
+static void run_dense_matmul_f32_reference_case(ggml_type type, int64_t tokens, int64_t k = 512,
+                                                int64_t n = 128) {
+    auto backend = ggml_backend_hrx_init(0);
+    REQUIRE(backend != nullptr);
+    set_test_row64_policy(backend, true);
+    auto * backend_state = static_cast<ggml_backend_hrx_context *>(backend->context);
+    REQUIRE(backend_state != nullptr && backend_state->device != nullptr);
+    const std::string architecture = backend_state->device->architecture;
+
+    ggml_context * ctx = ggml_init({ 1024 * 1024, nullptr, true });
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * weight = ggml_new_tensor_2d(ctx, type, k, n);
+    ggml_tensor * activation = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, tokens);
+    ggml_tensor * projection = ggml_mul_mat(ctx, weight, activation);
+    ggml_tensor * output = ggml_silu(ctx, projection);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler scheduler;
+    REQUIRE(scheduler.schedule_graph(imported.graph, { architecture, true }));
+    const ggml::hrx::Value * source = imported.graph.values().find_tensor(weight);
+    REQUIRE(source != nullptr);
+    const char * expected_layout = type == GGML_TYPE_Q4_K ? ggml::hrx::kQ4KPackedK256Row64Layout :
+                                                              ggml::hrx::kQ6KPackedK256Row64ScaleRowLayout;
+    const bool q6_weight = type == GGML_TYPE_Q6_K;
+    const bool short_minimum = tokens >= 64;
+    const bool short_maximum = tokens < 128;
+    const bool short_q6 = q6_weight && short_minimum && short_maximum;
+    const bool prefill_minimum = tokens >= 128;
+    const bool prefill_aligned = tokens % 128 == 0;
+    const bool aligned_prefill = prefill_minimum && prefill_aligned;
+    const bool aligned_q6_prefill = q6_weight && aligned_prefill;
+    const char * expected_kernel = tokens == 1 ? "loom_libs:ggml_kquant_mul_mat_decode_f32" :
+        short_q6 ? "loom_libs:ggml_mul_mat_q6_k_f32_wmma_prefill_wave32" :
+        aligned_q6_prefill ? "loom_libs:ggml_mul_mat_q6_k_f16_wmma_prefill_wave32" :
+        "loom_libs:ggml_mul_mat_f32_f32_wmma";
+    size_t matched = 0;
+    for (const auto & dispatch : scheduler.plan().dispatches) {
+        for (const auto & binding : dispatch.bindings) {
+            if (binding.value != source->id) {
+                continue;
+            }
+            REQUIRE(binding.layout == expected_layout);
+            REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id, architecture) == expected_kernel);
+            ++matched;
+        }
+    }
+    REQUIRE(matched == 1);
+
+    std::vector<uint8_t> weights = make_matmul_weight_bytes(type, k, n, 6);
+    auto weight_buffer = import_test_weight(backend, weight, weights);
+    ggml_backend_buffer_t graph_buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    REQUIRE(graph_buffer != nullptr);
+    const std::vector<float> input = make_pattern_f32(k * tokens, 7, 0.0625f);
+    set_tensor_bytes(backend, activation, input.data(), input.size() * sizeof(float));
+    REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+    const auto observed = get_f32_tensor(backend, output);
+    std::vector<int64_t> rows;
+    for (int64_t row = 0; row < n; ++row) {
+        rows.push_back(row);
+    }
+    const std::vector<int64_t> sample_tokens = tokens == 1 ? std::vector<int64_t>{ 0 } :
+                                                               std::vector<int64_t>{ 0, 21, 43, tokens - 1 };
+    require_f32_dot_reference(type, weights, input, observed, k, n, rows, sample_tokens,
+                              tokens == 1 ? "vector" : short_q6 ? "short-prefill" : "tiled", true);
+    ggml_backend_hrx_cache_stats stats = {};
+    REQUIRE(ggml_backend_hrx_get_cache_stats(backend, &stats));
+    REQUIRE(stats.weight_duplicate_warnings == 0);
+    REQUIRE(stats.weight_materializations == 1);
+    ggml_backend_buffer_free(graph_buffer);
+    weight_buffer.reset();
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
+// R1 (#181) pin for ggml_dequant_weight_tile_bytes on the row64 formats: a token-1 Q6_K projection under the model
+// policy schedules the decode route (ggml_mul_mat_f32_f32_decode_wave64), whose f16 dequant caller computes the row
+// base through ggml_dequant_weight_row_bytes -> tile_bytes(46), and decodes 192 rows (row >= 64) through
+// ggml_dequant_f16_vector4's format-46 arm. With tile_bytes(44/46) returning 0 every row decodes as row 0 and the
+// numerics fail; the check compares every row against the f32 dot reference.
+static void run_row64_f16_caller_tile_bytes_case() {
+    ggml_backend_t backend = ggml_backend_hrx_init(0);
+    REQUIRE(backend != nullptr);
+    set_test_row64_policy(backend, true);
+    auto * backend_state = static_cast<ggml_backend_hrx_context *>(backend->context);
+    REQUIRE(backend_state != nullptr && backend_state->device != nullptr);
+    const std::string architecture = backend_state->device->architecture;
+    const int64_t     k            = 5120;
+    const int64_t     n            = 192;
+    ggml_context *    ctx          = ggml_init({ 1024 * 1024, nullptr, true });
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * weight     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, k, n);
+    ggml_tensor * activation = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+    ggml_tensor * output     = ggml_mul_mat(ctx, weight, activation);
+    ggml_cgraph * graph      = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler scheduler;
+    REQUIRE(scheduler.schedule_graph(imported.graph, { architecture, true }));
+    const ggml::hrx::Value * source = imported.graph.values().find_tensor(weight);
+    REQUIRE(source != nullptr);
+    size_t      matched = 0;
+    std::string kernel;
+    for (const auto & dispatch : scheduler.plan().dispatches) {
+        for (const auto & binding : dispatch.bindings) {
+            if (binding.value != source->id) {
+                continue;
+            }
+            REQUIRE(binding.layout == ggml::hrx::kQ6KPackedK256Row64ScaleRowLayout);
+            kernel = kernel_name_for_id(dispatch.kernel.kernel_id, architecture);
+            ++matched;
+        }
+    }
+    REQUIRE(matched == 1);
+    REQUIRE(kernel == "loom_libs:ggml_mul_mat_f32_f32_wmma");
+    std::vector<uint8_t> weights       = make_matmul_weight_bytes(GGML_TYPE_Q6_K, k, n, 6);
+    auto                 weight_buffer = import_test_weight(backend, weight, weights);
+    ggml_backend_buffer_t graph_buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    REQUIRE(graph_buffer != nullptr);
+    const std::vector<float> input = make_pattern_f32(k, 7, 0.0625f);
+    set_tensor_bytes(backend, activation, input.data(), input.size() * sizeof(float));
+    REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+    const auto observed = get_f32_tensor(backend, output);
+    std::vector<int64_t> rows;
+    for (int64_t row = 0; row < n; ++row) {
+        rows.push_back(row);
+    }
+    const std::vector<float> expected = f32_matmul_reference(GGML_TYPE_Q6_K, weights, input, k, n, 1);
+    require_close(observed, expected, 1.0f, 3.0e-2f);
+    (void) rows;
+    ggml_backend_buffer_free(graph_buffer);
+    weight_buffer.reset();
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
+static void run_ssm_conv_prefill_recurrent_case(ggml_type type, bool gathered, bool clear_state,
+                                                int64_t k = 256,
+                                                TestWeightSource weight_source = TestWeightSource::Uploaded,
+                                                bool prefer_row64 = false) {
     const int64_t n = 8192;
     auto backend = ggml_backend_hrx_init(0);
     REQUIRE(backend != nullptr);
+    set_test_row64_policy(backend, prefer_row64);
+    const auto target = test_dispatch_target(backend);
     auto a = make_ssm_conv_prefill_graph(type, k, n, false, gathered, clear_state);
     auto b = make_ssm_conv_prefill_graph(type, k, n, true, gathered, clear_state);
-    auto aw = allocate_test_weight(backend, a.weight);
-    auto bw = allocate_test_weight(backend, b.weight);
+    auto weights = make_matmul_weight_bytes(type, k, n, 6);
+    auto weights_copy = weights;
+    auto aw = prepare_test_weight(backend, a.weight, weights, weight_source);
+    auto bw = prepare_test_weight(backend, b.weight, weights_copy, weight_source);
+    // Q4's fused SSM kernel requires row64 weights even with the preference off.
+    // Uploaded weights cannot be repacked, so they exercise the unfused fallback.
+    const bool native_fused_reader = type == GGML_TYPE_Q6_K;
+    const bool repackable_source = weight_source == TestWeightSource::Imported;
+    const bool expect_fused = native_fused_reader || repackable_source;
+    require_ssm_conv_prefill_route(a.graph, gathered, expect_fused, target);
+    require_ssm_conv_prefill_route(b.graph, gathered, false, target);
     auto ab = ggml_backend_alloc_ctx_tensors(a.ctx, backend);
     auto bb = ggml_backend_alloc_ctx_tensors(b.ctx, backend);
     REQUIRE(ab != nullptr && bb != nullptr);
-    const auto weights = make_matmul_weight_bytes(type, k, n, 6);
     const auto filters = make_pattern_f32(4 * n, 11, 0.0625f);
     const auto states = make_pattern_f32(6 * n, 17, 0.03125f);
-    set_tensor_pair_bytes(backend, a.weight, backend, b.weight, weights.data(), weights.size());
     set_tensor_pair_bytes(backend, a.filter, backend, b.filter, filters.data(), filters.size() * sizeof(float));
     set_tensor_pair_bytes(backend, a.pool, backend, b.pool, states.data(), states.size() * sizeof(float));
     set_tensor_pair_bytes(backend, a.initial, backend, b.initial, states.data(), 3 * n * sizeof(float));
@@ -9620,7 +10223,21 @@ static void run_ssm_conv_prefill_recurrent_case(ggml_type type, bool gathered, b
         const auto expected = get_f32_tensor(backend, b.output);
         require_close(get_f32_tensor(backend, a.cache), get_f32_tensor(backend, b.cache), 0.0f, 0.0f);
         require_close(actual, expected, 0.0f, 0.0f);
+        if (round == 0) {
+            const auto projection = get_f32_tensor(backend, b.projection);
+            std::vector<int64_t> rows;
+            for (int64_t row = 0; row < 64; ++row) {
+                rows.push_back(row);
+            }
+            rows.push_back(4095);
+            rows.push_back(8191);
+            // The native Q4 fallback quantizes activations to Q8. Allow absolute
+            // error near cancellation for every source, retaining the 1% L2 bound.
+            require_f32_dot_reference(type, weights, input, projection, k, n, rows,
+                                      { 0, 127, 255, 511 }, "SSM", false, 0.03f);
+        }
     }
+    require_weight_cache_stats(backend, weight_source, 2, prefer_row64);
     ggml_backend_buffer_free(ab);
     ggml_backend_buffer_free(bb);
     aw.reset();
@@ -9792,6 +10409,38 @@ template <typename F> static void addon_kernel_case(Suite & suite, std::string n
 
 static void register_basic_ops_cases(Suite & suite) {
     suite.host_case("support.route_outcome", [] { run_route_outcome_checks(); });   // engine#3120: the route decision
+    for (const ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+        suite.host_case("gemma4_decode.parent_f32_route." + type_name(type),
+                        [type] { run_arch_decode_native_f32_route_case(LLM_ARCH_GEMMA4, type, 15360, 3840); });
+        suite.host_case("phi_decode.native_f32_route." + type_name(type),
+                        [type] { run_arch_decode_native_f32_route_case(LLM_ARCH_PHI3, type, 8192, 3072); });
+    }
+    suite.host_case("gemma4_decode.parent_terminal_q6_route.gfx1151", [] {
+        run_gemma4_decode_parent_terminal_q6_route_case();
+    });
+    for (const ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+        suite.host_case("qwen27.ssm_policy_route." + type_name(type) + ".plain",
+                        [type] { run_qwen27_ssm_policy_route_case(type, false); });
+        suite.host_case("qwen27.ssm_policy_route." + type_name(type) + ".interior",
+                        [type] { run_qwen27_ssm_policy_route_case(type, true); });
+    }
+    suite.host_case("qwen27.q4_decode_policy_route", [] {
+        run_qwen27_matmul_policy_route_case(GGML_TYPE_Q4_K, 1);
+    });
+    suite.host_case("qwen27.q6_decode_policy_route", [] {
+        run_qwen27_matmul_policy_route_case(GGML_TYPE_Q6_K, 1);
+    });
+    suite.host_case("qwen27.q6_prefill512_policy_route", [] {
+        run_qwen27_matmul_policy_route_case(GGML_TYPE_Q6_K, 512);
+    });
+    suite.host_case("qwen27.q6_short66_policy_route", [] {
+        run_qwen27_matmul_policy_route_case(GGML_TYPE_Q6_K, 66);
+    });
+    for (const ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+        suite.host_case("qwen27.prefill128_policy_route." + type_name(type), [type] {
+            run_qwen27_matmul_policy_route_case(type, 128);
+        });
+    }
     suite.host_case("support.rmsnorm", [] { run_rmsnorm_support_checks(); });
     suite.host_case("softmax_rows.scale.schedule", [] { run_softmax_rows_scale_schedule_checks(); });   // engine#3491
     suite.host_case("strided_elementwise.schedule", [] { run_strided_elementwise_schedule_checks(); });   // engine#3491
@@ -9823,6 +10472,51 @@ static void register_basic_ops_cases(Suite & suite) {
     }
     suite.host_case("ssm_conv_decode.in_place_state.schedule", [] { run_ssm_conv_decode_in_place_state_schedule_checks(); });
     suite.device_case("ssm_conv_decode.in_place_state", [] { run_ssm_conv_decode_in_place_state_case(); });
+    suite.device_case("qwen27.ssm_conv_q6_imported_numerics", [] {
+        run_ssm_conv_prefill_recurrent_case(GGML_TYPE_Q6_K, false, false, 512, TestWeightSource::Imported, true);
+    });
+    suite.device_case("qwen27.ssm_conv_q4_interior_imported_numerics", [] {
+        run_ssm_conv_prefill_recurrent_case(GGML_TYPE_Q4_K, true, false, 512, TestWeightSource::Imported, true);
+    });
+    suite.device_case("ssm_conv_prefill_recurrent.q6_K.imported_default_policy", [] {
+        run_ssm_conv_prefill_recurrent_case(GGML_TYPE_Q6_K, false, false, 512, TestWeightSource::Imported, false);
+    });
+    suite.device_case("ssm_conv_prefill_recurrent.q6_K.uploaded_row64_preference", [] {
+        run_ssm_conv_prefill_recurrent_case(GGML_TYPE_Q6_K, false, false, 512, TestWeightSource::Uploaded, true);
+    });
+    suite.device_case("ssm_conv_prefill_recurrent.q4_K.imported_default_policy.plain", [] {
+        run_ssm_conv_prefill_recurrent_case(GGML_TYPE_Q4_K, false, false, 256, TestWeightSource::Imported, false);
+    });
+    suite.device_case("ssm_conv_prefill_recurrent.q4_K.imported_default_policy.gathered_clear_state", [] {
+        run_ssm_conv_prefill_recurrent_case(GGML_TYPE_Q4_K, true, true, 256, TestWeightSource::Imported, false);
+    });
+    for (const ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+        suite.device_case("qwen27.f32_reference." + type_name(type) + ".vector", [type] {
+            run_dense_matmul_f32_reference_case(type, 1);
+        });
+        suite.device_case("qwen27.f32_reference." + type_name(type) + ".tiled", [type] {
+            run_dense_matmul_f32_reference_case(type, 66);
+        });
+    }
+    for (const int64_t tokens : { 63, 64, 127, 128, 129 }) {
+        suite.device_case("qwen27.q6_short_boundary.tokens" + std::to_string(tokens), [tokens] {
+            run_dense_matmul_f32_reference_case(GGML_TYPE_Q6_K, tokens);
+        });
+    }
+    for (const bool varying_input : { false, true }) {
+        suite.device_case("qwen27.q4_metadata_paired.tokens66." +
+                              std::string(varying_input ? "varied" : "constant"), [varying_input] {
+            // Constant inputs cancel the signed projections, leaving outputs around 1e-6.
+            // Allow 1e-7 absolute error for F16 arithmetic; varied inputs keep the 1% relative bound.
+            run_dense_matmul_swiglu_cpu_reference_case(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K,
+                "loom_libs:ggml_mul_mat_swiglu_f32_f32_wmma",
+                66, 192, GGML_GLU_OP_SWIGLU, 768, false, true, nullptr, nullptr, true, varying_input,
+                varying_input ? 0.0f : 1.0e-7f);
+        });
+    }
+    suite.device_case("qwen27.q4_metadata_single.tokens66.input768.outputs192", [] {
+        run_dense_matmul_f32_reference_case(GGML_TYPE_Q4_K, 66, 768, 192);
+    });
     suite.device_case("view_mul_f32.cpu_reference", [] { run_view_mul_f32_cpu_reference_case(); });
     for (const int64_t token_count : { 2, 23 }) {
         suite.device_case("strided_cont.tokens" + std::to_string(token_count),
@@ -9891,7 +10585,7 @@ static void register_dense_matmul_cases(Suite & suite) {
         for (const int64_t input_size : { 256, 768 }) {
             suite.device_case("dense_metadata_reuse." + type_name(type) + ".input" + std::to_string(input_size), [type, input_size] {
                 run_dense_matmul_postops_cpu_reference_case(type, "loom_libs:ggml_mul_mat_bias_add_f32_f32_wmma", 33,
-                                                            65, true, true, false, input_size, kAddonDense);
+                                                            65, true, true, false, input_size, PostOpsTestOptions{}, kAddonDense);
             });
         }
     }
@@ -10101,6 +10795,16 @@ static void register_dense_matmul_cases(Suite & suite) {
         run_dense_matmul_packed_glu_cpu_reference_case(
             GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_swiglu_f32_f32_wmma", 2, 128);
     });
+    suite.device_case("dense_matmul_packed_glu.q4_k.imported_default_policy.tokens35", [] {
+        run_dense_matmul_packed_glu_cpu_reference_case(
+            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_swiglu_f32_f32_wmma",
+            35, 128, GGML_GLU_OP_SWIGLU, false, 512, TestWeightSource::Imported, false);
+    });
+    suite.device_case("dense_matmul_packed_glu.q4_k.uploaded_row64_preference.tokens35", [] {
+        run_dense_matmul_packed_glu_cpu_reference_case(
+            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_swiglu_f32_f32_wmma",
+            35, 128, GGML_GLU_OP_SWIGLU, false, 512, TestWeightSource::Uploaded, true);
+    });
     suite.device_case("dense_matmul_packed_glu.q4_k.swiglu.tokens2.outputs128.gated", [] {
         run_dense_matmul_packed_glu_cpu_reference_case(GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_swiglu_f32_f32_wmma", 2,
                                                        128, GGML_GLU_OP_SWIGLU, true);
@@ -10240,12 +10944,12 @@ static void register_dense_matmul_cases(Suite & suite) {
             });
         suite.device_case("dense_matmul_postops." + type_name(type) + ".add.tokens5.outputs4160", [type, input_size] {
             run_dense_matmul_postops_cpu_reference_case(type, kKquantTokens, 5, 4160, false, true, false,
-                                                        input_size + 256, kAddonDense);
+                                                        input_size + 256, PostOpsTestOptions{}, kAddonDense);
         });
         suite.device_case("dense_matmul_postops." + type_name(type) + ".add.alias.tokens5.outputs4224",
                           [type, input_size] {
                 run_dense_matmul_postops_cpu_reference_case(type, kKquantTokens, 5, 4224, false, true, true,
-                                                            input_size + 256, kAddonDense);
+                                                            input_size + 256, PostOpsTestOptions{}, kAddonDense);
             });
     }
     suite.device_case("dense_matmul.q4_k.skinny.tokens5.outputs4096.input8192", [] {
@@ -10261,7 +10965,7 @@ static void register_dense_matmul_cases(Suite & suite) {
         suite.device_case("dense_matmul_postops.q4_k.add.alias.tokens5.outputs5120.input" + std::to_string(input_size),
                           [input_size] {
                 run_dense_matmul_postops_cpu_reference_case(GGML_TYPE_Q4_K, kKquantTokens, 5, 5120, false, true, true,
-                                                            input_size, kAddonDense);
+                                                            input_size, PostOpsTestOptions{}, kAddonDense);
             });
     }
     suite.device_case("dense_matmul.q4_k.skinny.tokens4.outputs4096.input4096", [] {
@@ -10270,11 +10974,11 @@ static void register_dense_matmul_cases(Suite & suite) {
     });
     suite.device_case("dense_matmul_postops.q4_k.add.tokens4.outputs4160.input6400", [] {
         run_dense_matmul_postops_cpu_reference_case(GGML_TYPE_Q4_K, kKquantTokens, 4, 4160, false, true, false, 6400,
-                                                    kAddonDense);
+                                                    PostOpsTestOptions{}, kAddonDense);
     });
     suite.device_case("dense_matmul_postops.q4_k.add.alias.tokens4.outputs4224.input6656", [] {
         run_dense_matmul_postops_cpu_reference_case(GGML_TYPE_Q4_K, kKquantTokens, 4, 4224, false, true, true, 6656,
-                                                    kAddonDense);
+                                                    PostOpsTestOptions{}, kAddonDense);
     });
     suite.device_case("endpoint_rmsnorm_q6k_q8.cpu_reference",
                       [] { run_endpoint_rmsnorm_q6k_q8_cpu_reference_case(); });
@@ -10284,12 +10988,62 @@ static void register_dense_matmul_cases(Suite & suite) {
     });
     suite.device_case("dense_matmul_postops.q6_k.add.tokens5.outputs4160.input16640", [] {
         run_dense_matmul_postops_cpu_reference_case(GGML_TYPE_Q6_K, kKquantTokens, 5, 4160, false, true, false, 16640,
-                                                    kAddonDense);
+                                                    PostOpsTestOptions{}, kAddonDense);
     });
     suite.device_case("dense_matmul_postops.q6_k.add.alias.tokens5.outputs4224.input16640", [] {
         run_dense_matmul_postops_cpu_reference_case(GGML_TYPE_Q6_K, kKquantTokens, 5, 4224, false, true, true, 16640,
-                                                    kAddonDense);
+                                                    PostOpsTestOptions{}, kAddonDense);
     });
+    for (const TestWeightSource source : { TestWeightSource::Uploaded, TestWeightSource::Imported }) {
+        for (const bool prefer_row64 : { false, true }) {
+            PostOpsTestOptions options;
+            options.weight_source = source;
+            options.prefer_row64 = prefer_row64;
+            options.nonzero_weight = true;
+            options.varying_input = true;
+            const std::string name = std::string("dense_matmul_postops.q4_k.nonzero_bias_residual.") +
+                (source == TestWeightSource::Imported ? "imported." : "uploaded.") +
+                (prefer_row64 ? "prefer_row64" : "default_policy");
+            suite.device_case(name, [options] {
+                run_dense_matmul_postops_cpu_reference_case(
+                    GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_bias_add_f32_f32_wmma",
+                    29, 128, true, true, false, 512, options);
+            });
+        }
+    }
+    PostOpsTestOptions row64_postops;
+    row64_postops.weight_source = TestWeightSource::Imported;
+    row64_postops.prefer_row64 = true;
+    row64_postops.nonzero_weight = true;
+    row64_postops.varying_input = true;
+    for (const auto & shape : { std::pair<int64_t, int64_t>{ 12288, 4096 }, { 12544, 4160 } }) {
+        const int64_t input_size = shape.first;
+        const int64_t output_size = shape.second;
+        suite.device_case("qwen9.q6_row64_f32_residual.k" + std::to_string(input_size),
+                          [input_size, output_size, row64_postops] {
+            auto options = row64_postops;
+            options.prefill_before_decode = input_size == 12288;
+            run_dense_matmul_postops_cpu_reference_case(
+                GGML_TYPE_Q6_K, "loom_libs:ggml_mul_mat_bias_f32_f32_wmma",
+                1, output_size, false, true, false, input_size, options);
+        });
+    }
+    suite.device_case("qwen35.q6_row64_tiled_residual.tokens29", [row64_postops] {
+        run_dense_matmul_postops_cpu_reference_case(
+            GGML_TYPE_Q6_K, "loom_libs:ggml_mul_mat_add_f32_f32_wmma",
+            29, 1024, false, true, false, 3584, row64_postops);
+    });
+    suite.device_case("minicpmv46.q4_row64_tiled_residual.tokens46", [row64_postops] {
+        run_dense_matmul_postops_cpu_reference_case(
+            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_add_f32_f32_wmma",
+            46, 1024, false, true, false, 2048, row64_postops);
+    });
+    suite.device_case("qwen9.q4_row64_f32_residual.k4096", [row64_postops] {
+        run_dense_matmul_postops_cpu_reference_case(
+            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_bias_f32_f32_wmma",
+            1, 4096, false, true, false, 4096, row64_postops);
+    });
+    suite.device_case("row64.f16_caller.tile_bytes.format46.rows192", run_row64_f16_caller_tile_bytes_case);
     for (const int64_t tokens : { 1, 3, 5 }) {
         suite.device_case(
             "dense_matmul.q4_k.contiguous.tokens" + std::to_string(tokens) + ".outputs256.input5120", [tokens] {

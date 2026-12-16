@@ -1396,6 +1396,7 @@ static bool eager_capability_declared(enum ggml_op op) {
         case GGML_OP_PAD:   // engine#3577: common.pad_tail_f32; the registry decides each node
         case GGML_OP_CPY:
         case GGML_OP_DIV:
+        case GGML_OP_FILL:   // common.fill_f32; the registry decides each node
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_GET_ROWS:
@@ -2151,12 +2152,25 @@ static ggml_backend_buffer_t ggml_backend_hrx_model_buffer_from_mmap(ggml_backen
     return ggml::hrx::model_buffer_from_mmap(device_context(device), ptr, size);
 }
 
+// R1 (#181, b148): configure during backend initialization, before graph support checks or execution.
+static bool backend_set_row64_weight_policy(ggml_backend_t backend, bool enabled) {
+    if (!ggml_backend_is_hrx(backend)) {
+        return false;
+    }
+    auto * context = static_cast<ggml_backend_hrx_context *>(backend->context);
+    context->graph_programs.set_row64_weight_policy(enabled);
+    return true;
+}
+
 static void * registry_proc(ggml_backend_reg_t registry, const char * name) {
     if (std::strcmp(name, "ggml_backend_buffer_export_dmabuf") == 0) {
         return (void *) ggml_backend_hrx_buffer_export_dmabuf;
     }
     if (std::strcmp(name, "ggml_backend_hrx_model_buffer_from_mmap") == 0) {
         return (void *) ggml_backend_hrx_model_buffer_from_mmap;
+    }
+    if (std::strcmp(name, "ggml_backend_hrx_set_row64_weight_policy") == 0) {
+        return (void *) backend_set_row64_weight_policy;
     }
     GGML_UNUSED(registry);
     GGML_UNUSED(name);

@@ -697,13 +697,18 @@ static bool match_mul_mat_conv4_dispatch(const DispatchMatchContext & context, D
             q6_packed = false;
         }
     }
-    const int64_t weight_format = mat.weight->type == GGML_TYPE_Q4_K ? 4 : q6_packed ? 46 : 6;
+    const bool q4_weight = mat.weight->type == GGML_TYPE_Q4_K;
+    const bool q6_weight = mat.weight->type == GGML_TYPE_Q6_K;
+    // R1 (#181, b148 3939e6be4): Q6_K conv4 reads the row64 layout under the model policy too.
+    const bool q6_row64 = q6_weight && (q6_packed || (context.row64_weight_policy && dispatch_weight_layout_eligible(*mat.weight)));
+    // Q4 conv4 already binds row64 even when the model policy is off.
+    const int64_t weight_format = q4_weight ? 44 : (q6_row64 ? 46 : 6);
     set_compile_parameter(dispatch.kernel, "ggml.mul_mat.weight_format", weight_format);
     dispatch.bindings.push_back(activation);
-    if (mat.weight->type == GGML_TYPE_Q4_K) {
+    if (q4_weight) {
         dispatch.bindings.push_back({mat.weight->id, 0, mat.weight->byte_count, kQ4KPackedK256Row64Layout,
                                      mat.weight->type, mat.input_size, mat.output_size, mat.weight->byte_count});
-    } else if (q6_packed) {
+    } else if (q6_row64) {
         dispatch.bindings.push_back({mat.weight->id, 0, mat.weight->byte_count, kQ6KPackedK256Row64ScaleRowLayout,
                                      mat.weight->type, mat.input_size, mat.output_size, mat.weight->byte_count});
     } else {

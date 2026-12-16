@@ -8,12 +8,16 @@ config.decl @ggml.mul_mat_q6_k_packed.output_accumulation : %value: index where 
 
 config.decl @ggml.mul_mat_q6_k_packed.weight_offset : %value: index where [range(%value, 0, 2147483647), multiple_of(%value, 256)]
 
-config.decl @ggml.mul_mat_q6_k_packed.token_capacity : %value: index where [range(%value, 128, 2048), multiple_of(%value, 128)]
+config.decl @ggml.mul_mat_q6_k_packed.token_capacity : %value: index where [range(%value, 64, 2048)]
 
 // engine #2137: which resident layout the f16 prefill kernel reads the weight in. 0 = the stored Q6_K rows (default);
 // 2 = the packed row layout decode reads (q6k-packed-k256-row64-scalerow), so prefill and decode share one device copy.
 // (1 is the body's int8-tile layout, selected by the from_packed kernel, not by this parameter.)
 config.def @ggml.mul_mat_q6_k_packed.weight_layout = 0 : index
+
+// R1 (#181, b148 3939e6be4): which weight layout the f16 prefill reads. 6 = the stored Q6_K rows (default);
+// 46 = the packed row64 scale-row layout (same as weight_layout 2; dispatch sets this when it binds row64).
+config.def @ggml.mul_mat_q6_k_packed.weight_format = 6 : index
 
 // Defined (default 0) with the shared f16 prefill body in motifs/mul_mat_quantized_f16_prefill.loom.
 config.decl @ggml.f16_prefill.activation_scale_log2 : %value: index where [range(%value, 0, 6)]
@@ -1442,7 +1446,11 @@ template.def<@ggml.mul_mat_q6_k_packed.prefill_wave32.body> device @ggml_mul_mat
           %half_packet = scalar.constant false : i1
           %c2_layout = index.constant 2 : index
           %is_packed_rows = index.cmp eq, %weight_layout, %c2_layout : index
-          %d0, %d1 = scf.if %is_packed_rows -> (vector<16xf16>, vector<16xf16>) {
+          %weight_format_sel = config.get @ggml.mul_mat_q6_k_packed.weight_format : index
+          %row64_format_sel = index.constant 46 : index
+          %is_row64_format = index.cmp eq, %weight_format_sel, %row64_format_sel : index
+          %use_row64 = scalar.ori %is_packed_rows, %is_row64_format : i1
+          %d0, %d1 = scf.if %use_row64 -> (vector<16xf16>, vector<16xf16>) {
             %p0, %p1 = func.call @ggml_q6k_packed_row64_f16_pair(%half_packet, %weight_noalias, %channel, %bounded_input_size, %quant_block, %quant_group, %load_packet) : (i1, buffer, index, index, index, index, index) -> (vector<16xf16>, vector<16xf16>)
             scf.yield %p0, %p1 : vector<16xf16>, vector<16xf16>
           } else {
@@ -1594,7 +1602,7 @@ kernel.def target(@ggml_mul_mat_q6_k_prefill_gfx11_wave32) export("ggml_mul_mat_
   %input_size = config.get @ggml.mul_mat_q6_k_packed.input_size : index
   %output_size = config.get @ggml.mul_mat_q6_k_packed.output_size : index
   %token_capacity = config.get @ggml.mul_mat_q6_k_packed.token_capacity : index
-  %bounded_token_count = index.assume %token_count [range(%token_count, 128, 2048), le(%token_count, %token_capacity)] : index
+  %bounded_token_count = index.assume %token_count [range(%token_count, 64, 2048), le(%token_count, %token_capacity)] : index
   %channel_tile = kernel.workgroup.id<y> : index
   %token_tile = kernel.workgroup.id<x> : index
   %input_is_f16 = scalar.constant false : i1
@@ -1684,7 +1692,7 @@ kernel.def target(@ggml_mul_mat_q6_k_prefill_gfx11_wave32) export("ggml_mul_mat_
   %token_capacity = config.get @ggml.mul_mat_q6_k_packed.token_capacity : index
   %output_accumulation = config.get @ggml.mul_mat_q6_k_packed.output_accumulation : index
   %packed_input, %packed_n_tile = func.call pure @ggml_q6k_prefill_packed_tile(%token_capacity, %input_size, %output_size, %output_accumulation) : (index, index, index, index) -> (i1, index)
-  %bounded_token_count = index.assume %token_count [range(%token_count, 128, 2048), le(%token_count, %token_capacity)] : index
+  %bounded_token_count = index.assume %token_count [range(%token_count, 64, 2048), le(%token_count, %token_capacity)] : index
   %channel_tile = kernel.workgroup.id<y> : index
   %token_tile = kernel.workgroup.id<x> : index
   %workgroup_size = kernel.workgroup.size<x> : index
@@ -1694,9 +1702,12 @@ kernel.def target(@ggml_mul_mat_q6_k_prefill_gfx11_wave32) export("ggml_mul_mat_
     %resident_layout = config.get @ggml.mul_mat_q6_k_packed.weight_layout : index
     %packed_rows_layout = index.constant 2 : index
     %reads_packed_rows = index.cmp eq, %resident_layout, %packed_rows_layout : index
-    %stored_format = index.constant 6 : index
+    %configured_format = config.get @ggml.mul_mat_q6_k_packed.weight_format : index
     %packed_rows_format = index.constant 46 : index
-    %weight_format = scf.select %reads_packed_rows, %packed_rows_format, %stored_format : index
+    %configured_row64 = index.cmp eq, %configured_format, %packed_rows_format : index
+    %row64_selected = scalar.ori %reads_packed_rows, %configured_row64 : i1
+    %stored_format = index.constant 6 : index
+    %weight_format = scf.select %row64_selected, %packed_rows_format, %stored_format : index
     %paired = scalar.constant false : i1
     %prefill_binary_op = index.constant 0 : index
     func.call @ggml_mul_mat_quantized_f16_prefill_wave32(%weight_format, %prefill_binary_op, %paired, %packed_input, %paired, %bounded_token_count, %input_size, %output_size, %channel_tile, %token_tile, %input, %weight, %weight, %output, %output) : (index, index, i1, i1, i1, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
@@ -1766,7 +1777,7 @@ kernel.def target(@ggml_mul_mat_q6_k_prefill_gfx11_wave32) export("ggml_mul_mat_
   %token_capacity = config.get @ggml.mul_mat_q6_k_packed.token_capacity : index
   %output_accumulation = config.get @ggml.mul_mat_q6_k_packed.output_accumulation : index
   %packed_input, %packed_n_tile = func.call pure @ggml_q6k_prefill_packed_tile(%token_capacity, %input_size, %output_size, %output_accumulation) : (index, index, index, index) -> (i1, index)
-  %bounded_token_count = index.assume %token_count [range(%token_count, 128, 2048), le(%token_count, %token_capacity)] : index
+  %bounded_token_count = index.assume %token_count [range(%token_count, 64, 2048), le(%token_count, %token_capacity)] : index
   %channel_tile = kernel.workgroup.id<y> : index
   %token_tile = kernel.workgroup.id<x> : index
   %workgroup_size = kernel.workgroup.size<x> : index

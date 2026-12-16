@@ -12,6 +12,8 @@
 #include "dispatch-mul-mat-iq3-xxs.h"
 #include "dispatch-mul-mat-rocmfp4.h"
 #include "dispatch-mul-mat-tail.h"
+#include "dispatch_registration/immutable-program-resource.h"
+#include "iq-codebook-resource.h"
 #include "ggml.h"
 #include "graph/graph-matcher.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
@@ -94,6 +96,10 @@ static constexpr KernelCatalogRef kMulMatQ6KF16WmmaPrefillWave32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_q6_k_f16_wmma_prefill_wave32");
 // engine #2832: the same schedule for an IQ1_S weight, whose motif arm reads stored 50-byte blocks and stages the
 // 4 KiB codebook once per workgroup. IQ1_S reaches the corpus as format 26 (dispatch-mul-mat-weight-format.h).
+// fork #659 R2 (b148 #200): the low-token (2..5) skinny publish template for an IQ3_XXS weight; the codebook is the
+// shared IQ3XXS immutable program resource (our dispatch-mul-mat-iq3-xxs.cpp binds an inline table for the matvec path).
+static constexpr KernelCatalogRef kMulMatSkinnyIQ3XXSPublishKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_skinny_input_f32_iq3_xxs_publish_f32");
 static constexpr KernelCatalogRef kMulMatIQ1SF16WmmaPrefillWave32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_iq1_s_f16_wmma_prefill_wave32");
 static constexpr KernelCatalogRef kMulMatIQ2XXSF16WmmaPrefillWave32Kernel =
@@ -766,12 +772,17 @@ static bool build_q6_k_prefill_wave32_dispatch(const CommonMulMatMatch & match,
                                                KernelCatalogRef          kernel,
                                                size_t                    root_index,
                                                DispatchMatch &           dispatch_match,
-                                               bool                      packed_rows = false) {
+                                               bool                      packed_rows = false,
+                                               bool                      row64_weight = false) {
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(kernel);
     if (packed_rows) {
         // engine #2137: the kernel reads the packed row layout decode reads (dispatch-q4k-packed-tail.h)
         dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_q6_k_packed.weight_layout", "2");
+    }
+    if (row64_weight || packed_rows) {
+        // R1 (#181, b148 3939e6be4): the weight is bound in the packed row64 scale-row layout.
+        dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_q6_k_packed.weight_format", "46");
     }
     dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
     dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_q6_k_packed.input_size",
@@ -783,7 +794,7 @@ static bool build_q6_k_prefill_wave32_dispatch(const CommonMulMatMatch & match,
                                                common_to_config_value(match.token_count));
     common_set_f16_prefill_activation_scale(dispatch, input_scale_log2);
     dispatch.bindings.push_back({ input, 0, input_bytes });
-    if (packed_rows) {
+    if (packed_rows || row64_weight) {
         dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count, kQ6KPackedK256Row64ScaleRowLayout,
                                       match.weight->type, match.input_size, match.output_size,
                                       match.weight->byte_count });
@@ -801,10 +812,28 @@ static bool match_q6_k_prefill_wave32_dispatch(const DispatchMatchContext & cont
                                                DispatchMatch &              dispatch_match) {
     const CommonMulMatMatch match = common_match_mul_mat_any_format(
         context.graph, context.root_node, kMulMatQ6KF32WmmaPrefillWave32Kernel, false);
-    if (!match.matched() || match.weight->type != GGML_TYPE_Q6_K || match.weight->alias_source.value >= 0 ||
-        match.token_count < 128 || match.token_count > 2048 || match.token_count % 128 != 0 ||
-        match.input_size % 256 != 0 || match.output_size % 64 != 0) {
+    if (!match.matched()) {
         return false;
+    }
+    const bool q6_weight = match.weight->type == GGML_TYPE_Q6_K;
+    const bool direct_weight = match.weight->alias_source.value < 0;
+    const bool aligned_input = match.input_size % 256 == 0;
+    const bool aligned_output = match.output_size % 64 == 0;
+    if (!(q6_weight && direct_weight && aligned_input && aligned_output)) {
+        return false;
+    }
+    // R1 (#181, b148 3939e6be4): short prompts (64..127 tokens) with a row64-eligible weight under the model policy;
+    // they use masked M128 tiles without a separate activation copy.
+    const bool row64_weight = context.row64_weight_policy && dispatch_weight_layout_eligible(*match.weight);
+    const bool short_row64 = match.token_count >= 64 && match.token_count < 128 && row64_weight;
+    const bool ordinary_prefill = match.token_count >= 128 && match.token_count <= 2048 && match.token_count % 128 == 0;
+    if (!(short_row64 || ordinary_prefill)) {
+        return false;
+    }
+    if (short_row64) {
+        return build_q6_k_prefill_wave32_dispatch(match, match.input->id, match.input->byte_count, 0,
+                                                  kMulMatQ6KF32WmmaPrefillWave32Kernel, context.root_index,
+                                                  dispatch_match, false, row64_weight);
     }
 
     const bool packed_input = common_mul_mat_uses_k16_major_f16(
@@ -836,7 +865,44 @@ static bool match_q6_k_prefill_wave32_dispatch(const DispatchMatchContext & cont
                                               from_packed ? kMulMatQ6KF16WmmaPrefillFromPackedKernel
                                                           : kMulMatQ6KF16WmmaPrefillWave32Kernel,
                                               context.root_index,
-                                              dispatch_match, packed_rows);
+                                              dispatch_match, packed_rows, row64_weight);
+}
+
+static bool match_iq3_xxs_skinny_publish_dispatch(const DispatchMatchContext & context,
+                                                 DispatchMatch &              dispatch_match) {
+    CommonMulMatMatch match = common_match_mul_mat_any_format(
+        context.graph, context.root_node, kMulMatSkinnyIQ3XXSPublishKernel, false);
+    // The skinny template owns tokens 2..5 with a 256-multiple reduction (b148 #200's common_mul_mat_is_skinny_route).
+    if (!match.matched() || match.weight->type != GGML_TYPE_IQ3_XXS || match.weight->alias_source.value >= 0 ||
+        match.token_count < 2 || match.token_count > 5 || match.input_size % 256 != 0) {
+        return false;
+    }
+    const IQCodebookResourceSpec & codebook = iq_codebook_resource_spec(IQCodebookResource::IQ3XXS);
+    const ValueId grid = require_immutable_program_resource(context, dispatch_match,
+                                                           { codebook.key, codebook.data, codebook.alignment });
+    if (grid.value < 0) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kMulMatSkinnyIQ3XXSPublishKernel);
+    dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
+    dispatch.kernel.compile_parameters.emplace("ggml.workload.token_capacity",
+                                               common_to_config_value(match.token_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat.input_size", common_to_config_value(match.input_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat.output_size", common_to_config_value(match.output_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat.output_accumulation", "0");
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat.output_unary_op",
+                                               std::to_string(unary_kind_config_value(match.output_unary_op)));
+    dispatch.kernel.compile_parameters.emplace(
+        "ggml.mul_mat.weight_format",
+        common_to_config_value(common_mul_mat_format_config_value(CommonMulMatWeightFormat::IQ3_XXS)));
+    dispatch.bindings.push_back({ match.input->id, 0, match.input->byte_count });
+    dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count });
+    dispatch.bindings.push_back({ grid, 0, codebook.data.size() });
+    dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
 }
 
 static bool match_iq1_s_prefill_wave32_dispatch(const DispatchMatchContext & context,
@@ -1404,14 +1470,20 @@ static bool build_mul_mat_dispatch(const DispatchMatchContext & context,
     // Packing reads the activation through its own conversion, so it must not be combined with the row-padded densify
     // below: that path binds the packed transient as the activation and packing would overwrite it with a pass over the
     // strided source. Element-wise weights never pack, so this only rules out an untested combination.
-    const bool pack_rows = match.token_count <= 5 && match.output_size % 64 == 0 &&
-                           match.weight->alias_source.value < 0 && !match.strided_activation &&
-                           !weight_has_native_layout_reader(context.graph, *match.weight) &&
-                           dispatch_weight_layout_eligible(*match.weight);  // AMD
+    const bool has_aligned_input = match.input_size % 256 == 0;
+    const bool has_aligned_output = match.output_size % 64 == 0;
+    const bool has_direct_weight = match.weight->alias_source.value < 0;
+    const bool can_transform_weight = dispatch_weight_layout_eligible(*match.weight);
+    const bool layout_ok = has_direct_weight && !match.strided_activation &&
+                           !weight_has_native_layout_reader(context.graph, *match.weight) && can_transform_weight;
+    const bool parent_pack_rows = match.token_count <= 5 && has_aligned_output && layout_ok;  // AMD
+    // R1 (#181, b148 3939e6be4): row64 weights under the model policy for aligned dense mats.
+    const bool target_pack_rows = context.row64_weight_policy && has_aligned_input && has_aligned_output && layout_ok;
+    const bool pack_rows = parent_pack_rows || target_pack_rows;
     const bool can_pack_q4 = pack_rows && match.weight_format == CommonMulMatWeightFormat::Q4K;
     const bool can_pack_q6 = pack_rows && match.weight_format == CommonMulMatWeightFormat::Q6K;
-    bool       pack_q4     = false;
-    bool       pack_q6     = false;
+    bool       pack_q4     = target_pack_rows && can_pack_q4;
+    bool       pack_q6     = target_pack_rows && can_pack_q6;
     DispatchBinding activation = { match.input->id, 0, match.input->byte_count };
     if (match.strided_activation) {
         // The producer handed us a row-padded view (each row dense, the rows gapped). The kernels bind a packed 2-D tile,
@@ -1426,14 +1498,14 @@ static bool build_mul_mat_dispatch(const DispatchMatchContext & context,
         dispatch_match.dispatches.push_back(std::move(densify));
         activation = { packed_activation, 0, packed_bytes };
     }
-    if (can_pack_q4 || can_pack_q6) {
+    if ((can_pack_q4 || can_pack_q6) && match.token_count <= 5) {
         if (common_prepare_q8_1_x4_input(context, *match.input, match.input_size, match.token_count,
                                          dispatch_match, activation, q8_policy)) {
             pack_q4 = can_pack_q4;
             pack_q6 = can_pack_q6;
             dispatch.kernel.compile_parameters.emplace("ggml.mul_mat.activation_format",
                                                        std::to_string(GGML_TYPE_Q8_1));
-        } else if (q8_policy == CommonQ8ActivationPolicy::AllowStandaloneQuantize) {
+        } else if (q8_policy == CommonQ8ActivationPolicy::AllowStandaloneQuantize && !target_pack_rows) {
             return false;
         }
     }
@@ -1544,17 +1616,25 @@ static bool match_mul_mat_postops_dispatch(const DispatchMatchContext & context,
                                                common_to_config_value(match.input_size));
     dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_postops.output_size",
                                                common_to_config_value(match.output_size));
-    const bool pack_rows = match.token_count <= 5 && match.output_size % 64 == 0 &&
-                           match.weight->alias_source.value < 0 && dispatch_weight_layout_eligible(*match.weight);  // AMD: layout eligibility
+    const bool has_aligned_input = match.input_size % 256 == 0;
+    const bool has_aligned_output = match.output_size % 64 == 0;
+    const bool has_direct_weight = match.weight->alias_source.value < 0;
+    const bool can_transform_weight = dispatch_weight_layout_eligible(*match.weight);  // AMD: layout eligibility
+    const bool parent_pack_rows = match.token_count <= 5 && has_aligned_output && has_direct_weight &&
+                                  can_transform_weight;
+    // R1 (#181, b148 3939e6be4): row64 weights under the model policy for aligned dense mats.
+    const bool target_pack_rows = context.row64_weight_policy && has_aligned_input && has_aligned_output &&
+                                  has_direct_weight && can_transform_weight;
+    const bool pack_rows = parent_pack_rows || target_pack_rows;
     const bool can_pack_q4 = pack_rows && match.weight_format == CommonMulMatWeightFormat::Q4K;
     const bool can_pack_q6 = pack_rows && match.weight_format == CommonMulMatWeightFormat::Q6K;
-    bool       pack_q4     = false;
-    bool       pack_q6     = false;
+    bool       pack_q4     = target_pack_rows && can_pack_q4;
+    bool       pack_q6     = target_pack_rows && can_pack_q6;
     DispatchBinding activation = { match.input->id, 0, match.input->byte_count };
     if (match.requires_q8_activation && !can_pack_q4 && !can_pack_q6) {
         return false;
     }
-    if (can_pack_q4 || can_pack_q6) {
+    if ((can_pack_q4 || can_pack_q6) && match.token_count <= 5) {
         if (common_prepare_q8_1_x4_input(context, *match.input, match.input_size, match.token_count,
                                          dispatch_match, activation,
                                          CommonQ8ActivationPolicy::ExistingAlternateOnly)) {
@@ -1564,7 +1644,8 @@ static bool match_mul_mat_postops_dispatch(const DispatchMatchContext & context,
                                                        std::to_string(GGML_TYPE_Q8_1));
         }
     }
-    if (match.requires_q8_activation && !pack_q4 && !pack_q6) {
+    const bool has_q8_activation = activation.value != match.input->id;
+    if (match.requires_q8_activation && !has_q8_activation) {
         return false;
     }
     if (!pack_q4 && !pack_q6 &&
@@ -2052,6 +2133,14 @@ registry.add({
         291,
         DispatchSource::Common,
         match_iq1_m_prefill_wave32_dispatch,
+    });
+    registry.add({
+        "common.mul_mat.iq3_xxs_skinny_publish",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        86,
+        DispatchSource::Common,
+        match_iq3_xxs_skinny_publish_dispatch,
     });
     registry.add({
         "common.mul_mat.q6_k_token1_final_projection_q8",

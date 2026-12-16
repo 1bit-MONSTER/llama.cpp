@@ -13,6 +13,8 @@ namespace ggml::hrx {
 
 struct DispatchTarget {
     std::string architecture;
+    // R1 (#181, b148): the model architecture prefers one row64 weight layout for compatible HRX consumers.
+    bool row64_weight_policy = false;
 };
 
 enum class DispatchMatchKind {
@@ -49,6 +51,8 @@ struct DispatchMatchContext {
     // AMD's dispatch-activation-publication.h and the ops test both read the registry back out of the context. Our line had
     // removed this field; the merge kept the readers, so it comes back -- and now at the position AMD's own initializers expect.
     const DispatchRegistry *  registry = nullptr;
+    // R1 (#181, b148): carried from DispatchTarget; false preserves the existing matchers and their row64 routes.
+    bool                      row64_weight_policy = false;
 };
 
 // Non-native weight bindings require bytes that remain available after graph import.
