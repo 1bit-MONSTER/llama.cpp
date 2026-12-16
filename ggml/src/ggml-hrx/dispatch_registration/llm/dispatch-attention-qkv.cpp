@@ -273,6 +273,21 @@ static bool can_use_packed_lowtoken_attention_matmul(const AttentionMatMulMatch 
     return common_is_supported_dense_input_size(root.weight_format, root.input_size);
 }
 
+// R1 (#181, b148 3939e6be4): row64 attention under the model policy (any token count).
+static bool can_use_row64_attention(const DispatchMatchContext & context,
+                                    const AttentionMatMulMatch & root) {
+    const bool has_target_policy = context.row64_weight_policy;
+    const bool can_transform_weight = dispatch_weight_layout_eligible(*root.weight);
+    const bool has_direct_weight = root.weight->alias_source.value < 0;
+    const bool has_aligned_output = root.output_size % 64 == 0;
+    const bool has_q4_weight = root.weight_format == CommonMulMatWeightFormat::Q4K;
+    const bool has_q6_weight = root.weight_format == CommonMulMatWeightFormat::Q6K;
+    const bool has_supported_weight = has_q4_weight || has_q6_weight;
+    const bool has_supported_input = common_is_supported_dense_input_size(root.weight_format, root.input_size);
+    return has_target_policy && can_transform_weight && has_direct_weight && has_aligned_output &&
+           has_supported_weight && has_supported_input;
+}
+
 static CommonMulMatWeightFormat packed_attention_lowtoken_format(CommonMulMatWeightFormat format) {
     return format == CommonMulMatWeightFormat::Q4K ? CommonMulMatWeightFormat::Q4KRow64 :
                                                      CommonMulMatWeightFormat::Q6KRow64;
@@ -467,7 +482,7 @@ static AttentionQkvMatch match_attention_qkv_projection(const DispatchMatchConte
             match.kernel = is_supported_decode_token_count(root.token_count) ?
                                kAttentionKMatMulRopeSetRowsF32F32DecodeKernel :
                                kAttentionKMatMulRopeSetRowsF32F32WmmaKernel;
-            if (can_use_packed_lowtoken_attention_matmul(root)) {
+            if (can_use_packed_lowtoken_attention_matmul(root) || can_use_row64_attention(context, root)) {
                 match.root.weight_format = packed_attention_lowtoken_format(root.weight_format);
                 match.kernel = kAttentionKMatMulRopeSetRowsF32F32WmmaKernel;
             }
@@ -478,7 +493,7 @@ static AttentionQkvMatch match_attention_qkv_projection(const DispatchMatchConte
         match.root   = root;
         match.kernel = is_supported_decode_token_count(root.token_count) ? kAttentionQMatMulRopeF32F32DecodeKernel :
                                                                            kAttentionQMatMulRopeF32F32WmmaKernel;
-        if (can_use_packed_lowtoken_attention_matmul(root)) {
+        if (can_use_packed_lowtoken_attention_matmul(root) || can_use_row64_attention(context, root)) {
             match.root.weight_format = packed_attention_lowtoken_format(root.weight_format);
             match.kernel = kAttentionQMatMulRopeF32F32WmmaKernel;
         }
@@ -499,7 +514,7 @@ static AttentionQkvMatch match_attention_qkv_projection(const DispatchMatchConte
         match.root   = root;
         match.kernel = is_supported_decode_token_count(root.token_count) ? kAttentionVMatMulSetRowsF32F32DecodeKernel :
                                                                            kAttentionVMatMulSetRowsF32F32WmmaKernel;
-        if (can_use_packed_lowtoken_attention_matmul(root)) {
+        if (can_use_packed_lowtoken_attention_matmul(root) || can_use_row64_attention(context, root)) {
             match.root.weight_format = packed_attention_lowtoken_format(root.weight_format);
             match.kernel = kAttentionVMatMulSetRowsF32F32WmmaKernel;
         }
@@ -610,7 +625,7 @@ static bool match_attention_qkv_dispatch(const DispatchMatchContext & context, D
                                          dispatch_match, activation,
                                          CommonQ8ActivationPolicy::ExistingAlternateOnly)) {
             use_q8_activation = true;
-        } else {
+        } else if (!context.row64_weight_policy) {
             CommonMulMatWeightFormat fallback_format = CommonMulMatWeightFormat::Q4K;
             if (!common_mul_mat_format_for_type(match.root.weight->type, fallback_format)) {
                 return false;
