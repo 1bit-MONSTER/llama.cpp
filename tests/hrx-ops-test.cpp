@@ -2212,8 +2212,10 @@ static void run_routed_codebook_admission_checks() {
         const ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
         REQUIRE(imported.valid());
         ggml::hrx::DispatchMatch match;
-        // default mode: IQ3_XXS (engine#679) and IQ2_XXS (measured on DeepSeek-V4-Flash, +36.6% decode); IQ2_XS under =all
-        if (format == GGML_TYPE_IQ3_XXS || format == GGML_TYPE_IQ2_XXS || moe_all) {
+        // default mode: IQ3_XXS (engine#679, table-decode pair) and IQ2_XXS (measured on DeepSeek-V4-Flash, +36.6%
+        // decode); IQ2_XS under =all. Under GGML_HRX_KQUANT_MOE_DECODE=0 the fused decode is off, so the IQ2_XXS pair
+        // is refused while IQ3_XXS keeps its table-decode pair.
+        if (format == GGML_TYPE_IQ3_XXS || (format == GGML_TYPE_IQ2_XXS && moe_decode) || moe_all) {
             REQUIRE(match_root(imported.graph, routed.gate_output, pair_registry, match));
             const ggml::hrx::Dispatch * pair = find_pair(match);
             REQUIRE(pair != nullptr);
@@ -2268,7 +2270,9 @@ static void run_routed_codebook_admission_checks() {
         REQUIRE(imported.valid());
         ggml::hrx::DispatchMatch clamped_match;
         const bool clamped_matched = match_root(imported.graph, gate, pair_registry, clamped_match);
-        if (moe_all) {
+        // IQ2_XXS now takes the fused decode in the default mode too (measured +36.6% on DeepSeek-V4-Flash), so the
+        // clamped arm matches whenever the kquant decode is selected: default and =all; =0 keeps the unfused path.
+        if (moe_decode) {
             REQUIRE(clamped_matched);
             const ggml::hrx::Dispatch * pair = find_pair(clamped_match);
             REQUIRE(pair != nullptr);
