@@ -10008,10 +10008,10 @@ static void run_dense_matmul_f32_reference_case(ggml_type type, int64_t tokens, 
     const bool prefill_aligned = tokens % 128 == 0;
     const bool aligned_prefill = prefill_minimum && prefill_aligned;
     const bool aligned_q6_prefill = q6_weight && aligned_prefill;
-    const char * expected_kernel = tokens == 1 ? "loom_libs:ggml_mul_mat_vector_f32_f32" :
+    const char * expected_kernel = tokens == 1 ? "loom_libs:ggml_kquant_mul_mat_decode_f32" :
         short_q6 ? "loom_libs:ggml_mul_mat_q6_k_f32_wmma_prefill_wave32" :
         aligned_q6_prefill ? "loom_libs:ggml_mul_mat_q6_k_f16_wmma_prefill_wave32" :
-        "loom_libs:ggml_mul_mat_tiled_input_f32_publish_f32";
+        "loom_libs:ggml_mul_mat_f32_f32_wmma";
     size_t matched = 0;
     for (const auto & dispatch : scheduler.plan().dispatches) {
         for (const auto & binding : dispatch.bindings) {
@@ -10380,7 +10380,7 @@ static void register_basic_ops_cases(Suite & suite) {
             // Constant inputs cancel the signed projections, leaving outputs around 1e-6.
             // Allow 1e-7 absolute error for F16 arithmetic; varied inputs keep the 1% relative bound.
             run_dense_matmul_swiglu_cpu_reference_case(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K,
-                "loom_libs:ggml_mul_mat_tiled_pair_input_f32_binary_publish_f32",
+                "loom_libs:ggml_mul_mat_swiglu_f32_f32_wmma",
                 66, 192, GGML_GLU_OP_SWIGLU, 768, false, true, true, varying_input,
                 varying_input ? 0.0f : 1.0e-7f);
         });
@@ -10668,12 +10668,12 @@ static void register_dense_matmul_cases(Suite & suite) {
     });
     suite.device_case("dense_matmul_packed_glu.q4_k.imported_default_policy.tokens35", [] {
         run_dense_matmul_packed_glu_cpu_reference_case(
-            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_tiled_pair_input_f32_binary_publish_f32",
+            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_swiglu_f32_f32_wmma",
             35, 128, GGML_GLU_OP_SWIGLU, false, 512, TestWeightSource::Imported, false);
     });
     suite.device_case("dense_matmul_packed_glu.q4_k.uploaded_row64_preference.tokens35", [] {
         run_dense_matmul_packed_glu_cpu_reference_case(
-            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_tiled_pair_input_f32_binary_publish_f32",
+            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_swiglu_f32_f32_wmma",
             35, 128, GGML_GLU_OP_SWIGLU, false, 512, TestWeightSource::Uploaded, true);
     });
     suite.device_case("dense_matmul_packed_glu.q4_k.swiglu.tokens2.outputs128.gated", [] {
@@ -10877,7 +10877,7 @@ static void register_dense_matmul_cases(Suite & suite) {
                 (prefer_row64 ? "prefer_row64" : "default_policy");
             suite.device_case(name, [options] {
                 run_dense_matmul_postops_cpu_reference_case(
-                    GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_tiled_input_f32_bias_residual_publish_f32",
+                    GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_bias_add_f32_f32_wmma",
                     29, 128, true, true, false, 512, options);
             });
         }
@@ -10895,23 +10895,23 @@ static void register_dense_matmul_cases(Suite & suite) {
             auto options = row64_postops;
             options.prefill_before_decode = input_size == 12288;
             run_dense_matmul_postops_cpu_reference_case(
-                GGML_TYPE_Q6_K, "loom_libs:ggml_mul_mat_vector_bias_residual_f32_f32",
+                GGML_TYPE_Q6_K, "loom_libs:ggml_kquant_mul_mat_decode_f32",
                 1, output_size, false, true, false, input_size, options);
         });
     }
     suite.device_case("qwen35.q6_row64_tiled_residual.tokens29", [row64_postops] {
         run_dense_matmul_postops_cpu_reference_case(
-            GGML_TYPE_Q6_K, "loom_libs:ggml_mul_mat_tiled_input_f32_bias_residual_publish_f32",
+            GGML_TYPE_Q6_K, "loom_libs:ggml_mul_mat_bias_add_f32_f32_wmma",
             29, 1024, false, true, false, 3584, row64_postops);
     });
     suite.device_case("minicpmv46.q4_row64_tiled_residual.tokens46", [row64_postops] {
         run_dense_matmul_postops_cpu_reference_case(
-            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_tiled_input_f32_bias_residual_publish_f32",
+            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_bias_add_f32_f32_wmma",
             46, 1024, false, true, false, 2048, row64_postops);
     });
     suite.device_case("qwen9.q4_row64_f32_residual.k4096", [row64_postops] {
         run_dense_matmul_postops_cpu_reference_case(
-            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_vector_bias_residual_f32_f32",
+            GGML_TYPE_Q4_K, "loom_libs:ggml_kquant_mul_mat_decode_f32",
             1, 4096, false, true, false, 4096, row64_postops);
     });
     for (const int64_t tokens : { 1, 3, 5 }) {
