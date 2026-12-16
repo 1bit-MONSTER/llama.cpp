@@ -442,7 +442,14 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
       %raw_score3 = view.load %score_stage_view[%lane, %query_row3] : view<64x20xf32> -> f32
       %mask_f32 = vector.extf %mask_f16 : vector<4xf16> to vector<4xf32>
       %raw_scores = vector.from_elements %raw_score0, %raw_score1, %raw_score2, %raw_score3 : vector<4xf32>
-      %masked_scores0 = vector.addf<reassoc|nnan|nsz> %raw_scores, %mask_f32 : vector<4xf32>
+      // A masked key must not reach the softmax through its score. K rows
+      // past the sequence end hold whatever an earlier request left there; an
+      // F16 Inf or NaN there makes raw + (-inf) NaN, and that NaN reaches every
+      // output of the row through the max and the sum. Masked keys take the
+      // mask itself, so their raw score is never used.
+      %scored_with_mask = vector.addf<reassoc|nnan|nsz> %raw_scores, %mask_f32 : vector<4xf32>
+      %key_unmasked = vector.cmpf ogt, %mask_f32, %negative_f32x4 : vector<4xf32> -> vector<4xi1>
+      %masked_scores0 = vector.select %key_unmasked, %scored_with_mask, %mask_f32 : vector<4xf32>
       %masked_scores = vector.select %query_valid, %masked_scores0, %negative_f32x4 : vector<4xf32>
       %block_max = kernel.subgroup.reduce<maxnumf> %masked_scores : vector<4xf32>
       %next_max = vector.maxnumf %current_max, %block_max : vector<4xf32>
@@ -625,7 +632,14 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
       %raw_score = view.load %score_stage_view[%lane, %query_row0] : view<64x20xf32> -> f32
       %mask_f16 = view.load %mask_view[%query_token0, %tail_key_token] : view<[%query_token_count]x[%bounded_key_value_token_count]xf16> -> f16
       %mask_f32 = scalar.extf %mask_f16 : f16 to f32
-      %score = scalar.addf<reassoc|nnan|nsz> %raw_score, %mask_f32 : f32
+      // Masked keys take the mask, never the raw score (see the full-tile loop).
+      %key_unmasked = scalar.cmpf ogt, %mask_f32, %negative_large : f32
+      %score = scf.if %key_unmasked -> (f32) {
+        %scored_with_mask = scalar.addf<reassoc|nnan|nsz> %raw_score, %mask_f32 : f32
+        scf.yield %scored_with_mask : f32
+      } else {
+        scf.yield %mask_f32 : f32
+      }
       scf.yield %score : f32
     } else {
       scf.yield %negative_large : f32
@@ -635,7 +649,14 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
       %raw_score = view.load %score_stage_view[%lane, %query_row1] : view<64x20xf32> -> f32
       %mask_f16 = view.load %mask_view[%query_token1, %tail_key_token] : view<[%query_token_count]x[%bounded_key_value_token_count]xf16> -> f16
       %mask_f32 = scalar.extf %mask_f16 : f16 to f32
-      %score = scalar.addf<reassoc|nnan|nsz> %raw_score, %mask_f32 : f32
+      // Masked keys take the mask, never the raw score (see the full-tile loop).
+      %key_unmasked = scalar.cmpf ogt, %mask_f32, %negative_large : f32
+      %score = scf.if %key_unmasked -> (f32) {
+        %scored_with_mask = scalar.addf<reassoc|nnan|nsz> %raw_score, %mask_f32 : f32
+        scf.yield %scored_with_mask : f32
+      } else {
+        scf.yield %mask_f32 : f32
+      }
       scf.yield %score : f32
     } else {
       scf.yield %negative_large : f32
@@ -645,7 +666,14 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
       %raw_score = view.load %score_stage_view[%lane, %query_row2] : view<64x20xf32> -> f32
       %mask_f16 = view.load %mask_view[%query_token2, %tail_key_token] : view<[%query_token_count]x[%bounded_key_value_token_count]xf16> -> f16
       %mask_f32 = scalar.extf %mask_f16 : f16 to f32
-      %score = scalar.addf<reassoc|nnan|nsz> %raw_score, %mask_f32 : f32
+      // Masked keys take the mask, never the raw score (see the full-tile loop).
+      %key_unmasked = scalar.cmpf ogt, %mask_f32, %negative_large : f32
+      %score = scf.if %key_unmasked -> (f32) {
+        %scored_with_mask = scalar.addf<reassoc|nnan|nsz> %raw_score, %mask_f32 : f32
+        scf.yield %scored_with_mask : f32
+      } else {
+        scf.yield %mask_f32 : f32
+      }
       scf.yield %score : f32
     } else {
       scf.yield %negative_large : f32
@@ -655,7 +683,14 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
       %raw_score = view.load %score_stage_view[%lane, %query_row3] : view<64x20xf32> -> f32
       %mask_f16 = view.load %mask_view[%query_token3, %tail_key_token] : view<[%query_token_count]x[%bounded_key_value_token_count]xf16> -> f16
       %mask_f32 = scalar.extf %mask_f16 : f16 to f32
-      %score = scalar.addf<reassoc|nnan|nsz> %raw_score, %mask_f32 : f32
+      // Masked keys take the mask, never the raw score (see the full-tile loop).
+      %key_unmasked = scalar.cmpf ogt, %mask_f32, %negative_large : f32
+      %score = scf.if %key_unmasked -> (f32) {
+        %scored_with_mask = scalar.addf<reassoc|nnan|nsz> %raw_score, %mask_f32 : f32
+        scf.yield %scored_with_mask : f32
+      } else {
+        scf.yield %mask_f32 : f32
+      }
       scf.yield %score : f32
     } else {
       scf.yield %negative_large : f32

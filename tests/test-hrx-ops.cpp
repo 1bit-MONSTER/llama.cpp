@@ -2540,6 +2540,100 @@ static void run_dsv4_lightning_indexer_claim_checks() {
     }
 }
 
+// DeepSeek-V4's attention (#3849, found hunting the intermittent 4-sequence fault): keys the mask hides with -inf must
+// not reach the output, whatever bytes their K/V rows hold. Rows past a sequence's valid keys keep whatever an earlier
+// batch or allocation left there, so they can hold an f16 Inf or NaN. The CPU skips -inf keys before any arithmetic, so HRX
+// must match it on the same poisoned inputs. Shape as deepseek4.cpp builds it: q [512, tokens, 64 heads, streams] (a
+// permuted [512, 64, tokens] tensor), one K/V head of 512 with V a view of K, mask, sinks, F32 precision. 150 of 256
+// keys are valid: the block 128..191 is partly masked, 192..255 wholly.
+static void run_dsv4_flash_attention_masked_keys_case(int64_t streams, uint16_t poison_bits) {
+    constexpr int64_t D = 512, H = 64, N = 256, T = 16, valid = 150;
+    ggml_backend_t    cpu_backend = init_cpu_backend();
+    ggml_backend_t    hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr && hrx_ctx != nullptr);
+    struct operands {
+        ggml_tensor *q_raw, *k_raw, *m, *sinks, *out;
+    };
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    auto        build = [&](ggml_context * ctx) {
+        operands o;
+        o.q_raw         = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H, T, streams);
+        o.k_raw         = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, 1, N, streams);
+        ggml_tensor * q = ggml_permute(ctx, o.q_raw, 0, 2, 1, 3);
+        ggml_tensor * k = ggml_permute(ctx, o.k_raw, 0, 2, 1, 3);
+        ggml_tensor * v = ggml_view_4d(ctx, k, D, N, 1, streams, k->nb[1], k->nb[2], k->nb[3], 0);
+        o.m             = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, N, T, 1, streams);
+        o.sinks         = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        o.out           = ggml_flash_attn_ext(ctx, q, k, v, o.m, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_prec(o.out, GGML_PREC_F32);
+        ggml_flash_attn_ext_add_sinks(o.out, o.sinks);
+        return o;
+    };
+    const operands cpu = build(cpu_ctx);
+    const operands hrx = build(hrx_ctx);
+    REQUIRE(ggml_backend_dev_supports_op(ggml_backend_get_device(hrx_backend), hrx.out));
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu.out);
+    ggml_build_forward_expand(hrx_graph, hrx.out);
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr && hrx_buffer != nullptr);
+
+    const std::vector<float> q     = make_pattern_f32(static_cast<size_t>(D * H * T * streams), 53, 0.02f);
+    const std::vector<float> sinks = make_pattern_f32(static_cast<size_t>(H), 59, 0.5f);
+    std::vector<ggml_fp16_t> k(static_cast<size_t>(D * N * streams));
+    for (int64_t s = 0; s < streams; ++s) {
+        for (int64_t n = 0; n < N; ++n) {
+            for (int64_t d = 0; d < D; ++d) {
+                const size_t i = static_cast<size_t>((s * N + n) * D + d);
+                k[i] = n < valid ? ggml_fp32_to_fp16(static_cast<float>(static_cast<int>((i * 37) % 101) - 50) * 0.02f) :
+                                   ggml_fp16_t{ poison_bits };
+            }
+        }
+    }
+    std::vector<ggml_fp16_t> m(static_cast<size_t>(N * T * streams));
+    for (size_t i = 0; i < m.size(); ++i) {
+        m[i] = ggml_fp32_to_fp16(static_cast<int64_t>(i % N) < valid ? 0.0f : -INFINITY);
+    }
+    for (const operands * o : { &cpu, &hrx }) {
+        ggml_backend_tensor_set(o->q_raw, q.data(), 0, q.size() * sizeof(float));
+        ggml_backend_tensor_set(o->k_raw, k.data(), 0, k.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(o->m, m.data(), 0, m.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(o->sinks, sinks.data(), 0, sinks.size() * sizeof(float));
+    }
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(hrx_backend);
+    std::vector<float> expected(static_cast<size_t>(ggml_nelements(cpu.out)));
+    std::vector<float> actual(expected.size());
+    ggml_backend_tensor_get(cpu.out, expected.data(), 0, expected.size() * sizeof(float));
+    ggml_backend_tensor_get(hrx.out, actual.data(), 0, actual.size() * sizeof(float));
+    size_t bad = 0, nonfinite = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        REQUIRE(std::isfinite(expected[i]));
+        nonfinite += !std::isfinite(actual[i]);
+        bad += !(std::fabs(actual[i] - expected[i]) <= 2.0e-2f);
+    }
+    if (bad != 0) {
+        std::fprintf(stderr, "masked-key poison 0x%04x, %lld stream(s): %zu of %zu outputs differ from the CPU (%zu not finite)\n",
+                     static_cast<unsigned>(poison_bits), static_cast<long long>(streams), bad, actual.size(), nonfinite);
+    }
+    REQUIRE(bad == 0);
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(hrx_backend);
+    ggml_backend_free(cpu_backend);
+}
+
 // BACKLOG (#3849), device: the indexer against the CPU backend, element by element. A masked (-inf) key must stay -inf
 // and every other score must match: test-backend-ops' NMSE is undefined once a row holds -inf, so its prompt-sized
 // cases print NO-SIGNAL and prove nothing for exactly the entries DSV4's causal mask produces.
@@ -7551,6 +7645,15 @@ static void add_cases(test_runner::Suite & suite) {
     suite.host_case("tied_lm_head_262147_claim", run_tied_lm_head_claim_checks);
     suite.host_case("zaya_hidden_shift_concat_claim", run_zaya_hidden_shift_concat_claim_checks);
     suite.host_case("dsv4_lightning_indexer_claim", run_dsv4_lightning_indexer_claim_checks);   // BACKLOG (#3849)
+    // #3849: masked keys whose K/V rows hold f16 +Inf, -Inf, NaN or the f16 maximum, one and four streams
+    for (int64_t streams : { 1, 4 }) {
+        for (uint16_t poison : { uint16_t{ 0x7C00 }, uint16_t{ 0xFC00 }, uint16_t{ 0x7E00 }, uint16_t{ 0x7BFF } }) {
+            char name[96];
+            std::snprintf(name, sizeof(name), "dsv4_flash_attention.masked_keys.s%lld.poison%04x",
+                          static_cast<long long>(streams), static_cast<unsigned>(poison));
+            add(suite, name, [=] { run_dsv4_flash_attention_masked_keys_case(streams, poison); });
+        }
+    }
     add(suite, "dsv4_lightning_indexer.h64.k1024.t1", [] { run_dsv4_lightning_indexer_case(64, 1024, 1); });
     add(suite, "dsv4_lightning_indexer.h64.k300.t5", [] { run_dsv4_lightning_indexer_case(64, 300, 5); });
     add(suite, "dsv4_lightning_indexer.h4.k257.t64", [] { run_dsv4_lightning_indexer_case(4, 257, 64); });
