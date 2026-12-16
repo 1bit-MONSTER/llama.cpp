@@ -111,6 +111,9 @@ ggml_backend_hrx_reg_context::~ggml_backend_hrx_reg_context() {
         }
         // Owned groups: a queue and a device are handles the registry retained, so it releases them itself; the group
         // goes last and then the runtime ("Final release synchronously destroys the group's devices").
+        if (context->transfer_queue != nullptr && context->transfer_queue != context->queue) {
+            hrx_queue_release(context->transfer_queue);
+        }
         if (context->queue != nullptr) {
             hrx_queue_release(context->queue);
         }
