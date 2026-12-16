@@ -7090,7 +7090,7 @@ static void require_weight_cache_stats(ggml_backend_t backend, TestWeightSource 
     // Imported host weights need materialization; uploaded weights already have device storage. In our fork the
     // row64 model policy binds a packed layout: an uploaded native weight gets one repack materialization.
     const uint64_t materializations = (source == TestWeightSource::Imported ? weight_count : 0) +
-                                      (source == TestWeightSource::Uploaded && uploaded_row64_repack ? 1 : 0);
+                                      (source == TestWeightSource::Uploaded && uploaded_row64_repack ? weight_count : 0);
     REQUIRE(stats.weight_materializations == materializations);
     REQUIRE(stats.weight_live_allocations == materializations);
 }
@@ -10907,7 +10907,7 @@ static void register_dense_matmul_cases(Suite & suite) {
             auto options = row64_postops;
             options.prefill_before_decode = input_size == 12288;
             run_dense_matmul_postops_cpu_reference_case(
-                GGML_TYPE_Q6_K, "loom_libs:ggml_kquant_mul_mat_decode_f32",
+                GGML_TYPE_Q6_K, "loom_libs:ggml_mul_mat_bias_f32_f32_wmma",
                 1, output_size, false, true, false, input_size, options);
         });
     }
@@ -10923,7 +10923,7 @@ static void register_dense_matmul_cases(Suite & suite) {
     });
     suite.device_case("qwen9.q4_row64_f32_residual.k4096", [row64_postops] {
         run_dense_matmul_postops_cpu_reference_case(
-            GGML_TYPE_Q4_K, "loom_libs:ggml_kquant_mul_mat_decode_f32",
+            GGML_TYPE_Q4_K, "loom_libs:ggml_mul_mat_bias_f32_f32_wmma",
             1, 4096, false, true, false, 4096, row64_postops);
     });
     for (const int64_t tokens : { 1, 3, 5 }) {
