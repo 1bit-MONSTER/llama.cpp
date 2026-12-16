@@ -298,3 +298,37 @@ kernel.def target(@ggml_binary_f32_gfx11_wave64) export("ggml_fill_f16") @ggml_f
   }
   kernel.return
 }
+
+// F16 elementwise add (additive position rows on DeepSeek-V4's f16 score vectors): f16 -> f32 add -> f16.
+kernel.def target(@ggml_binary_f32_gfx11_wave64) export("ggml_add_f16") @ggml_add_f16(%element_count: index) {
+  %one = index.constant 1 : index
+  %twofiftysix = index.constant 256 : index
+  %rounding = index.constant 255 : index
+  %rounded = index.add %element_count, %rounding : index
+  %workgroup_count = index.div %rounded, %twofiftysix : index
+  kernel.launch.config workgroups(%workgroup_count, %one, %one) workgroup_size(%twofiftysix, %one, %one) : index
+} launch(%element_count: index, %lhs: buffer, %rhs: buffer, %output: buffer) {
+  %count = index.assume %element_count [range(%element_count, 1, 536870912)] : index
+  %workgroup = kernel.workgroup.id<x> : index
+  %workitem = kernel.workitem.id<x> : index
+  %twofiftysix = index.constant 256 : index
+  %zero_offset = index.constant 0 : offset
+  %workgroup_base = index.mul %workgroup, %twofiftysix : index
+  %linear0 = index.add %workgroup_base, %workitem : index
+  %linear = index.assume %linear0 [range(%linear0, 0, 536871167)] : index
+  %in_bounds = index.cmp ult, %linear, %count : index
+  %lhs_view = buffer.view %lhs[%zero_offset] : buffer -> view<[%count]xf16>
+  %rhs_view = buffer.view %rhs[%zero_offset] : buffer -> view<[%count]xf16>
+  %output_view = buffer.view %output[%zero_offset] : buffer -> view<[%count]xf16>
+  scf.if %in_bounds {
+    %bounded = index.assume %linear [lt(%linear, %count)] : index
+    %a = view.load %lhs_view[%bounded] : view<[%count]xf16> -> f16
+    %b = view.load %rhs_view[%bounded] : view<[%count]xf16> -> f16
+    %af = scalar.extf %a : f16 to f32
+    %bf = scalar.extf %b : f16 to f32
+    %sum = scalar.addf %af, %bf : f32
+    %res = scalar.fptrunc %sum : f32 to f16
+    view.store %res, %output_view[%bounded] : f16, view<[%count]xf16>
+  }
+  kernel.return
+}

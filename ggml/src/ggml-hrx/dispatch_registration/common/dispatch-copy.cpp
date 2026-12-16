@@ -205,6 +205,19 @@ static bool match_copy_f32_dispatch(const DispatchMatchContext & context, Dispat
     return true;
 }
 
+static bool copy_word_image(const Value & value, Value & words) {
+    if (value.type == GGML_TYPE_F32) {
+        words = value;
+        return true;
+    }
+    if (value.type != GGML_TYPE_I32) {
+        return false;
+    }
+    words        = value;
+    words.type   = GGML_TYPE_F32;
+    return true;
+}
+
 static bool match_cont_or_dup_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr) {
@@ -225,8 +238,17 @@ static bool match_cont_or_dup_f32_dispatch(const DispatchMatchContext & context,
         return false;
     }
 
+    // An I32 tensor is a word image of F32: both are 4-byte elements with the same strides and a byte count of
+    // element_count * 4, and the copy moves words without interpreting them. DeepSeek-V4's csa mask index row
+    // (CONT i32 [256]) was 21 nodes off HRX for want of this.
+    Value source_words;
+    Value output_words;
+    if (!copy_word_image(*source, source_words) || !copy_word_image(*output, output_words)) {
+        return false;
+    }
+
     Dispatch dispatch;
-    if (!make_copy_f32_dispatch(*source, *output, dispatch)) {
+    if (!make_copy_f32_dispatch(source_words, output_words, dispatch)) {
         return false;
     }
 

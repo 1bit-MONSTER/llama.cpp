@@ -19,6 +19,7 @@ static constexpr KernelCatalogRef kBinaryF32Kernel   = GGML_HRX_KERNEL_REF("loom
 static constexpr KernelCatalogRef kBinaryBcF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_binary_bc_f32");
 static constexpr KernelCatalogRef kBinarySwiGluSymmetricI4K32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_binary_swiglu_symmetric_i4_k32");
+static constexpr KernelCatalogRef kAddF16Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_add_f16");
 
 static bool same_shape(const Value & lhs, const Value & rhs) {
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
@@ -348,6 +349,54 @@ static bool match_binary_f32_dispatch(const DispatchMatchContext & context, Disp
     return true;
 }
 
+// F16 ADD of two packed tensors of the same shape (DeepSeek-V4's additive position rows on the f16 score vectors,
+// 21 nodes per decode graph, no matcher before).
+static bool match_add_f16_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->inputs.size() != 2) {
+        return false;
+    }
+    const BinaryParams * params = op_params_as<BinaryParams>(node->params);
+    if (params == nullptr || params->op != BinaryKind::Add) {
+        return false;
+    }
+    const Value * output = graph_value(context.graph, node->output);
+    const Value * lhs    = graph_value(context.graph, node->inputs[0]);
+    const Value * rhs    = graph_value(context.graph, node->inputs[1]);
+    if (output == nullptr || lhs == nullptr || rhs == nullptr || output->type != GGML_TYPE_F16 ||
+        lhs->type != GGML_TYPE_F16 || rhs->type != GGML_TYPE_F16 || !positive_shape(*output) ||
+        !output->contiguous || output->alias_source.value >= 0 || !same_shape(*lhs, *output) ||
+        !same_shape(*rhs, *output) || lhs->element_count != output->element_count ||
+        rhs->element_count != output->element_count || output->element_count > 536870911) {
+        return false;
+    }
+    for (const Value * v : { lhs, rhs, output }) {
+        // packed words: stride is 2 bytes for the F16 elements, the outer strides are element_count * 2
+        if (v->nb[0] != sizeof(ggml_fp16_t)) {
+            return false;
+        }
+        size_t expected = sizeof(ggml_fp16_t);
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            if (v->ne[i] > 1 && v->nb[i] != expected) {
+                return false;
+            }
+            expected *= static_cast<size_t>(v->ne[i]);
+        }
+        if (v->byte_count != static_cast<size_t>(v->element_count) * sizeof(ggml_fp16_t)) {
+            return false;
+        }
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kAddF16Kernel);
+    dispatch.kernel.integer_parameters.emplace("element_count", output->element_count);
+    dispatch.bindings.push_back({ lhs->id, 0, lhs->byte_count });
+    dispatch.bindings.push_back({ rhs->id, 0, rhs->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 static void register_binary_dispatch_for(DispatchRegistryBuilder & registry, ggml_op root_op) {
     registry.add({
         "common.binary_f32",
@@ -369,6 +418,14 @@ void register_binary_dispatch(DispatchRegistryBuilder & registry) {
         100,
         DispatchSource::Common,
         match_binary_swiglu_symmetric_i4_dispatch,
+    });
+    registry.add({
+        "common.add_f16",
+        GGML_OP_ADD,
+        DispatchMatchKind::SingleOp,
+        0,
+        DispatchSource::Common,
+        match_add_f16_dispatch,
     });
     register_binary_dispatch_for(registry, GGML_OP_ADD);
     register_binary_dispatch_for(registry, GGML_OP_SUB);
