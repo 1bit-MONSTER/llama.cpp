@@ -1396,6 +1396,7 @@ static bool eager_capability_declared(enum ggml_op op) {
         case GGML_OP_PAD:   // engine#3577: common.pad_tail_f32; the registry decides each node
         case GGML_OP_CPY:
         case GGML_OP_DIV:
+        case GGML_OP_FILL:   // common.fill_f32; the registry decides each node
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_GET_ROWS:
