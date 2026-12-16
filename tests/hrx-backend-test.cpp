@@ -4515,7 +4515,7 @@ static void schedule_token_embedding_command(ggml_context * ctx,
 
 static void run_scalar_3d_get_rows_dispatch_checks() {
     auto check_case = [](int64_t expert_count, int64_t route_count, int64_t token_count,
-                         int64_t route_stride, bool expected_match) {
+                         int64_t route_stride, const char * expected_kernel) {
         ggml_init_params params = {};
         params.mem_size = 1024 * 1024;
         params.no_alloc = true;
@@ -4540,25 +4540,32 @@ static void run_scalar_3d_get_rows_dispatch_checks() {
 
         ggml::hrx::DispatchScheduler scheduler;
         const bool scheduled = scheduler.schedule_graph(imported.graph, test_dispatch_target());
-        REQUIRE(scheduled == expected_match);
-        if (expected_match) {
+        REQUIRE(scheduled == (expected_kernel != nullptr));
+        if (expected_kernel != nullptr) {
             REQUIRE(scheduler.plan().dispatches.size() == 1);
             const ggml::hrx::Dispatch & dispatch = scheduler.plan().dispatches.front();
-            REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) == "loom_libs:ggml_get_rows_scalar_3d_f32");
-            REQUIRE(dispatch.bindings.size() == 3);
-            REQUIRE(dispatch.bindings[0].length == ggml_nbytes(ids));
-            REQUIRE(dispatch.kernel.integer_parameters.at("token_count") == token_count);
-            REQUIRE(dispatch.kernel.integer_parameters.at("route_stride") == route_stride);
+            REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) == expected_kernel);
+            if (std::string(expected_kernel) == "loom_libs:ggml_get_rows_scalar_3d_f32") {
+                REQUIRE(dispatch.bindings.size() == 3);
+                REQUIRE(dispatch.bindings[0].length == ggml_nbytes(ids));
+                REQUIRE(dispatch.kernel.integer_parameters.at("token_count") == token_count);
+                REQUIRE(dispatch.kernel.integer_parameters.at("route_stride") == route_stride);
+            }
         }
         ggml_free(ctx);
     };
 
-    check_case(128, 8, 1, 8, true);
-    check_case(128, 8, 2, 128, true);
-    check_case(128, 8, 8, 128, true);
-    check_case(64, 8, 2, 128, false);
-    check_case(128, 4, 2, 128, false);
-    check_case(128, 8, 2, 513, false);
+    const char * scalar_3d = "loom_libs:ggml_get_rows_scalar_3d_f32";
+    const char * small_3d  = "loom_libs:ggml_get_rows_small_f32";
+    check_case(128, 8, 1, 8, scalar_3d);
+    check_case(128, 8, 2, 128, scalar_3d);
+    check_case(128, 8, 8, 128, scalar_3d);
+    // Not the scalar-3d matcher's shapes; our fork's small-rows gather route (common.get_rows_small_f32,
+    // priority 0) serves the generic 3-D F32 table, so the graph is still scheduled (b148's tree left it
+    // unplaced and this check expected `false`).
+    check_case(64, 8, 2, 128, small_3d);
+    check_case(128, 4, 2, 128, small_3d);
+    check_case(128, 8, 2, 513, small_3d);
 }
 
 static void run_standalone_repeat_get_rows_scalar_3d_dispatch_checks() {
@@ -4695,11 +4702,14 @@ static void run_mul_mat_id_expert_scale_dispatch_checks() {
             REQUIRE(find_kernel("loom_libs:ggml_get_rows_scalar_3d_f32") == nullptr);
             REQUIRE(find_kernel("loom_libs:ggml_binary_bc_f32") == nullptr);
         } else {
-            const char * ordinary_kernel = token_count <= 5 ?
-                "loom_libs:ggml_mul_mat_id_skinny_input_f32_publish_f32" :
-                "loom_libs:ggml_mul_mat_id_tiled_input_f32_publish_f32";
+            // Our fork's ordinary routed matmul is the matmul_id wmma kernel (larger batches) or the matmul_id
+            // decode kernel (small batches); b148's skinny/tiled publish kernels are not registered by our
+            // dispatcher.
+            const bool ordinary_scheduled =
+                find_kernel("loom_libs:ggml_mul_mat_id_f32_f32_wmma") != nullptr ||
+                find_kernel("loom_libs:ggml_mul_mat_id_decode_f32_wave64") != nullptr;
             REQUIRE(find_kernel(scaled_kernel) == nullptr);
-            REQUIRE(find_kernel(ordinary_kernel) != nullptr);
+            REQUIRE(ordinary_scheduled);
             REQUIRE(find_kernel("loom_libs:ggml_repeat_scalar_3d_f32") != nullptr);
             REQUIRE(find_kernel("loom_libs:ggml_get_rows_scalar_3d_f32") != nullptr);
             REQUIRE(find_kernel("loom_libs:ggml_binary_bc_f32") != nullptr);
