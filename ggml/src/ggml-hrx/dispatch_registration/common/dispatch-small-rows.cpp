@@ -39,6 +39,8 @@ static constexpr KernelCatalogRef kCopyStridedKernel  = GGML_HRX_KERNEL_REF("loo
 static constexpr KernelCatalogRef kNormRowsKernel     = GGML_HRX_KERNEL_REF("loom_libs", "ggml_norm_rows_f32");
 static constexpr KernelCatalogRef kBinaryStridedKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_binary_strided_f32");
 static constexpr KernelCatalogRef kClampKernel         = GGML_HRX_KERNEL_REF("loom_libs", "ggml_clamp_f32");
+static constexpr KernelCatalogRef kFillF32Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_fill_f32");
+static constexpr KernelCatalogRef kFillF16Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_fill_f16");
 static constexpr KernelCatalogRef kClampInplaceKernel  = GGML_HRX_KERNEL_REF("loom_libs", "ggml_clamp_inplace_f32");
 static constexpr KernelCatalogRef kCopyF32F16Kernel    = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_f32_f16");
 static constexpr KernelCatalogRef kAttentionStridedKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_attention_strided_f32_f16");
@@ -425,6 +427,33 @@ static std::string f32_config(float value) {
     out.precision(9);
     out << value;
     return out.str();
+}
+
+// FILL of a packed F32 tensor (out[i] = value). DeepSeek-V4's HC Sinkhorn builds its eps with ggml_fill, one element
+// per call, and the kq mask with -INFINITY; with no matcher the 128 FILL nodes of a DSV4 decode graph ran on the CPU
+// and paid a host round-trip each.
+static bool match_fill(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_FILL || node->inputs.size() != 1) {
+        return false;
+    }
+    const Value * output = context.graph.values().find(node->output);
+    const FillParams * params = op_params_as<FillParams>(node->params);
+    if (output == nullptr || params == nullptr || output->alias_source.value >= 0 ||
+        (output->type != GGML_TYPE_F32 && output->type != GGML_TYPE_F16) ||
+        !packed(*output, ggml_type_size(output->type)) || output->element_count <= 0 ||
+        output->element_count > 536870911) {
+        return false;
+    }
+    const bool is_f16 = output->type == GGML_TYPE_F16;
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(is_f16 ? kFillF16Kernel : kFillF32Kernel);
+    dispatch.kernel.integer_parameters.emplace("element_count", output->element_count);
+    dispatch.kernel.compile_parameters.emplace(is_f16 ? "ggml.fill_f16.value" : "ggml.fill_f32.value",
+                                               f32_config(params->value));
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    finish(context, match, std::move(dispatch));
+    return true;
 }
 
 // CLAMP of a packed F32 tensor on its own (fused router clamps match first, at their own priority)
@@ -842,6 +871,8 @@ void register_small_rows_dispatches(DispatchRegistryBuilder & registry) {
                    match_copy_f32_f16 });
     registry.add({ "common.clamp_f32", GGML_OP_CLAMP, DispatchMatchKind::SingleOp, -10, DispatchSource::Common,
                    match_clamp });
+    registry.add({ "common.fill_f32", GGML_OP_FILL, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
+                   match_fill });
     registry.add({ "common.norm_rows_f32", GGML_OP_NORM, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
                    match_norm_rows });
     registry.add({ "common.sum_rows_f32", GGML_OP_SUM_ROWS, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
