@@ -40,6 +40,7 @@ static constexpr KernelCatalogRef kNormRowsKernel     = GGML_HRX_KERNEL_REF("loo
 static constexpr KernelCatalogRef kBinaryStridedKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_binary_strided_f32");
 static constexpr KernelCatalogRef kClampKernel         = GGML_HRX_KERNEL_REF("loom_libs", "ggml_clamp_f32");
 static constexpr KernelCatalogRef kFillF32Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_fill_f32");
+static constexpr KernelCatalogRef kFillF16Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_fill_f16");
 static constexpr KernelCatalogRef kClampInplaceKernel  = GGML_HRX_KERNEL_REF("loom_libs", "ggml_clamp_inplace_f32");
 static constexpr KernelCatalogRef kCopyF32F16Kernel    = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_f32_f16");
 static constexpr KernelCatalogRef kAttentionStridedKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_attention_strided_f32_f16");
@@ -438,14 +439,18 @@ static bool match_fill(const DispatchMatchContext & context, DispatchMatch & mat
     }
     const Value * output = context.graph.values().find(node->output);
     const FillParams * params = op_params_as<FillParams>(node->params);
-    if (output == nullptr || params == nullptr || output->type != GGML_TYPE_F32 || !packed(*output, sizeof(float)) ||
-        output->alias_source.value >= 0 || output->element_count <= 0 || output->element_count > 536870911) {
+    if (output == nullptr || params == nullptr || output->alias_source.value >= 0 ||
+        (output->type != GGML_TYPE_F32 && output->type != GGML_TYPE_F16) ||
+        !packed(*output, ggml_type_size(output->type)) || output->element_count <= 0 ||
+        output->element_count > 536870911) {
         return false;
     }
+    const bool is_f16 = output->type == GGML_TYPE_F16;
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(kFillF32Kernel);
+    dispatch.kernel = make_kernel_specialization(is_f16 ? kFillF16Kernel : kFillF32Kernel);
     dispatch.kernel.integer_parameters.emplace("element_count", output->element_count);
-    dispatch.kernel.compile_parameters.emplace("ggml.fill_f32.value", f32_config(params->value));
+    dispatch.kernel.compile_parameters.emplace(is_f16 ? "ggml.fill_f16.value" : "ggml.fill_f32.value",
+                                               f32_config(params->value));
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });
     finish(context, match, std::move(dispatch));
     return true;
