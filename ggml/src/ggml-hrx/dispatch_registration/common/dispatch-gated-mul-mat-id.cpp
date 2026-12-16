@@ -353,6 +353,8 @@ static bool requires_unsupported_routed_codebook(CommonMulMatWeightFormat format
     switch (format) {
         case CommonMulMatWeightFormat::IQ1_S:
         case CommonMulMatWeightFormat::IQ1_M:
+        case CommonMulMatWeightFormat::IQ2_XXS:
+        case CommonMulMatWeightFormat::IQ2_XS:
             return true;
         default:
             return false;
@@ -427,16 +429,24 @@ static bool match_mul_mat_id_swiglu_dispatch(const DispatchMatchContext & contex
     if (!match.matched()) {
         return false;
     }
-    const bool gate_format_unsupported = requires_unsupported_routed_codebook(match.gate_format);
-    const bool up_format_unsupported   = requires_unsupported_routed_codebook(match.up_format);
-    const bool unsupported_format      = gate_format_unsupported || up_format_unsupported;
-    if (unsupported_format) {
+    // The routed pair WMMA kernels have no codebook lane for IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS, so those formats stay refused
+    // for that path (the default). The one-token kquant decode does take IQ2_XXS/IQ2_XS, and only under
+    // GGML_HRX_KQUANT_MOE_DECODE=all (kquant_moe_decode_selected is false in the default IQ3_XXS mode) - so default
+    // behaviour is unchanged for every format.
+    const bool codebook_refused = requires_unsupported_routed_codebook(match.gate_format) ||
+                                  requires_unsupported_routed_codebook(match.up_format);
+    const bool kquant_selected  = kquant_moe_decode_selected(match);
+    if (codebook_refused && !kquant_selected) {
         return false;
     }
 
-    // A refused append (it clears what it added) falls through to the WMMA kernel instead of dropping the pair.
-    if (kquant_moe_decode_selected(match) && append_kquant_moe_decode(context, match, dispatch_match, match.output_size, 0)) {
+    // A refused append (it clears what it added) falls through to the WMMA kernel for formats the pair kernels serve.
+    if (kquant_selected && append_kquant_moe_decode(context, match, dispatch_match, match.output_size, 0)) {
         return true;
+    }
+    if (codebook_refused) {
+        // selected but the append was refused (shape / contiguity): never fall through to a WMMA pair without a codebook lane
+        return false;
     }
     // The clamp nodes exist only in this match because the fused one-token decode would absorb them; the WMMA pair
     // kernels have no clamp, so a clamped match that did not take the kquant decode (prefill / multi-token) is left
