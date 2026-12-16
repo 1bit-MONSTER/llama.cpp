@@ -46,8 +46,16 @@ static bool tensor_storage_relative_offset(const ggml_tensor * source, const ggm
         offset = relative_offset;
         return ggml_nbytes(tensor) == 0;
     }
-    if (relative_offset > ggml_nbytes(source) || ggml_nbytes(tensor) > ggml_nbytes(source) - relative_offset) {
-        return false;
+    // An empty tensor accesses no bytes, so skip the byte-span bounds check for it (#140): empty MoE expert
+    // views occur when a microbatch requests no output logits (e.g. expert outputs [2048, 8, 0] with slot views
+    // [2048, 0] that keep their positive slot offsets); the recorded alias offset still has to match.
+    if (!ggml_is_empty(tensor)) {
+        const size_t source_bytes = ggml_nbytes(source);
+        const bool   starts_beyond_source = relative_offset > source_bytes;
+        const bool   extends_beyond_source = ggml_nbytes(tensor) > source_bytes - relative_offset;
+        if (starts_beyond_source || extends_beyond_source) {
+            return false;
+        }
     }
     offset = relative_offset;
     return true;
