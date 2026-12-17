@@ -36,6 +36,22 @@
 // 2. test cases for internal mtmd components
 // internal headers can be included here
 
+#ifndef LLAMA_SOURCE_ROOT
+#define LLAMA_SOURCE_ROOT ""
+#endif
+
+// Resolve a repository data file from the source tree even when the build uses -ffile-prefix-map
+// (which makes __FILE__ relative to an unrelated parent source root). LLAMA_SOURCE_ROOT is the
+// absolute llama.cpp source directory; the __FILE__ fallback keeps standalone builds working.
+static std::string llama_test_source_path(const std::string & relative) {
+    if (LLAMA_SOURCE_ROOT[0] != '\0') {
+        return std::string(LLAMA_SOURCE_ROOT) + "/" + relative;
+    }
+    std::string path = __FILE__;
+    const size_t pos = path.find_last_of("/\\");
+    return (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../" + relative;
+}
+
 struct test_registry {
     using fn_t = void (*)(testing &);
 
@@ -1381,9 +1397,7 @@ static common_tts_dict kokoro_dict(std::vector<std::pair<std::string, std::strin
 
 // the "tts" template with small dictionaries: a few lexicon words, fixed tags, and a model for unknown words over the letters z a b i n g
 MAKE_TEST(test_kokoro_tts_template) {
-    std::string path = __FILE__;
-    const size_t pos = path.find_last_of("/\\");
-    path = (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../models/templates/hexgrad-Kokoro-82M-tts.jinja";
+    std::string path = llama_test_source_path("models/templates/hexgrad-Kokoro-82M-tts.jinja");
     std::ifstream fs(path, std::ios_base::binary);
     if (!t.assert_true("template file is readable: " + path, fs.is_open())) {
         return;

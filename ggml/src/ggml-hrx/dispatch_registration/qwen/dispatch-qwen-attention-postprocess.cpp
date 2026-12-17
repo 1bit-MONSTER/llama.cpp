@@ -145,7 +145,8 @@ static std::string rope_params_summary(const GraphNode & node) {
     stream << "n_dims=" << params->n_dims << " mode=" << params->mode << " n_ctx_orig=" << params->n_ctx_orig
            << " freq_base=" << params->freq_base << " freq_scale=" << params->freq_scale
            << " ext_factor=" << params->ext_factor << " attn_factor=" << params->attn_factor
-           << " beta_fast=" << params->beta_fast << " beta_slow=" << params->beta_slow;
+           << " beta_fast=" << params->beta_fast << " beta_slow=" << params->beta_slow
+           << " truncate=" << params->truncate;
     return stream.str();
 }
 

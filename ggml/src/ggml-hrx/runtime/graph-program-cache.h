@@ -104,6 +104,9 @@ class GraphProgram {
     std::unique_ptr<const CommandProgram> commands_;
     std::string                     command_shape_;
     uint64_t                        command_shape_hash_ = 0;
+    // graph_alias_order_signature() of the graph this program's dispatch order was scheduled for: the order is only
+    // valid for a graph whose tensors share bytes in the same pattern (graph/graph-traversal.h).
+    uint64_t                        alias_order_signature_ = 0;
 
     std::vector<GraphProgramExternalSlot> external_slots_;
     struct MutableSourceWatch {

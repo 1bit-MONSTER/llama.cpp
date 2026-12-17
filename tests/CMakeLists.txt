@@ -2,6 +2,8 @@ find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
 
+get_filename_component(LLAMA_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+
 # Optional args:
 # - LINK: libraries to link against (defaults to llama-common, which also brings llama)
 function(llama_build source)
@@ -487,6 +489,7 @@ llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
+target_compile_definitions(test-jinja PRIVATE LLAMA_SOURCE_ROOT="${LLAMA_SOURCE_ROOT}")
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
 llama_test_cmd(python3
     NAME test-conversion-fp8
@@ -605,6 +608,7 @@ endif()
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
+target_compile_definitions(test-mtmd-impl PRIVATE LLAMA_SOURCE_ROOT="${LLAMA_SOURCE_ROOT}")
 
 llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
 
@@ -963,6 +967,12 @@ if (TARGET ggml-hrx AND NOT GGML_BACKEND_DL)
     target_link_libraries(test-hrx-view-alias-elision PRIVATE ggml-hrx ggml hrx::hrx loomc::loomc)
     target_include_directories(test-hrx-view-alias-elision PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
     add_test(NAME test-hrx-view-alias-elision COMMAND test-hrx-view-alias-elision)
+
+    # host-only: two nodes that share bytes through ggml-alloc without sharing a value keep ggml's order (engine #4625)
+    add_executable(test-hrx-alias-order test-hrx-alias-order.cpp)
+    target_link_libraries(test-hrx-alias-order PRIVATE ggml-hrx ggml hrx::hrx loomc::loomc)
+    target_include_directories(test-hrx-alias-order PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
+    add_test(NAME test-hrx-alias-order COMMAND test-hrx-alias-order)
 
     # a view into storage the graph does not hold (the deepstack window of Qwen3-VL, engine #1467): the plan on the
     # host, the values on HRX0 when there is one

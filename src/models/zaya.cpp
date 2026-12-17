@@ -270,12 +270,14 @@ llama_model_zaya::graph<iswa>::graph(const llm_graph_params & params) : llm_grap
         const int64_t conv_state_size = 2*n_qk;
 
         ggml_tensor * conv_states_all = inp_recr->mctx->get_r_l(il);
-        ggml_tensor * conv_state = build_rs(inp_recr, conv_states_all, hparams.n_embd_r(), n_seqs);
+        // gathered copy: the state is written back in this graph, and the fused conv kernel needs state and new state in distinct storage
+        ggml_tensor * conv_state = build_rs(inp_recr, conv_states_all, hparams.n_embd_r(), n_seqs, nullptr, true);
         conv_state = ggml_reshape_3d(ctx0, conv_state, 2, n_qk, n_seqs);
         cb(conv_state, "cca_conv_state", il);
 
         ggml_tensor * hs_states_all = inp_recr->mctx->get_s_l(il);
-        ggml_tensor * prev_hs = build_rs(inp_recr, hs_states_all, hparams.n_embd_s(), n_seqs);
+        // gathered copy: V2 reads this state but is not upstream of its store below, so a view of the cache would read the new state
+        ggml_tensor * prev_hs = build_rs(inp_recr, hs_states_all, hparams.n_embd_s(), n_seqs, nullptr, true);
         cb(prev_hs, "cca_prev_hs", il);
 
         // ZAYA1-VL: the vision-only LoRA runs on image tokens, which mtmd decodes as their own

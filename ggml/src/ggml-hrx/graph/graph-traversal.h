@@ -2,9 +2,25 @@
 
 #include "graph.h"
 
+#include <cstdint>
+#include <functional>
+#include <utility>
 #include <vector>
 
 namespace ggml::hrx {
+
+// Which tensor backs a value right now. The graph's own Value::tensor at schedule time; the current graph's tensor
+// when a cached program is matched against another graph instance.
+using AliasTensorLookup = std::function<const ggml_tensor *(const Value &)>;
+
+// Ordering constraints that the value dependencies do not carry: (first, second) node indices, first < second, where
+// |second| writes bytes that |first| reads or writes. ggml-alloc gives two distinct tensors the same bytes once the
+// first one is dead IN GGML'S NODE ORDER, so the pair has no ValueId in common and still must not be swapped. Only
+// external values count (a transient value lives in HRX's own arena, not in the tensor's bytes), weights are never
+// written, and a tensor with no data yet (a reserve or a capability probe) constrains nothing.
+std::vector<std::pair<size_t, size_t>> graph_alias_order_edges(const Graph & graph, const AliasTensorLookup & tensor_of);
+// A hash of those edges; 0 when there are none.
+uint64_t graph_alias_order_signature(const Graph & graph, const AliasTensorLookup & tensor_of);
 
 class GraphTraversalOrder {
   public:

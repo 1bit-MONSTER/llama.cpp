@@ -362,10 +362,16 @@ static bool requires_unsupported_routed_codebook(CommonMulMatWeightFormat format
 }
 
 static bool kquant_moe_decode_selected(const MulMatIdSwiGLUMatch & match) {
-    const KQuantMoeDecodeMode mode    = kquant_moe_decode_mode();
-    const bool                iq3_xxs = match.gate_format == CommonMulMatWeightFormat::IQ3_XXS ||
-                         match.up_format == CommonMulMatWeightFormat::IQ3_XXS;
-    const bool wanted = mode == KQuantMoeDecodeMode::All || (mode == KQuantMoeDecodeMode::IQ3XXS && iq3_xxs);
+    const KQuantMoeDecodeMode mode     = kquant_moe_decode_mode();
+    const bool                iq3_xxs  = match.gate_format == CommonMulMatWeightFormat::IQ3_XXS ||
+                                         match.up_format == CommonMulMatWeightFormat::IQ3_XXS;
+    // The IQ2_XXS pair (a whole-file IQ2_XXS gate/up MoE, DeepSeek-V4-Flash) is the second measured case: on the
+    // 12-16 trunk module, -n 128 -r 5, 8.654 +-0.093 -> 11.818 +-0.048 tok/s (+36.6%, selection line 1), so it joins
+    // IQ3_XXS in the default mode. IQ2_XS and Q2_K stay opt-in under GGML_HRX_KQUANT_MOE_DECODE=all until their own A/B.
+    const bool                iq2_xxs  = match.gate_format == CommonMulMatWeightFormat::IQ2_XXS ||
+                                         match.up_format == CommonMulMatWeightFormat::IQ2_XXS;
+    const bool wanted = mode == KQuantMoeDecodeMode::All ||
+                        (mode == KQuantMoeDecodeMode::IQ3XXS && (iq3_xxs || iq2_xxs));
     return wanted && match.token_count == 1 && match.input_route_count == 1 &&
            match.route_count >= 1 && match.route_count <= 64 && match.route_stride >= match.route_count &&
            match.route_stride <= 4096 && match.expert_count >= 1 && match.expert_count <= 4096 &&
@@ -430,9 +436,9 @@ static bool match_mul_mat_id_swiglu_dispatch(const DispatchMatchContext & contex
         return false;
     }
     // The routed pair WMMA kernels have no codebook lane for IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS, so those formats stay refused
-    // for that path (the default). The one-token kquant decode does take IQ2_XXS/IQ2_XS, and only under
-    // GGML_HRX_KQUANT_MOE_DECODE=all (kquant_moe_decode_selected is false in the default IQ3_XXS mode) - so default
-    // behaviour is unchanged for every format.
+    // for that path. The one-token kquant decode takes IQ2_XXS in the default mode (measured) and IQ2_XS under
+    // GGML_HRX_KQUANT_MOE_DECODE=all; whenever it is not selected the pair match is refused below and the graph keeps the
+    // plain mat_id path.
     const bool codebook_refused = requires_unsupported_routed_codebook(match.gate_format) ||
                                   requires_unsupported_routed_codebook(match.up_format);
     const bool kquant_selected  = kquant_moe_decode_selected(match);
