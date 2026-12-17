@@ -21,6 +21,23 @@
 
 using json = common_json;
 
+#ifndef LLAMA_SOURCE_ROOT
+#define LLAMA_SOURCE_ROOT ""
+#endif
+
+// Resolve a repository data file (template, reference script) from the source tree even when the
+// build was configured with -ffile-prefix-map, which rewrites __FILE__ to a path relative to an
+// unrelated parent source root. LLAMA_SOURCE_ROOT is the absolute llama.cpp source directory set
+// by tests/CMakeLists.txt; the __FILE__ fallback keeps standalone builds working.
+static std::string llama_test_source_path(const std::string & relative) {
+    if (LLAMA_SOURCE_ROOT[0] != '\0') {
+        return std::string(LLAMA_SOURCE_ROOT) + "/" + relative;
+    }
+    std::string path = __FILE__;
+    const size_t pos = path.find_last_of("/\\");
+    return (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../" + relative;
+}
+
 static void test_template(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect, bool tts_norm = false);
 static void test_template_error(testing & t, const std::string & name, const std::string & tmpl, const std::string & expect, bool tts_norm = false);
 
@@ -3449,9 +3466,7 @@ static void test_tts_dict(testing & t) {
 
 // the ZONOS3 "tts" template spells out numbers in en, fr, de, es, it, pt, ja and zh, other languages pass through
 static void test_tts_template_zonos3(testing & t) {
-    std::string path = __FILE__;
-    const size_t pos = path.find_last_of("/\\");
-    path = (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../models/templates/Zyphra-ZONOS3-Mini-tts.jinja";
+    std::string path = llama_test_source_path("models/templates/Zyphra-ZONOS3-Mini-tts.jinja");
     std::ifstream fs(path, std::ios_base::binary);
     if (!t.assert_true("template file is readable: " + path, fs.is_open())) {
         return;
@@ -3515,9 +3530,7 @@ static void test_tts_template_zonos3(testing & t) {
 
 // the MiniMax Music 3 "tts" template: caption and lyrics cleanup of the diffusers pipeline (encoders.py), then the special-token prompt
 static void test_tts_template_music3(testing & t) {
-    std::string path = __FILE__;
-    const size_t pos = path.find_last_of("/\\");
-    path = (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../models/templates/MiniMaxAI-MiniMax-Music3-tts.jinja";
+    std::string path = llama_test_source_path("models/templates/MiniMaxAI-MiniMax-Music3-tts.jinja");
     std::ifstream fs(path, std::ios_base::binary);
     if (!t.assert_true("template file is readable: " + path, fs.is_open())) {
         return;
@@ -3640,11 +3653,9 @@ result = template.render(**vars_json)
 sys.stdout.buffer.write(result.encode())
 )";
 
-// python reference of the TTS normalization patterns, relative to this file
+// python reference of the TTS normalization patterns, from the source tree
 static std::string tts_norm_ref_path() {
-    std::string path = __FILE__;
-    const size_t pos = path.find_last_of("/\\");
-    return (pos == std::string::npos ? std::string(".") : path.substr(0, pos)) + "/../scripts/chat_tts_norm.py";
+    return llama_test_source_path("scripts/chat_tts_norm.py");
 }
 
 static void test_template_py(testing & t, const std::string & name, const std::string & tmpl, const json & vars, const std::string & expect, bool tts_norm) {

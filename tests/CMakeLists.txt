@@ -2,6 +2,8 @@ find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
 
+get_filename_component(LLAMA_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+
 # Optional args:
 # - LINK: libraries to link against (defaults to llama-common, which also brings llama)
 function(llama_build source)
@@ -487,6 +489,7 @@ llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
+target_compile_definitions(test-jinja PRIVATE LLAMA_SOURCE_ROOT="${LLAMA_SOURCE_ROOT}")
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
 llama_test_cmd(python3
     NAME test-conversion-fp8
@@ -601,6 +604,7 @@ endif()
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
+target_compile_definitions(test-mtmd-impl PRIVATE LLAMA_SOURCE_ROOT="${LLAMA_SOURCE_ROOT}")
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
