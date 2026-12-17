@@ -27,11 +27,17 @@ inline float rope_yarn_corr_dim(int n_dims, int n_ctx_orig, float n_rot, float b
            (2.0f * std::log(base));
 }
 
-inline void rope_yarn_corr_dims(int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, float dims[2]) {
-    const float start = std::floor(rope_yarn_corr_dim(n_dims, n_ctx_orig, beta_fast, freq_base));
-    const float end   = std::ceil(rope_yarn_corr_dim(n_dims, n_ctx_orig, beta_slow, freq_base));
-    dims[0]           = std::max(0.0f, start);
-    dims[1]           = std::min(static_cast<float>(n_dims - 1), end);
+// Mirrors ggml.c's ggml_rope_yarn_corr_dims: floor/ceil only when truncate is set (ggml_rope_get_truncate).
+inline void rope_yarn_corr_dims(int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, bool truncate,
+                                float dims[2]) {
+    float start = rope_yarn_corr_dim(n_dims, n_ctx_orig, beta_fast, freq_base);
+    float end   = rope_yarn_corr_dim(n_dims, n_ctx_orig, beta_slow, freq_base);
+    if (truncate) {
+        start = std::floor(start);
+        end   = std::ceil(end);
+    }
+    dims[0] = std::max(0.0f, start);
+    dims[1] = std::min(static_cast<float>(n_dims - 1), end);
 }
 
 inline bool build_rope_frequency_table(const RopeParams & params, int64_t n_dims, RopeFrequencyTable & table) {
@@ -43,7 +49,7 @@ inline bool build_rope_frequency_table(const RopeParams & params, int64_t n_dims
 
     float corr_dims[2] = { 0.0f, 0.0f };
     rope_yarn_corr_dims(static_cast<int>(n_dims), params.n_ctx_orig, params.freq_base, params.beta_fast, params.beta_slow,
-                        corr_dims);
+                        params.truncate, corr_dims);
 
     table.mscale = params.attn_factor;
     if (params.ext_factor != 0.0f) {

@@ -136,6 +136,8 @@ struct RopeParams {
     float beta_slow   = 0.0f;
     std::array<int, GGML_MROPE_SECTIONS> sections    = {};
     int n_offs = 0;
+    // ggml_rope_get_truncate: YaRN correction dims are floored/ceiled only when true (op-param 3 == 0)
+    bool truncate = true;
 };
 
 // ggml_upscale / ggml_interpolate's mode and flags (op-param 0: mode | GGML_SCALE_FLAG_*): part of the program-cache key,
