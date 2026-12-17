@@ -15,8 +15,8 @@
 // [KV token][KV head][head_size]. K uses the QK head size; V uses the output
 // value head size. Their aligned F16 fragments load directly from global
 // memory; there is no expanded or repacked persistent allocation.
-// QK and the online-softmax statistics remain F32, while the P*V accumulation
-// and carried output match the Vulkan oracle's F16 policy.
+// QK, the online-softmax statistics and the carried P*V output remain F32; each 64-row product
+// tile accumulates in F16 and is widened before it is added to the F32 running output (R7 / b148 #194).
 amdgpu.target<gfx11-generic> @ggml_flash_attention_gfx11_wave64 {subgroup_size = 64}
 
 config.decl @ggml.flash_attention.query_head_count : %value: index where [range(%value, 1, 64)]
@@ -47,7 +47,7 @@ config.decl @ggml.flash_attention.test.context_capacity : %value: index where [r
 
 template.decl @ggml.flash_attention.prefill.stage_query(%query_token_count: index, %query_origin: index, %query_head: index, %query_load_iteration_count: index, %query_stage_stride: index, %qk_head_size: index, %attention_scale: f32, %query: buffer, %query_stage: buffer)
 
-template.decl @ggml.flash_attention.prefill.publish_output(%query_token_count: index, %query_head_count: index, %value_head_size: index, %lane_has_output: i1, %query_valid0: i1, %query_valid1: i1, %query_valid2: i1, %query_valid3: i1, %query_token0: index, %query_token1: index, %query_token2: index, %query_token3: index, %query_head: index, %lane_output_channel: index, %final_sum: vector<4xf32>, %final_output0: vector<4xf16>, %final_output1: vector<4xf16>, %final_output2: vector<4xf16>, %final_output3: vector<4xf16>, %gate: buffer, %output: buffer)
+template.decl @ggml.flash_attention.prefill.publish_output(%query_token_count: index, %query_head_count: index, %value_head_size: index, %lane_has_output: i1, %query_valid0: i1, %query_valid1: i1, %query_valid2: i1, %query_valid3: i1, %query_token0: index, %query_token1: index, %query_token2: index, %query_token3: index, %query_head: index, %lane_output_channel: index, %final_sum: vector<4xf32>, %final_output0: vector<4xf32>, %final_output1: vector<4xf32>, %final_output2: vector<4xf32>, %final_output3: vector<4xf32>, %gate: buffer, %output: buffer)
 
 template.decl @ggml.flash_attention.prefill.body(%query_token_count: index, %key_value_token_count: index, %query: buffer, %key: buffer, %value: buffer, %mask: buffer, %gate: buffer, %output: buffer)
 
@@ -83,7 +83,7 @@ template.def<@ggml.flash_attention.prefill.stage_query> device @ggml_flash_atten
   template.return
 }
 
-template.def<@ggml.flash_attention.prefill.publish_output> device @ggml_flash_attention_prefill_publish_output(%query_token_count: index, %query_head_count: index, %value_head_size: index, %lane_has_output: i1, %query_valid0: i1, %query_valid1: i1, %query_valid2: i1, %query_valid3: i1, %query_token0: index, %query_token1: index, %query_token2: index, %query_token3: index, %query_head: index, %lane_output_channel: index, %final_sum: vector<4xf32>, %final_output0: vector<4xf16>, %final_output1: vector<4xf16>, %final_output2: vector<4xf16>, %final_output3: vector<4xf16>, %gate: buffer, %output: buffer) {
+template.def<@ggml.flash_attention.prefill.publish_output> device @ggml_flash_attention_prefill_publish_output(%query_token_count: index, %query_head_count: index, %value_head_size: index, %lane_has_output: i1, %query_valid0: i1, %query_valid1: i1, %query_valid2: i1, %query_valid3: i1, %query_token0: index, %query_token1: index, %query_token2: index, %query_token3: index, %query_head: index, %lane_output_channel: index, %final_sum: vector<4xf32>, %final_output0: vector<4xf32>, %final_output1: vector<4xf32>, %final_output2: vector<4xf32>, %final_output3: vector<4xf32>, %gate: buffer, %output: buffer) {
   %c0_offset = index.constant 0 : offset
   %c1 = index.constant 1 : index
   %c1_f32 = scalar.constant 1.0 : f32
@@ -106,22 +106,14 @@ template.def<@ggml.flash_attention.prefill.publish_output> device @ggml_flash_at
     %inverse_sum1_f32 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %sum1_scalar : f32
     %inverse_sum2_f32 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %sum2_scalar : f32
     %inverse_sum3_f32 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %sum3_scalar : f32
-    %inverse_sum0_f16 = scalar.fptrunc %inverse_sum0_f32 : f32 to f16
-    %inverse_sum1_f16 = scalar.fptrunc %inverse_sum1_f32 : f32 to f16
-    %inverse_sum2_f16 = scalar.fptrunc %inverse_sum2_f32 : f32 to f16
-    %inverse_sum3_f16 = scalar.fptrunc %inverse_sum3_f32 : f32 to f16
-    %inverse_sum0 = vector.splat %inverse_sum0_f16 : vector<4xf16>
-    %inverse_sum1 = vector.splat %inverse_sum1_f16 : vector<4xf16>
-    %inverse_sum2 = vector.splat %inverse_sum2_f16 : vector<4xf16>
-    %inverse_sum3 = vector.splat %inverse_sum3_f16 : vector<4xf16>
-    %normalized0_f16 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %final_output0, %inverse_sum0 : vector<4xf16>
-    %normalized1_f16 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %final_output1, %inverse_sum1 : vector<4xf16>
-    %normalized2_f16 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %final_output2, %inverse_sum2 : vector<4xf16>
-    %normalized3_f16 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %final_output3, %inverse_sum3 : vector<4xf16>
-    %normalized0 = vector.extf %normalized0_f16 : vector<4xf16> to vector<4xf32>
-    %normalized1 = vector.extf %normalized1_f16 : vector<4xf16> to vector<4xf32>
-    %normalized2 = vector.extf %normalized2_f16 : vector<4xf16> to vector<4xf32>
-    %normalized3 = vector.extf %normalized3_f16 : vector<4xf16> to vector<4xf32>
+    %inverse_sum0 = vector.splat %inverse_sum0_f32 : vector<4xf32>
+    %inverse_sum1 = vector.splat %inverse_sum1_f32 : vector<4xf32>
+    %inverse_sum2 = vector.splat %inverse_sum2_f32 : vector<4xf32>
+    %inverse_sum3 = vector.splat %inverse_sum3_f32 : vector<4xf32>
+    %normalized0 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %final_output0, %inverse_sum0 : vector<4xf32>
+    %normalized1 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %final_output1, %inverse_sum1 : vector<4xf32>
+    %normalized2 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %final_output2, %inverse_sum2 : vector<4xf32>
+    %normalized3 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %final_output3, %inverse_sum3 : vector<4xf32>
     scf.if %query_valid0 {
       %published0 = scf.if %apply_gate -> (vector<4xf32>) {
         %gate_token_offset0 = index.mul %query_token0, %gate_stride_token : index
@@ -237,10 +229,10 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
   %negative_large = scalar.constant -1e+30 : f32
   %attention_scale = config.get @ggml.flash_attention.attention_scale : f32
   %c0_f16 = scalar.constant 0.0 : f16
-  %output_zero0 = vector.splatf 0.0 : vector<4xf16>
-  %output_zero1 = vector.splatf 0.0 : vector<4xf16>
-  %output_zero2 = vector.splatf 0.0 : vector<4xf16>
-  %output_zero3 = vector.splatf 0.0 : vector<4xf16>
+  %output_zero0 = vector.splatf 0.0 : vector<4xf32>
+  %output_zero1 = vector.splatf 0.0 : vector<4xf32>
+  %output_zero2 = vector.splatf 0.0 : vector<4xf32>
+  %output_zero3 = vector.splatf 0.0 : vector<4xf32>
   %c0_f16x8 = vector.splatf 0.0 : vector<8xf16>
   %c0_f32x4 = vector.splatf 0.0 : vector<4xf32>
   %negative_f32x4 = vector.splatf -1e+30 : vector<4xf32>
@@ -365,7 +357,7 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
   %tail_key_value_stage_view = buffer.view %tail_key_value_stage[%c0_offset] : buffer -> view<32x[%tail_stage_head_size]xf16>
   template.apply<@ggml.flash_attention.prefill.stage_query>(%query_token_count, %query_origin, %query_head, %query_load_iteration_count, %query_stage_stride, %qk_head_size, %attention_scale, %query_aligned, %query_stage) : (index, index, index, index, index, index, f32, buffer, buffer)
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %full_max, %full_sum, %full_output0, %full_output1, %full_output2, %full_output3 = scf.for %key_origin = [%c0 to %full_key_value_token_count step %c64](%current_max = %negative_f32x4 : vector<4xf32>, %current_sum = %c0_f32x4 : vector<4xf32>, %current_output0 = %output_zero0 : vector<4xf16>, %current_output1 = %output_zero1 : vector<4xf16>, %current_output2 = %output_zero2 : vector<4xf16>, %current_output3 = %output_zero3 : vector<4xf16>) -> (vector<4xf32>, vector<4xf32>, vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>) {
+  %full_max, %full_sum, %full_output0, %full_output1, %full_output2, %full_output3 = scf.for %key_origin = [%c0 to %full_key_value_token_count step %c64](%current_max = %negative_f32x4 : vector<4xf32>, %current_sum = %c0_f32x4 : vector<4xf32>, %current_output0 = %output_zero0 : vector<4xf32>, %current_output1 = %output_zero1 : vector<4xf32>, %current_output2 = %output_zero2 : vector<4xf32>, %current_output3 = %output_zero3 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
     // Cache the complete 16x64 mask tile before QK. Causal masks leave future
     // KV blocks entirely at negative infinity; reducing the cached tile lets
     // the workgroup skip QK, softmax, and P*V for those blocks. This mirrors
@@ -417,7 +409,9 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
     %subgroup_hidden_maxima = vector.load %hidden_summary_view[%c0] : view<4xf32> -> vector<4xf32>
     %workgroup_hidden_maximum = vector.reduce<maxnumf> %subgroup_hidden_maxima, %negative_large : vector<4xf32>, f32
     %block_fully_visible = scalar.cmpf olt, %workgroup_hidden_maximum, %positive_large : f32
-    %next_block_max, %next_block_sum, %next_block_output0, %next_block_output1, %next_block_output2, %next_block_output3 = scf.if %block_has_attention -> (vector<4xf32>, vector<4xf32>, vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>) {
+    // Complete every summary read before the score/product scratch is reused.
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %next_block_max, %next_block_sum, %next_block_output0, %next_block_output1, %next_block_output2, %next_block_output3 = scf.if %block_has_attention -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
       // Four independent wave-level WMMAs produce a 16x64 score tile.
       %score_key_origin0 = index.add %key_origin, %subgroup_score_column : index
       %last_full_key_tile_start = index.sub %bounded_key_value_token_count, %c15 : index
@@ -476,22 +470,21 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
       // Compute the 64-channel tiles in this output group sequentially. This
       // keeps one P*V accumulator live per wave and reuses a 2 KiB exchange
       // tile instead of retaining multiple output groups.
-      %old_scale_f16 = vector.fptrunc %old_scale : vector<4xf32> to vector<4xf16>
-      %old_scale0_scalar = vector.extract %old_scale_f16[0] : vector<4xf16> -> f16
-      %old_scale1_scalar = vector.extract %old_scale_f16[1] : vector<4xf16> -> f16
-      %old_scale2_scalar = vector.extract %old_scale_f16[2] : vector<4xf16> -> f16
-      %old_scale3_scalar = vector.extract %old_scale_f16[3] : vector<4xf16> -> f16
-      %old_scale0 = vector.splat %old_scale0_scalar : vector<4xf16>
-      %old_scale1 = vector.splat %old_scale1_scalar : vector<4xf16>
-      %old_scale2 = vector.splat %old_scale2_scalar : vector<4xf16>
-      %old_scale3 = vector.splat %old_scale3_scalar : vector<4xf16>
-      %scaled_current_output0 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output0, %old_scale0 : vector<4xf16>
-      %scaled_current_output1 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output1, %old_scale1 : vector<4xf16>
-      %scaled_current_output2 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output2, %old_scale2 : vector<4xf16>
-      %scaled_current_output3 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output3, %old_scale3 : vector<4xf16>
-      %next_output0, %next_output1, %next_output2, %next_output3 = scf.for %output_tile = [%c0 to %c4 step %c1](%tile_output0 = %scaled_current_output0 : vector<4xf16>, %tile_output1 = %scaled_current_output1 : vector<4xf16>, %tile_output2 = %scaled_current_output2 : vector<4xf16>, %tile_output3 = %scaled_current_output3 : vector<4xf16>) -> (vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>) unroll {
+      %old_scale0_scalar = vector.extract %old_scale[0] : vector<4xf32> -> f32
+      %old_scale1_scalar = vector.extract %old_scale[1] : vector<4xf32> -> f32
+      %old_scale2_scalar = vector.extract %old_scale[2] : vector<4xf32> -> f32
+      %old_scale3_scalar = vector.extract %old_scale[3] : vector<4xf32> -> f32
+      %old_scale0 = vector.splat %old_scale0_scalar : vector<4xf32>
+      %old_scale1 = vector.splat %old_scale1_scalar : vector<4xf32>
+      %old_scale2 = vector.splat %old_scale2_scalar : vector<4xf32>
+      %old_scale3 = vector.splat %old_scale3_scalar : vector<4xf32>
+      %scaled_current_output0 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output0, %old_scale0 : vector<4xf32>
+      %scaled_current_output1 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output1, %old_scale1 : vector<4xf32>
+      %scaled_current_output2 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output2, %old_scale2 : vector<4xf32>
+      %scaled_current_output3 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output3, %old_scale3 : vector<4xf32>
+      %next_output0, %next_output1, %next_output2, %next_output3 = scf.for %output_tile = [%c0 to %c4 step %c1](%tile_output0 = %scaled_current_output0 : vector<4xf32>, %tile_output1 = %scaled_current_output1 : vector<4xf32>, %tile_output2 = %scaled_current_output2 : vector<4xf32>, %tile_output3 = %scaled_current_output3 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) unroll {
         %output_tile_valid = index.cmp ult, %output_tile, %group_output_tile_count : index
-        %updated_output0, %updated_output1, %updated_output2, %updated_output3 = scf.if %output_tile_valid -> (vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>) {
+        %updated_output0, %updated_output1, %updated_output2, %updated_output3 = scf.if %output_tile_valid -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
           %global_output_tile0 = index.add %output_group_tile_base, %output_tile : index
           %global_output_tile = index.assume %global_output_tile0 [lt(%global_output_tile0, %output_tile_count)] : index
           %output_tile_channel = index.mul %global_output_tile, %c64 : index
@@ -550,39 +543,43 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
           vector.fragment.store<result> %product_fragment, %product_stage_view[%c0, %subgroup_product_channel] shape [%m, %n] : vector<8xf16>, view<16x64xf16>
           kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
           %owns_output_tile = index.cmp eq, %lane_output_tile, %output_tile : index
-          %tile_updated_output0, %tile_updated_output1, %tile_updated_output2, %tile_updated_output3 = scf.if %owns_output_tile -> (vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>) {
-            %block_output0 = vector.load %product_stage_view[%query_row0, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
-            %block_output1 = vector.load %product_stage_view[%query_row1, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
-            %block_output2 = vector.load %product_stage_view[%query_row2, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
-            %block_output3 = vector.load %product_stage_view[%query_row3, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
-            %updated_tile_output0 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output0, %block_output0 : vector<4xf16>
-            %updated_tile_output1 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output1, %block_output1 : vector<4xf16>
-            %updated_tile_output2 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output2, %block_output2 : vector<4xf16>
-            %updated_tile_output3 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output3, %block_output3 : vector<4xf16>
-            scf.yield %updated_tile_output0, %updated_tile_output1, %updated_tile_output2, %updated_tile_output3 : vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+          %tile_updated_output0, %tile_updated_output1, %tile_updated_output2, %tile_updated_output3 = scf.if %owns_output_tile -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+            %block_output0_f16 = vector.load %product_stage_view[%query_row0, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
+            %block_output0 = vector.extf %block_output0_f16 : vector<4xf16> to vector<4xf32>
+            %block_output1_f16 = vector.load %product_stage_view[%query_row1, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
+            %block_output1 = vector.extf %block_output1_f16 : vector<4xf16> to vector<4xf32>
+            %block_output2_f16 = vector.load %product_stage_view[%query_row2, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
+            %block_output2 = vector.extf %block_output2_f16 : vector<4xf16> to vector<4xf32>
+            %block_output3_f16 = vector.load %product_stage_view[%query_row3, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
+            %block_output3 = vector.extf %block_output3_f16 : vector<4xf16> to vector<4xf32>
+            %updated_tile_output0 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output0, %block_output0 : vector<4xf32>
+            %updated_tile_output1 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output1, %block_output1 : vector<4xf32>
+            %updated_tile_output2 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output2, %block_output2 : vector<4xf32>
+            %updated_tile_output3 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output3, %block_output3 : vector<4xf32>
+            scf.yield %updated_tile_output0, %updated_tile_output1, %updated_tile_output2, %updated_tile_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
           } else {
-            scf.yield %tile_output0, %tile_output1, %tile_output2, %tile_output3 : vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+            scf.yield %tile_output0, %tile_output1, %tile_output2, %tile_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
           }
           // Complete every read before the next output tile overwrites LDS.
           kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-          scf.yield %tile_updated_output0, %tile_updated_output1, %tile_updated_output2, %tile_updated_output3 : vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+          scf.yield %tile_updated_output0, %tile_updated_output1, %tile_updated_output2, %tile_updated_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
         } else {
-          scf.yield %tile_output0, %tile_output1, %tile_output2, %tile_output3 : vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+          scf.yield %tile_output0, %tile_output1, %tile_output2, %tile_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
         }
-        scf.yield %updated_output0, %updated_output1, %updated_output2, %updated_output3 : vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+        scf.yield %updated_output0, %updated_output1, %updated_output2, %updated_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
       }
-      scf.yield %next_max, %next_sum, %next_output0, %next_output1, %next_output2, %next_output3 : vector<4xf32>, vector<4xf32>, vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+      scf.yield %next_max, %next_sum, %next_output0, %next_output1, %next_output2, %next_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
     } else {
-      scf.yield %current_max, %current_sum, %current_output0, %current_output1, %current_output2, %current_output3 : vector<4xf32>, vector<4xf32>, vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+      scf.yield %current_max, %current_sum, %current_output0, %current_output1, %current_output2, %current_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
     }
-    scf.yield %next_block_max, %next_block_sum, %next_block_output0, %next_block_output1, %next_block_output2, %next_block_output3 : vector<4xf32>, vector<4xf32>, vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+    scf.yield %next_block_max, %next_block_sum, %next_block_output0, %next_block_output1, %next_block_output2, %next_block_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
   }
   // A masked 32-row tile handles the final 1-63 KV rows with the same WMMA
   // fragments as the aligned path. K and V are staged separately into product
   // scratch, so every padded element is initialized and no physical padding is
   // required of the caller. Each tile rounds probabilities to F16 before P*V.
   %tail_score_wave = index.cmp ult, %subgroup, %c2 : index
-  %final_max, %final_sum, %final_output0, %final_output1, %final_output2, %final_output3 = scf.for %tail_key_origin = [%full_key_value_token_count to %bounded_key_value_token_count step %c32](%current_max = %full_max : vector<4xf32>, %current_sum = %full_sum : vector<4xf32>, %current_output0 = %full_output0 : vector<4xf16>, %current_output1 = %full_output1 : vector<4xf16>, %current_output2 = %full_output2 : vector<4xf16>, %current_output3 = %full_output3 : vector<4xf16>) -> (vector<4xf32>, vector<4xf32>, vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>) {
+  %final_max, %final_sum, %final_output0, %final_output1, %final_output2, %final_output3 = scf.for %tail_key_origin = [%full_key_value_token_count to %bounded_key_value_token_count step %c32](%current_max = %full_max : vector<4xf32>, %current_sum = %full_sum : vector<4xf32>, %current_output0 = %full_output0 : vector<4xf32>, %current_output1 = %full_output1 : vector<4xf32>, %current_output2 = %full_output2 : vector<4xf32>, %current_output3 = %full_output3 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
     %tail_remaining = index.sub %bounded_key_value_token_count, %tail_key_origin : index
     %tail_key_count = index.min %tail_remaining, %c32 : index
     // Cooperatively stage one K tile, explicitly zeroing the padded rows.
@@ -750,22 +747,21 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     // Keep tail V staging separate from the 2 KiB product exchange, then use
     // the same grouped 64-channel phases as the aligned path.
-    %old_scale_f16 = vector.fptrunc %old_scale : vector<4xf32> to vector<4xf16>
-    %old_scale0_scalar = vector.extract %old_scale_f16[0] : vector<4xf16> -> f16
-    %old_scale1_scalar = vector.extract %old_scale_f16[1] : vector<4xf16> -> f16
-    %old_scale2_scalar = vector.extract %old_scale_f16[2] : vector<4xf16> -> f16
-    %old_scale3_scalar = vector.extract %old_scale_f16[3] : vector<4xf16> -> f16
-    %old_scale0 = vector.splat %old_scale0_scalar : vector<4xf16>
-    %old_scale1 = vector.splat %old_scale1_scalar : vector<4xf16>
-    %old_scale2 = vector.splat %old_scale2_scalar : vector<4xf16>
-    %old_scale3 = vector.splat %old_scale3_scalar : vector<4xf16>
-    %scaled_current_output0 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output0, %old_scale0 : vector<4xf16>
-    %scaled_current_output1 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output1, %old_scale1 : vector<4xf16>
-    %scaled_current_output2 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output2, %old_scale2 : vector<4xf16>
-    %scaled_current_output3 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output3, %old_scale3 : vector<4xf16>
-    %next_output0, %next_output1, %next_output2, %next_output3 = scf.for %output_tile = [%c0 to %c4 step %c1](%tile_output0 = %scaled_current_output0 : vector<4xf16>, %tile_output1 = %scaled_current_output1 : vector<4xf16>, %tile_output2 = %scaled_current_output2 : vector<4xf16>, %tile_output3 = %scaled_current_output3 : vector<4xf16>) -> (vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>) unroll {
+    %old_scale0_scalar = vector.extract %old_scale[0] : vector<4xf32> -> f32
+    %old_scale1_scalar = vector.extract %old_scale[1] : vector<4xf32> -> f32
+    %old_scale2_scalar = vector.extract %old_scale[2] : vector<4xf32> -> f32
+    %old_scale3_scalar = vector.extract %old_scale[3] : vector<4xf32> -> f32
+    %old_scale0 = vector.splat %old_scale0_scalar : vector<4xf32>
+    %old_scale1 = vector.splat %old_scale1_scalar : vector<4xf32>
+    %old_scale2 = vector.splat %old_scale2_scalar : vector<4xf32>
+    %old_scale3 = vector.splat %old_scale3_scalar : vector<4xf32>
+    %scaled_current_output0 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output0, %old_scale0 : vector<4xf32>
+    %scaled_current_output1 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output1, %old_scale1 : vector<4xf32>
+    %scaled_current_output2 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output2, %old_scale2 : vector<4xf32>
+    %scaled_current_output3 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_output3, %old_scale3 : vector<4xf32>
+    %next_output0, %next_output1, %next_output2, %next_output3 = scf.for %output_tile = [%c0 to %c4 step %c1](%tile_output0 = %scaled_current_output0 : vector<4xf32>, %tile_output1 = %scaled_current_output1 : vector<4xf32>, %tile_output2 = %scaled_current_output2 : vector<4xf32>, %tile_output3 = %scaled_current_output3 : vector<4xf32>) -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) unroll {
       %output_tile_valid = index.cmp ult, %output_tile, %group_output_tile_count : index
-      %updated_output0, %updated_output1, %updated_output2, %updated_output3 = scf.if %output_tile_valid -> (vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>) {
+      %updated_output0, %updated_output1, %updated_output2, %updated_output3 = scf.if %output_tile_valid -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
         %output_tile_channel = index.mul %output_tile, %c64 : index
         %value_channel = index.add %output_tile_channel, %subgroup_product_channel : index
         %tail_product_init = vector.fragment<init> %c0_f16x8 shape [%m, %n] : vector<8xf16>
@@ -778,29 +774,33 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
         vector.fragment.store<result> %tail_product_fragment, %product_stage_view[%c0, %subgroup_product_channel] shape [%m, %n] : vector<8xf16>, view<16x64xf16>
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
         %owns_output_tile = index.cmp eq, %lane_output_tile, %output_tile : index
-        %tile_updated_output0, %tile_updated_output1, %tile_updated_output2, %tile_updated_output3 = scf.if %owns_output_tile -> (vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>) {
-          %block_output0 = vector.load %product_stage_view[%query_row0, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
-          %block_output1 = vector.load %product_stage_view[%query_row1, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
-          %block_output2 = vector.load %product_stage_view[%query_row2, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
-          %block_output3 = vector.load %product_stage_view[%query_row3, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
-          %updated_tile_output0 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output0, %block_output0 : vector<4xf16>
-          %updated_tile_output1 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output1, %block_output1 : vector<4xf16>
-          %updated_tile_output2 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output2, %block_output2 : vector<4xf16>
-          %updated_tile_output3 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output3, %block_output3 : vector<4xf16>
-          scf.yield %updated_tile_output0, %updated_tile_output1, %updated_tile_output2, %updated_tile_output3 : vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+        %tile_updated_output0, %tile_updated_output1, %tile_updated_output2, %tile_updated_output3 = scf.if %owns_output_tile -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+          %block_output0_f16 = vector.load %product_stage_view[%query_row0, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
+          %block_output0 = vector.extf %block_output0_f16 : vector<4xf16> to vector<4xf32>
+          %block_output1_f16 = vector.load %product_stage_view[%query_row1, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
+          %block_output1 = vector.extf %block_output1_f16 : vector<4xf16> to vector<4xf32>
+          %block_output2_f16 = vector.load %product_stage_view[%query_row2, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
+          %block_output2 = vector.extf %block_output2_f16 : vector<4xf16> to vector<4xf32>
+          %block_output3_f16 = vector.load %product_stage_view[%query_row3, %lane_product_channel] : view<16x64xf16> -> vector<4xf16>
+          %block_output3 = vector.extf %block_output3_f16 : vector<4xf16> to vector<4xf32>
+          %updated_tile_output0 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output0, %block_output0 : vector<4xf32>
+          %updated_tile_output1 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output1, %block_output1 : vector<4xf32>
+          %updated_tile_output2 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output2, %block_output2 : vector<4xf32>
+          %updated_tile_output3 = vector.addf<reassoc|nnan|ninf|nsz> %tile_output3, %block_output3 : vector<4xf32>
+          scf.yield %updated_tile_output0, %updated_tile_output1, %updated_tile_output2, %updated_tile_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
         } else {
-          scf.yield %tile_output0, %tile_output1, %tile_output2, %tile_output3 : vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+          scf.yield %tile_output0, %tile_output1, %tile_output2, %tile_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
         }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-        scf.yield %tile_updated_output0, %tile_updated_output1, %tile_updated_output2, %tile_updated_output3 : vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+        scf.yield %tile_updated_output0, %tile_updated_output1, %tile_updated_output2, %tile_updated_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
       } else {
-        scf.yield %tile_output0, %tile_output1, %tile_output2, %tile_output3 : vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+        scf.yield %tile_output0, %tile_output1, %tile_output2, %tile_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
       }
-      scf.yield %updated_output0, %updated_output1, %updated_output2, %updated_output3 : vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+      scf.yield %updated_output0, %updated_output1, %updated_output2, %updated_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
     }
-    scf.yield %next_max, %next_sum, %next_output0, %next_output1, %next_output2, %next_output3 : vector<4xf32>, vector<4xf32>, vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>
+    scf.yield %next_max, %next_sum, %next_output0, %next_output1, %next_output2, %next_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
   }
-  template.apply<@ggml.flash_attention.prefill.publish_output>(%query_token_count, %query_head_count, %value_head_size, %lane_has_output, %query_valid0, %query_valid1, %query_valid2, %query_valid3, %query_token0, %query_token1, %query_token2, %query_token3, %query_head, %lane_output_channel, %final_sum, %final_output0, %final_output1, %final_output2, %final_output3, %gate, %output_aligned) : (index, index, index, i1, i1, i1, i1, i1, index, index, index, index, index, index, vector<4xf32>, vector<4xf16>, vector<4xf16>, vector<4xf16>, vector<4xf16>, buffer, buffer)
+  template.apply<@ggml.flash_attention.prefill.publish_output>(%query_token_count, %query_head_count, %value_head_size, %lane_has_output, %query_valid0, %query_valid1, %query_valid2, %query_valid3, %query_token0, %query_token1, %query_token2, %query_token3, %query_head, %lane_output_channel, %final_sum, %final_output0, %final_output1, %final_output2, %final_output3, %gate, %output_aligned) : (index, index, index, i1, i1, i1, i1, i1, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, buffer, buffer)
   template.return
 }
 
