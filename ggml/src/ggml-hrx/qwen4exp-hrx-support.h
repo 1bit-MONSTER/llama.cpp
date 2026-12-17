@@ -153,10 +153,10 @@ inline int rope_generic_kernel_mode(const RopeParams & params) {
 
 // Routed-expert weight types that the HRX MUL_MAT_ID kernels cannot execute
 // correctly, so the scheduler must keep the expert GEMM on CPU:
-//   * IQ4_NL  -- the shared f16 dequantizer mis-applies the 4-bit XOR-12 nibble
-//                remap, producing garbage rather than slow-but-correct output.
 //   * IQ2_S   -- no HRX MUL_MAT_ID path dequantizes IQ2_S at all.
-// Verified by real-model KLD/PPL (test-backend-ops does not exercise MUL_MAT_ID).
+// IQ4_NL is no longer refused: the shared f16 dequantizer's IQ4_NL codebook path
+// (ggml_iq4nl_f32_vector4 in dequant.loom) is a plain table lookup with the XOR-12
+// nibble remap removed, and a MUL_MAT_ID IQ4_NL case agrees with the CPU reference.
 inline bool mul_mat_id_weight_type_requires_cpu(ggml_type type) {
     // One body, two callers: the scheduler asks this per node, and the loader asks it from GGUF metadata before the
     // weights load -- `ggml::hrx::mul_mat_id_weight_type_refused`, in mul-mat-id-admission.h, carries the table and its
