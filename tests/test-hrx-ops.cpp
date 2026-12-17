@@ -866,13 +866,13 @@ static QwenFlashAttentionLayoutGraph build_qwen_flash_attention_layout_graph(
     ggml_context * ctx,
     int64_t        query_token_count,
     int64_t        key_value_token_count,
-    int64_t        qk_head_size      = kQwenFlashHeadSize,
-    int64_t        value_head_size   = kQwenFlashHeadSize,
-    float          scale             = 0.0f,
-    bool           mask_is_capacity  = false) {
+    int64_t        qk_head_size          = kQwenFlashHeadSize,
+    int64_t        value_head_size       = kQwenFlashHeadSize,
+    float          scale                 = 0.0f,
+    bool           mask_is_capacity      = false,
+    int64_t        query_head_count      = 32,
+    int64_t        key_value_head_count  = 4) {
     QwenFlashAttentionLayoutGraph graph;
-    constexpr int64_t             query_head_count     = 32;
-    constexpr int64_t             key_value_head_count = 4;
 
     // A cache is allocated to the kernel's 64-token tile, not to the token count: the split matcher declines K/V
     // storage shorter than the padded capacity (engine#2494).
@@ -3432,6 +3432,62 @@ static void run_qwen_full_cache_prefill_flash_attention_scheduling_case(int64_t 
     }
 
     ggml_free(ctx);
+}
+
+// engine #3741: GLM-4.5-Air (glm4moe) is 96 query heads over 8 KV heads (GQA 12) at head size 128. The wmma
+// and decode-split matchers capped query/kv head counts at 64, so this shape fell to the strided/rows attention
+// kernels: prefill was served only by the add-on fa_prompt_f16 (Hq <= 256, n_q >= 32), and decode (1 token) by
+// attention_strided/rows (the add-on fa_decode refuses a GQA ratio above 8). Host-tier: schedules the production-
+// layout graph (q/K/V permuted 0,2,1,3 like llama's FA inputs) and reads the plan back; no device.
+static void run_common_flash_attention_many_heads_schedule_case(int64_t      query_head_count,
+                                                                int64_t      key_value_head_count,
+                                                                int64_t      query_token_count,
+                                                                int64_t      key_value_token_count,
+                                                                const char * expected_kernel) {
+    static constexpr int64_t      kHeadSize               = 128;
+    static constexpr const char * kDisableQwenDispatchEnv = "GGML_HRX_DISABLE_QWEN_DISPATCH";
+    const char *                  original_env            = std::getenv(kDisableQwenDispatchEnv);
+    const bool                    had_original_env        = original_env != nullptr;
+    const std::string             original_env_value      = had_original_env ? original_env : "";
+    REQUIRE(setenv(kDisableQwenDispatchEnv, "1", 1) == 0);
+
+    ggml_init_params params = {};
+    params.mem_size         = 128 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+
+    QwenFlashAttentionLayoutGraph attention = build_qwen_flash_attention_layout_graph(
+        ctx, query_token_count, key_value_token_count, kHeadSize, kHeadSize, 0.0f, false, query_head_count,
+        key_value_head_count);
+    ggml_cgraph * cgraph = ggml_new_graph(ctx);
+    REQUIRE(cgraph != nullptr);
+    ggml_build_forward_expand(cgraph, attention.output);
+
+    const std::vector<std::string> sequence = scheduled_kernel_sequence(cgraph);
+    // In an add-on build the add-on prompt kernel (Hq <= 256, n_q >= 32, min_q default 32) takes a prefill at
+    // >= 32 tokens; this row then labels which route was scheduled instead of asserting the in-tree kernel.
+    for (const std::string & scheduled : sequence) {
+        if (scheduled.compare(0, 4, "hip:") == 0) {
+            std::fprintf(stderr,
+                         "engine#3741: %s takes the node (%lld q / %lld kv heads, %lld tokens), so this row does NOT "
+                         "assert the loom %s route (add-on tree, engine#3120 pattern)\n",
+                         scheduled.c_str(), static_cast<long long>(query_head_count),
+                         static_cast<long long>(key_value_head_count), static_cast<long long>(query_token_count),
+                         expected_kernel);
+            ggml_free(ctx);
+            restore_environment_value(kDisableQwenDispatchEnv, had_original_env, original_env_value);
+            return;
+        }
+    }
+    require_kernel_subsequence(sequence, { expected_kernel });
+    for (const std::string & scheduled : sequence) {
+        REQUIRE(scheduled.find("attention_strided") == std::string::npos);
+        REQUIRE(scheduled.find("attention_rows") == std::string::npos);
+    }
+
+    ggml_free(ctx);
+    restore_environment_value(kDisableQwenDispatchEnv, had_original_env, original_env_value);
 }
 
 static void run_qwen_decode_split_flash_attention_scheduling_case(int64_t query_token_count,
@@ -9016,6 +9072,29 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_qwen_decode_attention_output_next_q8_scheduling_case(true); });
     add(suite, "fa_prefill_full_cache.512",
         [=] { run_qwen_full_cache_prefill_flash_attention_scheduling_case(512); });
+    // engine #3741: GLM-4.5-Air shapes - 96 query heads over 8 KV heads (GQA 12), d 128, production layout.
+    // Host-tier schedule rows: decode 1 token kv 512 -> decode-split; nb 8 and prefill (16, 512) -> wmma;
+    // decode 1 token kv 4096 above the 2944 split cap -> general wmma; none on the strided/rows fallback.
+    suite.host_case("common_flash_attention.many_heads.head96.gqa8.decode.q1.kv512.schedule", [] {
+        run_common_flash_attention_many_heads_schedule_case(
+            96, 8, 1, 512, "loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8");
+    });
+    suite.host_case("common_flash_attention.many_heads.head96.gqa8.prefill.q8.kv512.schedule", [] {
+        run_common_flash_attention_many_heads_schedule_case(96, 8, 8, 512,
+                                                            "loom_libs:ggml_flash_attention_f32_f16_wmma");
+    });
+    suite.host_case("common_flash_attention.many_heads.head96.gqa8.prefill.q16.kv512.schedule", [] {
+        run_common_flash_attention_many_heads_schedule_case(96, 8, 16, 512,
+                                                            "loom_libs:ggml_flash_attention_f32_f16_wmma");
+    });
+    suite.host_case("common_flash_attention.many_heads.head96.gqa8.prefill.q512.kv512.schedule", [] {
+        run_common_flash_attention_many_heads_schedule_case(96, 8, 512, 512,
+                                                            "loom_libs:ggml_flash_attention_f32_f16_wmma");
+    });
+    suite.host_case("common_flash_attention.many_heads.head96.gqa8.decode.q1.kv4096.schedule", [] {
+        run_common_flash_attention_many_heads_schedule_case(96, 8, 1, 4096,
+                                                            "loom_libs:ggml_flash_attention_f32_f16_wmma");
+    });
 }
 
 int main(int argc, char ** argv) {
