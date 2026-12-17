@@ -89,6 +89,19 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        s,
             int                  il);
 
+    // [1bit] snapshot rollback without rs_replay: the gdn op writes n_rs_seq + 1 state slots (ggml-hrx, see
+    // llama_rs_replay_supported in llama-context.cpp)
+    ggml_tensor * build_recurrent_attn_snapshots(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        ssm_states_all,
+            ggml_tensor *        q,
+            ggml_tensor *        k,
+            ggml_tensor *        v,
+            ggml_tensor *        g,
+            ggml_tensor *        b,
+            ggml_tensor *        s,
+            int                  il);
+
     // rs_replay variants: replay the kept pending tokens, then keep or commit the new ones [TAG_RECURRENT_REPLAY]
     // x: [channels, n_seq_tokens, n_seqs] new conv inputs; returns [n_conv + n_seq_tokens, channels, n_seqs]
     // a row of conv_states_all can hold several histories [channels, n_conv + n_pend] one after the other (KDA: q, k, v):

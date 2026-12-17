@@ -112,6 +112,65 @@ static void llama_verify_hadamard_graph(
     }
 }
 
+// [1bit] true unless a non-CPU device that holds a recurrent layer declines the replay form of the gated delta net
+// (ggml_gated_delta_net_ext with pending inputs). Upstream leaves that form to the CPU through the scheduler.
+static bool llama_rs_replay_supported(const llama_model & model, uint32_t n_rs_seq) {
+    const auto & hparams = model.hparams;
+
+    const int64_t S   = hparams.ssm_d_state;
+    const int64_t H_v = hparams.ssm_dt_rank;
+    const int64_t H_k = hparams.ssm_n_group;
+    if (S <= 0 || H_v <= 0 || H_k <= 0) {
+        return true;
+    }
+
+    const int64_t n_pend = (int64_t) n_rs_seq + 1;
+    const int64_t n_tok  = 2;
+
+    ggml_init_params ip = {
+        /*.mem_size   =*/ 16*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    if (ctx == nullptr) {
+        return true;
+    }
+
+    ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_k, n_tok, 1);
+    ggml_tensor * k   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_k, n_tok, 1);
+    ggml_tensor * v   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_v, n_tok, 1);
+    ggml_tensor * g   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H_v, n_tok, 1);
+    ggml_tensor * b   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H_v, n_tok, 1);
+    ggml_tensor * s   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H_v, 1);
+    ggml_tensor * pk  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_k, n_pend, 1);
+    ggml_tensor * pv  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H_v, n_pend, 1);
+    ggml_tensor * pgb = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H_v, 2*n_pend, 1);
+    ggml_tensor * rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+
+    ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, q, k, v, g, b, s, pk, pv, pgb, rep, true);
+
+    bool supported = true;
+    for (uint32_t il = 0; il < hparams.n_layer() && supported; ++il) {
+        if (!hparams.is_recr(il)) {
+            continue;
+        }
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        if (!ggml_backend_dev_supports_op(dev, gdn)) {
+            LLAMA_LOG_INFO("%s: layer %u: device %s does not run the gated delta net replay\n",
+                    __func__, il, ggml_backend_dev_name(dev));
+            supported = false;
+        }
+    }
+
+    ggml_free(ctx);
+
+    return supported;
+}
+
 static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
@@ -205,6 +264,15 @@ llama_context::llama_context(
             // KDA
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
+
+    // [1bit] qwen35/qwen35moe keep the snapshot rollback (n_rs_seq + 1 state planes, the 6-source gdn op with K slots,
+    // as before v1.1.1) when a device of their recurrent layers does not run the replay form (ggml-hrx), instead of
+    // leaving every gdn op of the context to the CPU
+    if (cparams.rs_replay && (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) &&
+            !llama_rs_replay_supported(model, cparams.n_rs_seq)) {
+        cparams.rs_replay = false;
+        LLAMA_LOG_INFO("%s: rs_replay off, recurrent rollback keeps %u state snapshots per sequence\n", __func__, cparams.n_rs_seq);
+    }
 
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;

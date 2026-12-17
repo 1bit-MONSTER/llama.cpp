@@ -1958,6 +1958,11 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
     if (!ggml::hrx::moe_tail_claimable(device, op)) {
         return false;
     }
+    // The replay form of GATED_DELTA_NET (src[6..9], upstream #31669) has no HRX dispatch: every matcher takes the
+    // 6-source form. llama_context asks this to keep the snapshot rollback for qwen35 / qwen35moe on HRX.
+    if (op->op == GGML_OP_GATED_DELTA_NET && op->src[6] != nullptr) {
+        return false;
+    }
     // GET_ROWS: one predicate, two callers (engine#2704). #408 settled WHICH requirement to state -- source contiguity,
     // derived from each matcher's predicate rather than from the file -- and why the clause must not be extended to the
     // ids or the output as a conjunction: match_get_rows_scalar_3d_f32 admits strided ids on purpose (route_stride is
