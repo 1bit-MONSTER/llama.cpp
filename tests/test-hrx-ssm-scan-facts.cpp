@@ -316,6 +316,47 @@ int main() {
             CHECK(!ok);
         }
 
+        // SSM_SCAN state-store CPY into a gap-strided cache view (mem_size > n_seqs, the 4-slot unified-KV
+        // route) schedules the strided-destination copy kernel after the Loom SSM_SCAN kernel.
+        {
+            ggml_init_params ip = {};
+            ip.mem_size = 8 * 1024 * 1024;
+            ip.no_alloc = true;
+            ggml_context * ctx = ggml_init(ip);
+            CHECK(ctx != nullptr);
+            if (ctx != nullptr) {
+                constexpr int64_t d_state = 32, head_dim = 4, n_head = 2, n_group = 1, n_tok = 2, n_seqs = 1,
+                                  n_written = 2, k_planes = 4, mem_size = 4;
+                constexpr int64_t D = d_state * head_dim * n_head;
+                const int64_t y_elems = head_dim * n_head * n_tok * n_seqs;
+                ggml_tensor * s_all = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D * 2);
+                ggml_tensor * s = ggml_view_4d(ctx, s_all, d_state, head_dim, n_head, 2, d_state * sizeof(float),
+                                               d_state * head_dim * sizeof(float), D * sizeof(float), 0);
+                ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_head, n_tok, n_seqs);
+                ggml_tensor * dt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_head, n_tok, n_seqs);
+                ggml_tensor * A = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_head);
+                ggml_tensor * B = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, n_tok, n_seqs);
+                ggml_tensor * C = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, n_tok, n_seqs);
+                ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+                ggml_tensor * y = ggml_ssm_scan(ctx, s, x, dt, A, B, C, ids, k_planes);
+                const size_t row_bytes = D * sizeof(float);
+                ggml_tensor * source = ggml_view_3d(ctx, y, D, n_seqs, n_written, row_bytes, row_bytes * n_seqs,
+                                                    static_cast<size_t>(y_elems) * sizeof(float));
+                ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, mem_size * k_planes);
+                ggml_tensor * target = ggml_view_3d(ctx, cache, D, n_seqs, n_written, row_bytes,
+                                                    static_cast<size_t>(mem_size) * row_bytes, 0);
+                ggml_tensor * out = ggml_cpy(ctx, source, target);
+                ggml_set_output(out);
+                ggml_cgraph * graph = ggml_new_graph(ctx);
+                ggml_build_forward_expand(graph, out);
+                std::vector<std::string> names;
+                CHECK(schedule(graph, names));
+                CHECK(has(names, "loom_libs:llm_ssm_scan_f32"));
+                CHECK(has(names, "loom_libs:ggml_copy_strided_dest_f32"));
+                ggml_free(ctx);
+            }
+        }
+
         // ARANGE(0,4,1) is admitted; a runtime-start/step ARANGE is not.
         auto arange_schedule = [&](float start, float stop, float step) {
             ggml_init_params ip = {};
