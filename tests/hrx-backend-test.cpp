@@ -16546,6 +16546,7 @@ int main(int argc, char ** argv) {
         { "rmsnorm_gate_q8_output", [] { run_rmsnorm_gate_q8_output_checks(); } },
         { "lowtoken_residual_dispatch", [] { run_lowtoken_residual_dispatch_checks(); } },
         { "quantized_conv4_dispatch", [] { run_quantized_conv4_dispatch_checks(); } },
+        { "lfm_dconv3_dispatch", [] { run_lfm_dconv3_dispatch_checks(); } },
         { "gdn_rmsnorm_gate_dispatch", [] { run_gdn_rmsnorm_gate_dispatch_checks(); } },
         { "gdn_native_projection_pair_dispatch", [] { run_gdn_native_projection_pair_dispatch_checks(); } },
         { "gdn_selected_snapshot_dispatch", [] { run_gdn_selected_snapshot_dispatch_checks(); } },
