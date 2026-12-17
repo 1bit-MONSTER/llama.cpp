@@ -377,6 +377,13 @@ static void buffer_set(ggml_backend_buffer_t buffer,
     GGML_ASSERT(destination_offset <= buffer->size && size <= buffer->size - destination_offset);
     if (context->base != reinterpret_cast<uint8_t *>(GGML_HRX_FAKE_PTR_BASE)) {
         std::memmove(context->base + destination_offset, data, size);
+        // A host-resident weight written IN PLACE -- llama_adapter_lora_set_factors() updates the LoRA factors of a
+        // running context with ggml_backend_tensor_set() -- must not keep serving what the HostWeightCache
+        // materialized for the old bytes: the cache key carries the buffer's generation (HostWeightCache::SourceKey,
+        // runtime/host-memory.h), which was fixed at allocation, so the next graph build would hit the stale copy
+        // (measured: test-lora-inplace, logits2 == logits1 after set_factors on HRX, passes on CPU). Bump it here so
+        // the next binding takes a fresh entry with the new bytes.
+        context->generation = g_allocation_generation.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     if (!ordered_upload(context->device, data, size, context->buffer, destination_offset)) {
