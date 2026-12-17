@@ -15,6 +15,7 @@ namespace {
 
 static constexpr uint64_t         kMaximumCopyElements = uint64_t{ 1 } << 30;
 static constexpr KernelCatalogRef kCopyF32Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_f32");
+static constexpr KernelCatalogRef kCastF32I32Kernel    = GGML_HRX_KERNEL_REF("loom_libs", "ggml_cast_f32_i32");
 static constexpr KernelCatalogRef kCopyStridedSourceF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_source_f32");
 // a multi-plane concat is two copies per plane; llama.cpp's k_all has one plane per stream
@@ -457,6 +458,36 @@ static bool match_concat_dim1_f32_dispatch(const DispatchMatchContext & context,
     return true;
 }
 
+static bool match_cast_f32_i32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_CPY || node->inputs.size() != 2) {
+        return false;
+    }
+    const Value * source = graph_value(context.graph, node->inputs[0]);
+    const Value * target = graph_value(context.graph, node->inputs[1]);
+    const Value * output = graph_value(context.graph, node->output);
+    if (source == nullptr || target == nullptr || output == nullptr || source->type != GGML_TYPE_F32 ||
+        target->type != GGML_TYPE_I32 || output->type != GGML_TYPE_I32 || !source->contiguous ||
+        !packed_f32_layout(*source) || !target->contiguous || !packed_f32_layout(*target) || !output->contiguous ||
+        !packed_f32_layout(*output) || source->element_count <= 0 ||
+        static_cast<uint64_t>(source->element_count) > kMaximumCopyElements ||
+        source->element_count != target->element_count || source->element_count != output->element_count ||
+        source->byte_count != static_cast<size_t>(source->element_count) * sizeof(float) ||
+        target->byte_count != static_cast<size_t>(source->element_count) * sizeof(int32_t) ||
+        output->byte_count != target->byte_count || source->storage == output->storage) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kCastF32I32Kernel);
+    dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
+    dispatch.kernel.integer_parameters.emplace("element_count", source->element_count);
+    dispatch.bindings.push_back({ source->storage_root, source->storage_offset, source->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 }  // namespace
 
 void register_copy_dispatch(DispatchRegistryBuilder & registry) {
@@ -467,6 +498,14 @@ void register_copy_dispatch(DispatchRegistryBuilder & registry) {
         0,
         DispatchSource::Common,
         match_copy_f32_dispatch,
+    });
+    registry.add({
+        "common.cast_f32_i32",
+        GGML_OP_CPY,
+        DispatchMatchKind::SingleOp,
+        0,
+        DispatchSource::Common,
+        match_cast_f32_i32_dispatch,
     });
     registry.add({
         "common.cont_f32",

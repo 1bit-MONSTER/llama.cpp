@@ -1,4 +1,5 @@
 #include "dispatch_registration/common/dispatch-get-rows-support.h"
+#include "dispatch_registration/llm/ssm-scan-support.h"
 #include "dispatch_registration/common/dispatch-small-rows.h"
 #include "dispatch_registration/common/moe-placement-guard.h"
 #include "ggml-hrx.h"
@@ -1396,6 +1397,7 @@ static bool eager_capability_declared(enum ggml_op op) {
         // graph, which is what made every qwen35 prompt batch above 512 tokens return -3 (engine #389).
         case GGML_OP_NONE:
         case GGML_OP_ADD:
+        case GGML_OP_ARANGE:
         case GGML_OP_ADD_ID:
         case GGML_OP_ARGSORT:
         case GGML_OP_CLAMP:
@@ -1425,6 +1427,7 @@ static bool eager_capability_declared(enum ggml_op op) {
         case GGML_OP_SET_ROWS:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_SSM_CONV:
+        case GGML_OP_SSM_SCAN:
         case GGML_OP_SUM_ROWS:
         case GGML_OP_TRANSPOSE:
         case GGML_OP_UNARY:
@@ -1874,6 +1877,111 @@ static bool supported_unary_f32_tensor(const ggml_tensor * op) {
     return ggml::hrx::unary_kind_supported(unary_kind);
 }
 
+static bool ssm_scan_tensor_supported(const ggml_tensor * op) {
+    if (op == nullptr || op->op != GGML_OP_SSM_SCAN) {
+        return false;
+    }
+    const ggml_tensor * s   = op->src[0];
+    const ggml_tensor * x   = op->src[1];
+    const ggml_tensor * dt  = op->src[2];
+    const ggml_tensor * A   = op->src[3];
+    const ggml_tensor * B   = op->src[4];
+    const ggml_tensor * C   = op->src[5];
+    const ggml_tensor * ids = op->src[6];
+    if (s == nullptr || x == nullptr || dt == nullptr || A == nullptr || B == nullptr || C == nullptr ||
+        ids == nullptr) {
+        return false;
+    }
+    ggml::hrx::ssm_scan_facts f;
+    f.k_planes = ggml_get_op_params_i32(op, 0);
+    f.all_f32 = s->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32 &&
+                A->type == GGML_TYPE_F32 && B->type == GGML_TYPE_F32 && C->type == GGML_TYPE_F32 &&
+                op->type == GGML_TYPE_F32;
+    f.s_contiguous  = ggml_is_contiguous(s);
+    f.dt_contiguous = ggml_is_contiguous(dt);
+    f.a_contiguous  = ggml_is_contiguous(A);
+    f.x_inner_ok    = x->nb[0] == sizeof(float) && x->nb[1] == static_cast<size_t>(x->ne[0]) * sizeof(float);
+    f.b_inner_ok    = B->nb[0] == sizeof(float) && B->nb[1] == static_cast<size_t>(B->ne[0]) * sizeof(float);
+    f.c_inner_ok    = C->nb[0] == sizeof(float) && C->nb[1] == static_cast<size_t>(C->ne[0]) * sizeof(float);
+    bool bc_same = true;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        bc_same = bc_same && B->ne[i] == C->ne[i];
+    }
+    f.b_c_same_shape = bc_same;
+    auto stride_elements = [](const ggml_tensor * tensor, int axis, uint64_t & out) {
+        if (tensor->nb[axis] % sizeof(float) != 0) {
+            return false;
+        }
+        const uint64_t elements = tensor->nb[axis] / sizeof(float);
+        if (elements > static_cast<uint64_t>(ggml::hrx::kSsmScanMaxElements)) {
+            return false;
+        }
+        out = elements;
+        return true;
+    };
+    f.xbc_strides_ok = stride_elements(x, 2, f.x_tok) && stride_elements(x, 3, f.x_seq) &&
+                       stride_elements(B, 2, f.b_tok) && stride_elements(B, 3, f.b_seq) &&
+                       stride_elements(C, 2, f.c_tok) && stride_elements(C, 3, f.c_seq);
+    f.ids_ok = ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ggml_is_contiguous(ids) &&
+               ids->ne[1] == 1 && ids->ne[2] == 1 && ids->ne[3] == 1;
+
+    f.d_state     = s->ne[0];
+    f.head_dim    = s->ne[1];
+    f.n_head      = s->ne[2];
+    f.state_slots = s->ne[3];
+    f.n_tok       = x->ne[2];
+    f.n_seqs      = x->ne[3];
+    f.n_group     = B->ne[1];
+    f.a_ne0       = A->ne[0];
+    f.shapes_ok   = s->ne[0] > 0 && s->ne[1] > 0 && s->ne[2] > 0 && s->ne[3] > 0 &&
+                    x->ne[0] == f.head_dim && x->ne[1] == f.n_head && B->ne[0] == f.d_state &&
+                    B->ne[1] == f.n_group && B->ne[2] == f.n_tok && B->ne[3] == f.n_seqs &&
+                    C->ne[0] == f.d_state && C->ne[1] == f.n_group && C->ne[2] == f.n_tok &&
+                    C->ne[3] == f.n_seqs && dt->ne[0] == f.n_head && dt->ne[1] == f.n_tok &&
+                    dt->ne[2] == f.n_seqs && dt->ne[3] == 1 && A->ne[1] == f.n_head &&
+                    (A->ne[0] == 1 || A->ne[0] == f.d_state) && A->ne[2] == 1 && A->ne[3] == 1 &&
+                    ids->ne[0] == f.n_seqs && op->ne[1] == 1 && op->ne[2] == 1 && op->ne[3] == 1 &&
+                    ggml_is_contiguous(op);
+    f.output_ok = f.shapes_ok;
+    if (f.output_ok) {
+        const uint64_t max_elems = static_cast<uint64_t>(ggml::hrx::kSsmScanMaxElements);
+        auto product = [max_elems](std::initializer_list<int64_t> factors, uint64_t & result) {
+            uint64_t acc = 1;
+            for (const int64_t factor : factors) {
+                if (factor <= 0 || static_cast<uint64_t>(factor) > max_elems ||
+                    acc > max_elems / static_cast<uint64_t>(factor)) {
+                    return false;
+                }
+                acc *= static_cast<uint64_t>(factor);
+            }
+            result = acc;
+            return true;
+        };
+        uint64_t y_elems = 0;
+        uint64_t state_elems = 0;
+        f.output_ok = product({ f.head_dim, f.n_head, f.n_tok, f.n_seqs }, y_elems) &&
+                      product({ f.d_state, f.head_dim, f.n_head, f.n_seqs }, state_elems);
+        if (f.output_ok) {
+            const uint64_t k_planes = f.k_planes >= 1 ? static_cast<uint64_t>(f.k_planes) : 0;
+            f.output_ok = f.k_planes >= 1 && k_planes <= max_elems && y_elems <= max_elems &&
+                          state_elems <= max_elems &&
+                          k_planes <= (max_elems + state_elems) / state_elems &&
+                          op->ne[0] > 0 &&
+                          static_cast<uint64_t>(op->ne[0]) == y_elems + k_planes * state_elems;
+        }
+    }
+    const uint64_t max_bytes = static_cast<uint64_t>(ggml::hrx::kSsmScanMaxElements) * sizeof(float);
+    auto binding_fits = [max_bytes](const ggml_tensor * tensor) {
+        const size_t bytes = ggml_nbytes(tensor);
+        return bytes > 0 && bytes % sizeof(float) == 0 && bytes <= max_bytes;
+    };
+    const size_t ids_bytes = ggml_nbytes(ids);
+    f.extents_ok = binding_fits(s) && binding_fits(x) && binding_fits(dt) && binding_fits(A) &&
+                   binding_fits(B) && binding_fits(C) && binding_fits(op) && ids_bytes > 0 &&
+                   ids_bytes % sizeof(int32_t) == 0 && ids_bytes <= max_bytes;
+    return ggml::hrx::ssm_scan_facts_supported(f);
+}
+
 static bool supported_full_max_pool_1d_f32_tensor(const ggml_tensor * op) {
     if (op == nullptr) {
         return false;
@@ -1926,6 +2034,14 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
     }
     if (!ggml::hrx::moe_tail_claimable(device, op)) {
         return false;
+    }
+    if (op->op == GGML_OP_SSM_SCAN && !ssm_scan_tensor_supported(op)) {
+        // The in-tree Loom kernels need d_state % 32 == 0 and only the scalar-A form takes K > 1. The HIP
+        // add-on still serves K = 1 shapes outside that set (it is asked by the registry tail below), but no
+        // matcher serves K > 1 there, so decline before the tail.
+        if (ggml_get_op_params_i32(op, 0) != 1) {
+            return false;
+        }
     }
     // The replay form of GATED_DELTA_NET (src[6..9], upstream #31669) has no HRX dispatch: every matcher takes the
     // 6-source form. llama_context asks this to keep the snapshot rollback for qwen35 / qwen35moe on HRX.

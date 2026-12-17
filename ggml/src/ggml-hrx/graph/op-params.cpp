@@ -290,6 +290,11 @@ OpParams import_op_params(const ggml_tensor & tensor) {
             return FillParams{ ggml_get_op_params_f32(&tensor, 0) };
         case GGML_OP_UPSCALE:
             return UpscaleParams{ ggml_get_op_params_i32(&tensor, 0) };
+        case GGML_OP_SSM_SCAN:
+            return SsmScanParams{ ggml_get_op_params_i32(&tensor, 0) };
+        case GGML_OP_ARANGE:
+            return ArangeParams{ ggml_get_op_params_f32(&tensor, 0), ggml_get_op_params_f32(&tensor, 1),
+                                 ggml_get_op_params_f32(&tensor, 2) };
         case GGML_OP_IM2COL:
             return Im2colParams{ ggml_get_op_params_i32(&tensor, 0), ggml_get_op_params_i32(&tensor, 1),
                                  ggml_get_op_params_i32(&tensor, 2), ggml_get_op_params_i32(&tensor, 3),
@@ -409,6 +414,14 @@ bool op_params_equivalent(ggml_op op, const OpParams & lhs, const OpParams & rhs
         case GGML_OP_UPSCALE:
             return std::holds_alternative<UpscaleParams>(lhs) && std::holds_alternative<UpscaleParams>(rhs) &&
                    std::get<UpscaleParams>(lhs).mode_flags == std::get<UpscaleParams>(rhs).mode_flags;
+        case GGML_OP_SSM_SCAN:
+            return std::holds_alternative<SsmScanParams>(lhs) && std::holds_alternative<SsmScanParams>(rhs) &&
+                   std::get<SsmScanParams>(lhs).k == std::get<SsmScanParams>(rhs).k;
+        case GGML_OP_ARANGE:
+            return std::holds_alternative<ArangeParams>(lhs) && std::holds_alternative<ArangeParams>(rhs) &&
+                   nearly_equal(std::get<ArangeParams>(lhs).start, std::get<ArangeParams>(rhs).start) &&
+                   nearly_equal(std::get<ArangeParams>(lhs).stop, std::get<ArangeParams>(rhs).stop) &&
+                   nearly_equal(std::get<ArangeParams>(lhs).step, std::get<ArangeParams>(rhs).step);
         case GGML_OP_IM2COL:
             if (!std::holds_alternative<Im2colParams>(lhs) || !std::holds_alternative<Im2colParams>(rhs)) {
                 return false;

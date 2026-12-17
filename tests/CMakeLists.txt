@@ -968,6 +968,12 @@ if (TARGET ggml-hrx AND NOT GGML_BACKEND_DL)
     target_include_directories(test-hrx-alias-order PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
     add_test(NAME test-hrx-alias-order COMMAND test-hrx-alias-order)
 
+    # host-only admission/op-param arms for the in-tree Loom SSM_SCAN kernels; no device
+    add_executable(test-hrx-ssm-scan-facts test-hrx-ssm-scan-facts.cpp)
+    target_link_libraries(test-hrx-ssm-scan-facts PRIVATE ggml-hrx ggml hrx::hrx loomc::loomc)
+    target_include_directories(test-hrx-ssm-scan-facts PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
+    add_test(NAME test-hrx-ssm-scan-facts COMMAND test-hrx-ssm-scan-facts)
+
     # a view into storage the graph does not hold (the deepstack window of Qwen3-VL, engine #1467): the plan on the
     # host, the values on HRX0 when there is one
     add_executable(test-hrx-external-window-view test-hrx-external-window-view.cpp)

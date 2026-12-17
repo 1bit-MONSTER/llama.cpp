@@ -7101,6 +7101,281 @@ static SsmConvFixture build_ssm_conv(ggml_backend_t backend, const SsmConvCase &
     return f;
 }
 
+static void run_set_rows_4d_cpu_reference_case() {
+    ggml_backend_t cpu = init_cpu_backend();
+    ggml_backend_t hrx = ggml_backend_hrx_init(0);
+    REQUIRE(hrx != nullptr);
+    constexpr int64_t n_cols = 3;
+    constexpr int64_t kw     = 2;
+    constexpr int64_t chan   = 4;
+    constexpr int64_t k_pl   = 4;
+    constexpr int64_t row_size = n_cols * chan * sizeof(float);
+    struct fixture {
+        ggml_context *        ctx    = nullptr;
+        ggml_cgraph *         graph  = nullptr;
+        ggml_tensor *         conv_x = nullptr;
+        ggml_tensor *         state  = nullptr;
+        ggml_tensor *         out    = nullptr;
+        ggml_backend_buffer_t buffer = nullptr;
+    };
+    const auto build = [&](ggml_backend_t backend) {
+        fixture f{};
+        f.ctx = ggml_init({ 2 * 1024 * 1024, nullptr, true });
+        REQUIRE(f.ctx != nullptr);
+        f.conv_x = ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, n_cols + kw, chan, 1);
+        f.state  = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, n_cols * chan, k_pl);
+        // window w starts at column n-(Kw-1)+w = 1+w (n=kw); windows overlap one element at a time
+        ggml_tensor * windows = ggml_view_4d(f.ctx, f.conv_x, n_cols, kw, chan, 1, sizeof(float),
+                                             f.conv_x->nb[1], f.conv_x->nb[2],
+                                             ggml_row_size(GGML_TYPE_F32, 1));
+        ggml_tensor * slots = ggml_view_4d(f.ctx, f.state, n_cols, k_pl, chan, 1, row_size,
+                                           ggml_row_size(GGML_TYPE_F32, n_cols), row_size, 0);
+        ggml_tensor * order = ggml_new_tensor_1d(f.ctx, GGML_TYPE_I32, kw);
+        ggml_set_name(order, "order");
+        f.out = ggml_set_rows(f.ctx, slots, windows, order);
+        REQUIRE(f.out != nullptr);
+        f.graph = ggml_new_graph(f.ctx);
+        ggml_build_forward_expand(f.graph, f.out);
+        f.buffer = ggml_backend_alloc_ctx_tensors(f.ctx, backend);
+        REQUIRE(f.buffer != nullptr);
+        return f;
+    };
+    fixture c = build(cpu);
+    fixture h = build(hrx);
+    require_kernel_subsequence(scheduled_kernel_sequence(h.graph), { "loom_libs:ggml_set_rows_4d_f32" });
+    const std::vector<float> conv = make_pattern_f32(static_cast<size_t>((n_cols + kw) * chan), 53, 0.25f);
+    set_tensor_pair_bytes(cpu, c.conv_x, hrx, h.conv_x, conv.data(), conv.size() * sizeof(float));
+    const std::vector<float> state = make_pattern_f32(static_cast<size_t>(n_cols * chan * k_pl), 59, 0.125f);
+    set_tensor_pair_bytes(cpu, c.state, hrx, h.state, state.data(), state.size() * sizeof(float));
+    // slots indices are the reverse tail {K-1, ..., 0}; here {1, 0}
+    ggml_tensor * corder = ggml_get_tensor(c.ctx, "order");
+    ggml_tensor * horder = ggml_get_tensor(h.ctx, "order");
+    REQUIRE(corder != nullptr && horder != nullptr);
+    const std::vector<int32_t> order = { 1, 0 };
+    set_tensor_pair_bytes(cpu, corder, hrx, horder, order.data(), order.size() * sizeof(int32_t));
+    REQUIRE(ggml_backend_graph_compute(cpu, c.graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx, h.graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu);
+    ggml_backend_synchronize(hrx);
+    require_close(get_f32_tensor(hrx, h.state), get_f32_tensor(cpu, c.state), 1.0e-5f, 1.0e-5f);
+    for (auto * f : { &c, &h }) {
+        ggml_backend_buffer_free(f->buffer);
+        ggml_free(f->ctx);
+    }
+    ggml_backend_free(cpu);
+    ggml_backend_free(hrx);
+}
+
+static void run_cast_f32_i32_cpu_reference_case() {
+    ggml_backend_t cpu = init_cpu_backend();
+    ggml_backend_t hrx = ggml_backend_hrx_init(0);
+    REQUIRE(hrx != nullptr);
+    struct fixture {
+        ggml_context *        ctx    = nullptr;
+        ggml_cgraph *         graph  = nullptr;
+        ggml_tensor *         input  = nullptr;
+        ggml_tensor *         out    = nullptr;
+        ggml_backend_buffer_t buffer = nullptr;
+    };
+    const auto build = [&](ggml_backend_t backend) {
+        fixture f{};
+        f.ctx = ggml_init({ 2 * 1024 * 1024, nullptr, true });
+        REQUIRE(f.ctx != nullptr);
+        f.input = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 7);
+        f.out = ggml_cast(f.ctx, f.input, GGML_TYPE_I32);
+        REQUIRE(f.out != nullptr);
+        // ggml_cast sets src[1] to its own result tensor; without the output flag the importer counts that
+        // self-reference as a producer use and leaves the result transient, so the command program writes the
+        // arena instead of the graph output buffer.
+        ggml_set_output(f.out);
+        REQUIRE(f.out->type == GGML_TYPE_I32);
+        f.graph = ggml_new_graph(f.ctx);
+        ggml_build_forward_expand(f.graph, f.out);
+        f.buffer = ggml_backend_alloc_ctx_tensors(f.ctx, backend);
+        REQUIRE(f.buffer != nullptr);
+        return f;
+    };
+    fixture c = build(cpu);
+    fixture h = build(hrx);
+    require_kernel_subsequence(scheduled_kernel_sequence(h.graph), { "loom_libs:ggml_cast_f32_i32" });
+    const std::vector<float> values = { -3.75f, -1.0f, -0.5f, 0.0f, 0.5f, 2.9f, 7.0f };
+    set_tensor_pair_bytes(cpu, c.input, hrx, h.input, values.data(), values.size() * sizeof(float));
+    REQUIRE(ggml_backend_graph_compute(cpu, c.graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx, h.graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu);
+    ggml_backend_synchronize(hrx);
+    std::vector<int32_t> expected(values.size()), actual(values.size());
+    ggml_backend_tensor_get(c.out, expected.data(), 0, expected.size() * sizeof(int32_t));
+    ggml_backend_tensor_get(h.out, actual.data(), 0, actual.size() * sizeof(int32_t));
+    if (actual != expected) {
+        for (size_t i = 0; i < actual.size(); ++i) {
+            std::fprintf(stderr, "cast[%zu]: actual=%d expected=%d\n", i, actual[i], expected[i]);
+        }
+    }
+    REQUIRE(actual == expected);
+    for (auto * f : { &c, &h }) {
+        ggml_backend_buffer_free(f->buffer);
+        ggml_free(f->ctx);
+    }
+    ggml_backend_free(cpu);
+    ggml_backend_free(hrx);
+}
+
+static void run_arange_cpu_reference_case(float start, float stop, float step, int64_t expected_count,
+                                         const char * expected_kernel) {
+    ggml_backend_t cpu = init_cpu_backend();
+    ggml_backend_t hrx = ggml_backend_hrx_init(0);
+    REQUIRE(hrx != nullptr);
+    struct fixture {
+        ggml_context *        ctx    = nullptr;
+        ggml_cgraph *         graph  = nullptr;
+        ggml_tensor *         out    = nullptr;
+        ggml_backend_buffer_t buffer = nullptr;
+    };
+    const auto build = [&](ggml_backend_t backend) {
+        fixture f{};
+        f.ctx = ggml_init({ 1024 * 1024, nullptr, true });
+        REQUIRE(f.ctx != nullptr);
+        f.out = ggml_arange(f.ctx, start, stop, step);
+        REQUIRE(f.out != nullptr);
+        REQUIRE(ggml_nelements(f.out) == expected_count);
+        f.graph = ggml_new_graph(f.ctx);
+        ggml_build_forward_expand(f.graph, f.out);
+        f.buffer = ggml_backend_alloc_ctx_tensors(f.ctx, backend);
+        REQUIRE(f.buffer != nullptr);
+        return f;
+    };
+    fixture c = build(cpu);
+    fixture h = build(hrx);
+    require_kernel_subsequence(scheduled_kernel_sequence(h.graph), { expected_kernel });
+    REQUIRE(ggml_backend_graph_compute(cpu, c.graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx, h.graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu);
+    ggml_backend_synchronize(hrx);
+    require_close(get_f32_tensor(hrx, h.out), get_f32_tensor(cpu, c.out), 1.0e-6f, 1.0e-6f);
+    for (auto * f : { &c, &h }) {
+        ggml_backend_buffer_free(f->buffer);
+        ggml_free(f->ctx);
+    }
+    ggml_backend_free(cpu);
+    ggml_backend_free(hrx);
+}
+
+static void run_ssm_scan_cpu_reference_case(int64_t d_state,
+                                            int64_t head_dim,
+                                            int64_t n_head,
+                                            int64_t n_group,
+                                            int64_t n_tok,
+                                            int64_t n_seqs,
+                                            int64_t k_planes,
+                                            int64_t state_slots,
+                                            bool    xbc_graph,
+                                            bool    mamba1,
+                                            const char * expected_kernel) {
+    ggml_backend_t cpu = init_cpu_backend();
+    ggml_backend_t hrx = ggml_backend_hrx_init(0);
+    REQUIRE(hrx != nullptr);
+    struct fixture {
+        ggml_context *        ctx        = nullptr;
+        ggml_cgraph *         graph      = nullptr;
+        ggml_tensor *         xbc        = nullptr;
+        ggml_tensor *         x          = nullptr;
+        ggml_tensor *         B          = nullptr;
+        ggml_tensor *         C          = nullptr;
+        ggml_tensor *         state_root = nullptr;
+        ggml_tensor *         dt         = nullptr;
+        ggml_tensor *         A          = nullptr;
+        ggml_tensor *         ids        = nullptr;
+        ggml_tensor *         out        = nullptr;
+        ggml_backend_buffer_t buffer     = nullptr;
+    };
+    const auto build = [&](ggml_backend_t backend) {
+        fixture f{};
+        f.ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        REQUIRE(f.ctx != nullptr);
+        const int64_t d_inner = head_dim * n_head;
+        if (xbc_graph) {
+            const int64_t row = d_inner + 2 * n_group * d_state;
+            f.xbc = ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, row, n_tok, n_seqs);
+            f.x = ggml_view_4d(f.ctx, f.xbc, head_dim, n_head, n_tok, n_seqs, head_dim * sizeof(float),
+                               f.xbc->nb[1], f.xbc->nb[2], 0);
+            f.B = ggml_view_4d(f.ctx, f.xbc, d_state, n_group, n_tok, n_seqs, d_state * sizeof(float),
+                               f.xbc->nb[1], f.xbc->nb[2], static_cast<size_t>(d_inner) * sizeof(float));
+            f.C = ggml_view_4d(f.ctx, f.xbc, d_state, n_group, n_tok, n_seqs, d_state * sizeof(float),
+                               f.xbc->nb[1], f.xbc->nb[2],
+                               static_cast<size_t>(d_inner + n_group * d_state) * sizeof(float));
+        } else {
+            f.x = ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, head_dim, n_head, n_tok, n_seqs);
+            f.B = ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, d_state, n_group, n_tok, n_seqs);
+            f.C = ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, d_state, n_group, n_tok, n_seqs);
+        }
+        f.state_root = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, d_state * head_dim * n_head * state_slots);
+        ggml_tensor * s = ggml_view_4d(f.ctx, f.state_root, d_state, head_dim, n_head, state_slots,
+                                       d_state * sizeof(float), d_state * head_dim * sizeof(float),
+                                       d_state * head_dim * n_head * sizeof(float), 0);
+        f.dt  = ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, n_head, n_tok, n_seqs);
+        f.A   = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, mamba1 ? d_state : 1, n_head);
+        f.ids = ggml_new_tensor_1d(f.ctx, GGML_TYPE_I32, n_seqs);
+        f.out = ggml_ssm_scan(f.ctx, s, f.x, f.dt, f.A, f.B, f.C, f.ids, k_planes);
+        f.graph = ggml_new_graph(f.ctx);
+        ggml_build_forward_expand(f.graph, f.out);
+        f.buffer = ggml_backend_alloc_ctx_tensors(f.ctx, backend);
+        REQUIRE(f.buffer != nullptr);
+        return f;
+    };
+    fixture c = build(cpu);
+    fixture h = build(hrx);
+    require_kernel_subsequence(scheduled_kernel_sequence(h.graph), { expected_kernel });
+
+    const int64_t d_inner = head_dim * n_head;
+    const size_t xbc_elements =
+        xbc_graph ? static_cast<size_t>(d_inner + 2 * n_group * d_state) * n_tok * n_seqs
+                  : static_cast<size_t>(head_dim) * n_head * n_tok * n_seqs;
+    const std::vector<float> xbc = make_pattern_f32(xbc_elements, 41, 0.05f);
+    if (xbc_graph) {
+        set_tensor_pair_bytes(cpu, c.xbc, hrx, h.xbc, xbc.data(), xbc.size() * sizeof(float));
+    } else {
+        set_tensor_pair_bytes(cpu, c.x, hrx, h.x, xbc.data(), xbc.size() * sizeof(float));
+        const std::vector<float> bc =
+            make_pattern_f32(static_cast<size_t>(d_state) * n_group * n_tok * n_seqs, 43, 0.05f);
+        set_tensor_pair_bytes(cpu, c.B, hrx, h.B, bc.data(), bc.size() * sizeof(float));
+        set_tensor_pair_bytes(cpu, c.C, hrx, h.C, bc.data(), bc.size() * sizeof(float));
+    }
+    const std::vector<float> state =
+        make_pattern_f32(static_cast<size_t>(d_state) * head_dim * n_head * state_slots, 47, 0.02f);
+    set_tensor_pair_bytes(cpu, c.state_root, hrx, h.state_root, state.data(), state.size() * sizeof(float));
+    std::vector<float> dt(static_cast<size_t>(n_head) * n_tok * n_seqs);
+    for (size_t i = 0; i < dt.size(); ++i) {
+        dt[i] = -0.25f + 0.01f * static_cast<float>(i % 17);
+    }
+    set_tensor_pair_bytes(cpu, c.dt, hrx, h.dt, dt.data(), dt.size() * sizeof(float));
+    std::vector<float> A(static_cast<size_t>(mamba1 ? d_state : 1) * n_head);
+    for (size_t i = 0; i < A.size(); ++i) {
+        A[i] = -0.05f - 0.013f * static_cast<float>(i % 11);
+    }
+    set_tensor_pair_bytes(cpu, c.A, hrx, h.A, A.data(), A.size() * sizeof(float));
+    std::vector<int32_t> ids(static_cast<size_t>(n_seqs));
+    for (int64_t i = 0; i < n_seqs; ++i) {
+        ids[static_cast<size_t>(i)] = static_cast<int32_t>((i * 2 + 1) % state_slots);
+    }
+    set_tensor_pair_bytes(cpu, c.ids, hrx, h.ids, ids.data(), ids.size() * sizeof(int32_t));
+
+    REQUIRE(ggml_backend_graph_compute(cpu, c.graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx, h.graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu);
+    ggml_backend_synchronize(hrx);
+    const std::vector<float> expected = get_f32_tensor(cpu, c.out);
+    const std::vector<float> actual   = get_f32_tensor(hrx, h.out);
+    REQUIRE(expected.size() == actual.size());
+    require_close(actual, expected, 1.0e-4f, 1.0e-4f);
+    for (auto * f : { &c, &h }) {
+        ggml_backend_buffer_free(f->buffer);
+        ggml_free(f->ctx);
+    }
+    ggml_backend_free(cpu);
+    ggml_backend_free(hrx);
+}
+
 static void run_ssm_conv_cpu_reference_case(const SsmConvCase & c) {
     ggml_backend_t cpu = init_cpu_backend();
     ggml_backend_t hrx = ggml_backend_hrx_init(0);
@@ -7691,11 +7966,48 @@ static void run_q8_publication_every_reader_checks() {
     REQUIRE(!every_reader_is_qualified(false, true));
 }
 
+static void run_ssm_scan_schedule_checks() {
+    auto check = [](int64_t d_state, int64_t head_dim, int64_t n_head, int64_t n_group, int64_t n_tok,
+                    int64_t n_seqs, int64_t k_planes, bool mamba1, const char * expected) {
+        ggml_init_params params = {};
+        params.mem_size = 8 * 1024 * 1024;
+        params.no_alloc = true;
+        ggml_context * ctx = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        const int64_t d_inner = head_dim * n_head;
+        const int64_t row     = d_inner + 2 * n_group * d_state;
+        ggml_tensor * xbc = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, row, n_tok, n_seqs);
+        ggml_tensor * x = ggml_view_4d(ctx, xbc, head_dim, n_head, n_tok, n_seqs, head_dim * sizeof(float),
+                                       xbc->nb[1], xbc->nb[2], 0);
+        ggml_tensor * B = ggml_view_4d(ctx, xbc, d_state, n_group, n_tok, n_seqs, d_state * sizeof(float),
+                                       xbc->nb[1], xbc->nb[2], static_cast<size_t>(d_inner) * sizeof(float));
+        ggml_tensor * C = ggml_view_4d(ctx, xbc, d_state, n_group, n_tok, n_seqs, d_state * sizeof(float),
+                                       xbc->nb[1], xbc->nb[2],
+                                       static_cast<size_t>(d_inner + n_group * d_state) * sizeof(float));
+        ggml_tensor * s_all = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_state * head_dim * n_head * 2);
+        ggml_tensor * s = ggml_view_4d(ctx, s_all, d_state, head_dim, n_head, 2, d_state * sizeof(float),
+                                       d_state * head_dim * sizeof(float),
+                                       d_state * head_dim * n_head * sizeof(float), 0);
+        ggml_tensor * dt  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_head, n_tok, n_seqs);
+        ggml_tensor * A   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, mamba1 ? d_state : 1, n_head);
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_tensor * out = ggml_ssm_scan(ctx, s, x, dt, A, B, C, ids, k_planes);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        require_kernel_subsequence(scheduled_kernel_sequence(graph), { expected });
+        ggml_free(ctx);
+    };
+    check(128, 64, 64, 8, 2, 1, 4, false, "loom_libs:llm_ssm_scan_f32");   // Nemotron-3.5-Lightning MTP node_40
+    check(128, 64, 64, 8, 32, 1, 1, false, "loom_libs:llm_ssm_scan_f32"); // Nemotron-3.5-Lightning prefill
+    check(32, 4, 2, 1, 4, 1, 1, true, "loom_libs:llm_ssm_scan_mamba1_f32");
+}
+
 // One entry per case: the runner gives every case its own process, so one failure no longer hides the
 // rest of the run and a run reports real per-case totals (engine #444).
 static void add_cases(test_runner::Suite & suite) {
     // These two need no HRX device: they check the support predicate and the alternate-value lookup.
     suite.host_case("rmsnorm_support", run_rmsnorm_support_checks);
+    suite.host_case("ssm_scan.schedule", run_ssm_scan_schedule_checks);
     suite.host_case("q8_publication_every_reader", run_q8_publication_every_reader_checks);
     suite.host_case("alternate_value_alias_lookup", run_alternate_value_alias_lookup_checks);
     suite.host_case("tied_lm_head_262147_claim", run_tied_lm_head_claim_checks);
@@ -7749,6 +8061,32 @@ static void add_cases(test_runner::Suite & suite) {
         [] { run_flash_attention_q8_consumer_cpu_reference_case(128); });
     add(suite, "add_f32_cpu_reference",
         [=] { run_add_f32_cpu_reference_case(); });
+    add(suite, "cast_f32_i32.cpu_reference", [=] { run_cast_f32_i32_cpu_reference_case(); });
+    add(suite, "set_rows_4d_f32.cpu_reference", [=] { run_set_rows_4d_cpu_reference_case(); });
+    add(suite, "arange.small.cpu_reference", [=] {
+        run_arange_cpu_reference_case(0.0f, 4.0f, 1.0f, 4, "loom_libs:ggml_arange_f32");
+    });
+    add(suite, "arange.frac.cpu_reference", [=] {
+        run_arange_cpu_reference_case(-2.0f, 2.0f, 0.5f, 8, "loom_libs:ggml_arange_f32");
+    });
+    add(suite, "ssm_scan.mamba2.small_k1.cpu_reference", [=] {
+        run_ssm_scan_cpu_reference_case(32, 8, 4, 2, 5, 2, 1, 4, true, false, "loom_libs:llm_ssm_scan_f32");
+    });
+    add(suite, "ssm_scan.mamba2.rollback.k4.cpu_reference", [=] {
+        run_ssm_scan_cpu_reference_case(32, 8, 4, 2, 2, 1, 4, 3, true, false, "loom_libs:llm_ssm_scan_f32");
+    });
+    add(suite, "ssm_scan.mamba2.rollback.overflow.cpu_reference", [=] {
+        run_ssm_scan_cpu_reference_case(64, 16, 8, 2, 6, 2, 3, 4, false, false, "loom_libs:llm_ssm_scan_f32");
+    });
+    add(suite, "ssm_scan.nemotron_lightning.mtp.k4.cpu_reference", [=] {
+        run_ssm_scan_cpu_reference_case(128, 64, 64, 8, 2, 1, 4, 2, true, false, "loom_libs:llm_ssm_scan_f32");
+    });
+    add(suite, "ssm_scan.nemotron_lightning.prefill.k1.cpu_reference", [=] {
+        run_ssm_scan_cpu_reference_case(128, 64, 64, 8, 8, 1, 1, 2, true, false, "loom_libs:llm_ssm_scan_f32");
+    });
+    add(suite, "ssm_scan.mamba1.k1.cpu_reference", [=] {
+        run_ssm_scan_cpu_reference_case(32, 4, 2, 1, 4, 1, 1, 2, true, true, "loom_libs:llm_ssm_scan_mamba1_f32");
+    });
     // GDN: the chunked delta-rule scan and the depthwise conv state store at the hybrid shapes (head_dim 128, 24 value
     // heads against 8 q/k heads, conv kernel 4, the 2304-channel post/FFN conv).
     for (const GdnCase & gdn_case : { GdnCase{ 16, 128, 24, 8 }, GdnCase{ 64, 128, 24, 8 }, GdnCase{ 256, 128, 24, 8 },
