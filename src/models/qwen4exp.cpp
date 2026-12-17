@@ -1546,7 +1546,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
 
-    build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
+    if (cparams.n_rs_seq == 0) {
+        build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
+    } else {
+        // [1bit] snapshot rollback without rs_replay (see llama_rs_replay_supported): one copy per rollback slot, as
+        // before v1.1.1, for the delta-net row and the PLE row alike; the rows have n_rs_seq + 1 planes
+        build_conv_state_snapshots(inp, conv_states_all, conv_input, state_cols, channels);
+    }
 
     return conv_input;
 }

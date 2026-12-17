@@ -89,6 +89,15 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        s,
             int                  il);
 
+    // [1bit] snapshot rollback without rs_replay: the last n_cols columns of conv_input [n_cols + n_seq_tokens, channels,
+    // n_seqs] go to the n_rs_seq + 1 rollback slots of conv_states_all, slot s ending s tokens earlier
+    void build_conv_state_snapshots(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        conv_states_all,
+            ggml_tensor *        conv_input,
+            int64_t              n_cols,
+            int64_t              channels);
+
     // [1bit] snapshot rollback without rs_replay: the gdn op writes n_rs_seq + 1 state slots (ggml-hrx, see
     // llama_rs_replay_supported in llama-context.cpp)
     ggml_tensor * build_recurrent_attn_snapshots(
