@@ -13,9 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// GGML_OP_SSM_SCAN on F32 (ops/ssm_scan_f32.loom). Two in-tree Loom kernels:
-//   llm.ssm_scan.f32          Mamba-2 scalar-A form, K >= 1 (the rollback snapshots a draft-mtp context asks for)
-//   llm.ssm_scan.mamba1.f32   Mamba-1 element-wise-A form, K == 1
+// GGML_OP_SSM_SCAN on F32 (ops/ssm_scan_f32.loom). One registration, llm.ssm_scan.f32 (priority 50,
+// below the HIP add-on's K=1 hip.ssm_scan_f32 at 100), selects one of two in-tree Loom kernels by A's width:
+//   llm_ssm_scan_f32          Mamba-2 scalar-A form, K >= 1 (the rollback snapshots a draft-mtp context asks for)
+//   llm_ssm_scan_mamba1_f32   Mamba-1 element-wise-A form, K == 1 (d_state multiple of 32)
 // One workgroup per (head, sequence); local admission is ssm_scan_facts_supported() shared with
 // device_supports_op, so a shape these kernels cannot execute stays on the CPU.
 

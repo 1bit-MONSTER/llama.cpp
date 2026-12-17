@@ -7174,7 +7174,21 @@ static const char * expected_ssm_scan_route(int64_t k_planes, bool mamba1) {
     }
 #if defined(GGML_HRX_HIP_ADDON)
     const char * disabled = std::getenv("GGML_HRX_DISABLE_DISPATCH");
-    if (disabled == nullptr || std::strstr(disabled, "hip.") == nullptr) {
+    bool hip_route_disabled = false;
+    if (disabled != nullptr) {
+        std::string list = disabled;
+        size_t start = 0;
+        while (start <= list.size()) {
+            size_t end = list.find(',', start);
+            if (end == std::string::npos) end = list.size();
+            const std::string pattern = list.substr(start, end - start);
+            if (!pattern.empty() && std::string("hip.ssm_scan_f32").find(pattern) != std::string::npos) {
+                hip_route_disabled = true;
+            }
+            start = end + 1;
+        }
+    }
+    if (!hip_route_disabled) {
         return "hip:hip_ssm_scan_f32";
     }
 #endif
