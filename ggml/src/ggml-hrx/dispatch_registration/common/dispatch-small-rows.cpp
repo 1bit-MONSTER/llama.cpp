@@ -40,6 +40,7 @@ static constexpr KernelCatalogRef kNormRowsKernel     = GGML_HRX_KERNEL_REF("loo
 static constexpr KernelCatalogRef kBinaryStridedKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_binary_strided_f32");
 static constexpr KernelCatalogRef kClampKernel         = GGML_HRX_KERNEL_REF("loom_libs", "ggml_clamp_f32");
 static constexpr KernelCatalogRef kFillF32Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_fill_f32");
+static constexpr KernelCatalogRef kDsv4HcPostF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_dsv4_hc_post_f32");
 static constexpr KernelCatalogRef kFillF16Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_fill_f16");
 static constexpr KernelCatalogRef kClampInplaceKernel  = GGML_HRX_KERNEL_REF("loom_libs", "ggml_clamp_inplace_f32");
 static constexpr KernelCatalogRef kCopyF32F16Kernel    = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_f32_f16");
@@ -462,6 +463,56 @@ static bool match_fill(const DispatchMatchContext & context, DispatchMatch & mat
     return true;
 }
 
+// DeepSeek-V4 fused HC post (GGML_OP_DSV4_HC_POST): out[i0,dst,tok] = x[i0,tok]*post[dst,tok] +
+// sum_src residual[i0,src,tok]*comb[dst,src,tok]. One binary op's worth of algebra per output element was ~70 glue
+// dispatches per layer when decomposed; one kernel per call replaces them. The comb-null (identity) form stays off.
+static bool match_dsv4_hc_post(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_DSV4_HC_POST || node->inputs.size() != 4) {
+        return false;
+    }
+    const Value * x        = context.graph.values().find(node->inputs[0]);
+    const Value * residual = context.graph.values().find(node->inputs[1]);
+    const Value * post     = context.graph.values().find(node->inputs[2]);
+    const Value * comb     = context.graph.values().find(node->inputs[3]);
+    const Value * output   = context.graph.values().find(node->output);
+    if (x == nullptr || residual == nullptr || post == nullptr || comb == nullptr || output == nullptr) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+        comb->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 || output->alias_source.value >= 0 ||
+        !x->contiguous || !residual->contiguous || !post->contiguous || !comb->contiguous || !output->contiguous) {
+        return false;
+    }
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    const int64_t n_hc     = residual->ne[1];
+    if (n_embd < 1 || n_hc < 1 || n_hc > 16 || n_tokens < 1 || residual->ne[0] != n_embd ||
+        residual->ne[2] != n_tokens || post->ne[0] != n_hc || post->ne[1] != n_tokens || comb->ne[0] != n_hc ||
+        comb->ne[1] != n_hc || comb->ne[2] != n_tokens || output->ne[0] != n_embd || output->ne[1] != n_hc ||
+        output->ne[2] != n_tokens) {
+        return false;
+    }
+    const int64_t count = output->element_count;
+    if (count < 1 || count > 536870911 || x->element_count != n_embd * n_tokens ||
+        post->element_count != n_hc * n_tokens || comb->element_count != n_hc * n_hc * n_tokens) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kDsv4HcPostF32Kernel);
+    dispatch.kernel.integer_parameters.emplace("element_count", count);
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_post.n_embd", std::to_string(n_embd));
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_post.n_hc", std::to_string(n_hc));
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_post.n_tokens", std::to_string(n_tokens));
+    dispatch.bindings.push_back({ x->id, 0, x->byte_count });
+    dispatch.bindings.push_back({ residual->id, 0, residual->byte_count });
+    dispatch.bindings.push_back({ post->id, 0, post->byte_count });
+    dispatch.bindings.push_back({ comb->id, 0, comb->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    finish(context, match, std::move(dispatch));
+    return true;
+}
+
 // CLAMP of a packed F32 tensor on its own (fused router clamps match first, at their own priority)
 static bool match_clamp(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
@@ -879,6 +930,8 @@ void register_small_rows_dispatches(DispatchRegistryBuilder & registry) {
                    match_clamp });
     registry.add({ "common.fill_f32", GGML_OP_FILL, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
                    match_fill });
+    registry.add({ "common.dsv4_hc_post_f32", GGML_OP_DSV4_HC_POST, DispatchMatchKind::SingleOp, 0,
+                   DispatchSource::Common, match_dsv4_hc_post });
     registry.add({ "common.norm_rows_f32", GGML_OP_NORM, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
                    match_norm_rows });
     registry.add({ "common.sum_rows_f32", GGML_OP_SUM_ROWS, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,

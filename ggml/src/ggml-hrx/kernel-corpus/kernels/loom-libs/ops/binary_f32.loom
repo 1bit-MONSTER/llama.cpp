@@ -332,3 +332,85 @@ kernel.def target(@ggml_binary_f32_gfx11_wave64) export("ggml_add_f16") @ggml_ad
   }
   kernel.return
 }
+
+config.decl @ggml.dsv4_hc_post.n_embd : %value: index where [range(%value, 1, 131072)]
+config.decl @ggml.dsv4_hc_post.n_hc : %value: index where [range(%value, 1, 16)]
+config.decl @ggml.dsv4_hc_post.n_tokens : %value: index where [range(%value, 1, 65536)]
+
+// DeepSeek-V4 fused HC post (GGML_OP_DSV4_HC_POST, ggml-cpu/ops.cpp ggml_compute_forward_dsv4_hc_post_f32):
+//   out[i0, dst, it] = x[i0, it] * post[dst, it] + sum_src residual[i0, src, it] * comb[dst, src, it]
+// (comb present; the identity/comb-null form stays on the CPU path).
+kernel.def target(@ggml_binary_f32_gfx11_wave64) export("ggml_dsv4_hc_post_f32") @ggml_dsv4_hc_post_f32(%element_count: index) {
+  %one = index.constant 1 : index
+  %twofiftysix = index.constant 256 : index
+  %rounding = index.constant 255 : index
+  %rounded = index.add %element_count, %rounding : index
+  %workgroup_count = index.div %rounded, %twofiftysix : index
+  kernel.launch.config workgroups(%workgroup_count, %one, %one) workgroup_size(%twofiftysix, %one, %one) : index
+} launch(%element_count: index, %x: buffer, %residual: buffer, %post: buffer, %comb: buffer, %output: buffer) {
+  %count = index.assume %element_count [range(%element_count, 1, 536870912)] : index
+  %n_embd = config.get @ggml.dsv4_hc_post.n_embd : index
+  %n_hc = config.get @ggml.dsv4_hc_post.n_hc : index
+  %n_tokens = config.get @ggml.dsv4_hc_post.n_tokens : index
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c1 = index.constant 1 : index
+  %zero = scalar.constant 0.0 : f32
+  %zero_offset = index.constant 0 : offset
+  %workgroup = kernel.workgroup.id<x> : index
+  %workitem = kernel.workitem.id<x> : index
+  %twofiftysix = index.constant 256 : index
+  %workgroup_base = index.mul %workgroup, %twofiftysix : index
+  %linear0 = index.add %workgroup_base, %workitem : index
+  %linear = index.assume %linear0 [range(%linear0, 0, 536871167)] : index
+  %in_bounds = index.cmp ult, %linear, %count : index
+  %x_count0 = index.mul %n_embd, %n_tokens : index
+  %x_count = index.assume %x_count0 [range(%x_count0, 1, 536870912)] : index
+  %post_count0 = index.mul %n_hc, %n_tokens : index
+  %post_count = index.assume %post_count0 [range(%post_count0, 1, 536870912)] : index
+  %comb_count0 = index.mul %n_hc, %post_count : index
+  %comb_count = index.assume %comb_count0 [range(%comb_count0, 1, 2147483647)] : index
+  %x_view = buffer.view %x[%zero_offset] : buffer -> view<[%x_count]xf32>
+  %post_view = buffer.view %post[%zero_offset] : buffer -> view<[%post_count]xf32>
+  %res_view = buffer.view %residual[%zero_offset] : buffer -> view<[%count]xf32>
+  %comb_view = buffer.view %comb[%zero_offset] : buffer -> view<[%comb_count]xf32>
+  %out_view = buffer.view %output[%zero_offset] : buffer -> view<[%count]xf32>
+  scf.if %in_bounds {
+    %bounded = index.assume %linear [lt(%linear, %count)] : index
+    %i0 = index.rem %bounded, %n_embd : index
+    %q1 = index.div %bounded, %n_embd : index
+    %idst = index.rem %q1, %n_hc : index
+    %it = index.div %q1, %n_hc : index
+    %x_idx0 = index.mul %it, %n_embd : index
+    %x_idx1 = index.add %x_idx0, %i0 : index
+    %x_idx = index.assume %x_idx1 [lt(%x_idx1, %x_count)] : index
+    %p_idx0 = index.mul %it, %n_hc : index
+    %p_idx1 = index.add %p_idx0, %idst : index
+    %p_idx = index.assume %p_idx1 [lt(%p_idx1, %post_count)] : index
+    %xv = view.load %x_view[%x_idx] : view<[%x_count]xf32> -> f32
+    %pv = view.load %post_view[%p_idx] : view<[%post_count]xf32> -> f32
+    %base = scalar.mulf %xv, %pv : f32
+    %res_count = index.constant 4 : index
+    %acc0 = scf.for %isrc = [%c0 to %n_hc step %c1](%acc = %base : f32) -> (f32) {
+      %r_off0 = index.mul %isrc, %n_embd : index
+      %r_idx0 = index.add %r_off0, %i0 : index
+      %r_off1 = index.mul %it, %n_embd : index
+      %r_off2 = index.mul %r_off1, %n_hc : index
+      %r_idx1 = index.add %r_idx0, %r_off2 : index
+      %r_idx = index.assume %r_idx1 [lt(%r_idx1, %count)] : index
+      %rv = view.load %res_view[%r_idx] : view<[%count]xf32> -> f32
+      %c_off0 = index.mul %isrc, %n_hc : index
+      %c_idx0 = index.add %c_off0, %idst : index
+      %c_off1 = index.mul %it, %n_hc : index
+      %c_off2 = index.mul %c_off1, %n_hc : index
+      %c_idx1 = index.add %c_idx0, %c_off2 : index
+      %c_idx = index.assume %c_idx1 [lt(%c_idx1, %comb_count)] : index
+      %cv = view.load %comb_view[%c_idx] : view<[%comb_count]xf32> -> f32
+      %term = scalar.mulf %rv, %cv : f32
+      %accn = scalar.addf %acc, %term : f32
+      scf.yield %accn : f32
+    }
+    view.store %acc0, %out_view[%bounded] : f32, view<[%count]xf32>
+  }
+  kernel.return
+}

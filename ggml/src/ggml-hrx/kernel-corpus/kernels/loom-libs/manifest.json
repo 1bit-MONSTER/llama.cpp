@@ -15853,6 +15853,51 @@
     "library_sources": []
    },
    "compile_dependencies": []
+  },
+  {
+   "name": "ggml_dsv4_hc_post_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_dsv4_hc_post_f32",
+   "source": "ops/binary_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "x",
+    "residual",
+    "post",
+    "comb",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read",
+    "read",
+    "write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/binary_f32.loom"
+    ],
+    "library_sources": [
+     "motifs/elementwise/binary_apply.loom"
+    ]
+   },
+   "compile_dependencies": [
+    "motifs/elementwise/binary_apply.loom"
+   ]
   }
  ],
  "link_modules": [
