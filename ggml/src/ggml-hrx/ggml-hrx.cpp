@@ -1,4 +1,5 @@
 #include "dispatch_registration/common/dispatch-get-rows-support.h"
+#include "dispatch_registration/dispatch-registry.h"
 #include "dispatch_registration/llm/ssm-scan-support.h"
 #include "dispatch_registration/common/dispatch-small-rows.h"
 #include "dispatch_registration/common/moe-placement-guard.h"
@@ -1883,6 +1884,15 @@ static bool supported_unary_f32_tensor(const ggml_tensor * op) {
 // function cannot see it; claim the node here from the ggml tensor chain (device_supports_op), and let
 // the real matcher execute it in the full graph. Every other F32->I32 cast stays on the CPU.
 static bool conv_slot_order_cast_supported(const ggml_tensor * op) {
+    // A supports_op claim for a node that one registration executes must decline when that registration is
+    // disabled, or the node stays on HRX with no dispatch ("unsupported HRX node", engine #2146/#2639). The
+    // cast depends on the arange and scale_bias matchers staying on HRX too: if either falls back to the CPU,
+    // the producer chain is outside the HRX graph and the cast matcher declines.
+    if (ggml::hrx::dispatch_name_disabled("common.cast_f32_i32") ||
+        ggml::hrx::dispatch_name_disabled("common.arange_f32") ||
+        ggml::hrx::dispatch_name_disabled("common.scale_f32")) {
+        return false;
+    }
     if (op == nullptr || op->op != GGML_OP_CPY || op->type != GGML_TYPE_I32 || !ggml_is_contiguous(op) ||
         op->ne[1] != 1 || op->ne[2] != 1 || op->ne[3] != 1 || op->src[0] == nullptr) {
         return false;
