@@ -102,7 +102,7 @@ kernel.def target(@ggml_copy_f16_k16_major_target) export("ggml_copy_f16_k16_maj
   kernel.return
 }
 
-config.decl @ggml.copy_transpose_f16.row_count : %value: index where [range(%value, 32, 32768), multiple_of(%value, 32)]
+config.decl @ggml.copy_transpose_f16.row_count : %value: index where [range(%value, 32, 262144), multiple_of(%value, 32)]
 config.decl @ggml.copy_transpose_f16.column_count : %value: index where [range(%value, 32, 32768), multiple_of(%value, 32)]
 // Elements between the starts of two output rows; 0 means row_count (packed). A caller that reads the output column by
 // column chooses a pitch whose byte size is not a multiple of the page size, so the rows do not share cache sets

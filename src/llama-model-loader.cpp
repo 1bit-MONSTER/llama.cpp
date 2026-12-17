@@ -1482,6 +1482,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
+        // [1bit] qwen4exp's PLE conv kernel stays on the host: the fork builds that conv from shifted copies and slices the
+        // kernel there (CONT of a view), which a device backend has no kernel for. Before v1.1.1 the SSM_CONV probe put it
+        // on the CPU; the CPU now declines that probe for a non-F32 kernel, so the placement is stated here.
+        if (!buft && tn.tensor == LLM_TENSOR_PLE_CONV1D) {
+            buft = ggml_backend_cpu_buffer_type();
+        }
+
         if (!buft) {
             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
             if (!buft) {

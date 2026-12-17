@@ -171,6 +171,21 @@ static bool llama_rs_replay_supported(const llama_model & model, uint32_t n_rs_s
     return supported;
 }
 
+// [1bit] archs whose builders still have the snapshot rollback form (delta-net-base build_conv_state_snapshots and
+// build_recurrent_attn_snapshots): they use it where a device declines the replay form.
+// KDA archs (KIMI_K3, KIMI_K31, GLM5_NEXT, BAILINGMOE3, RAON1_MINI) have no snapshot form and keep replay: on HRX their 10-source GDN nodes run on the CPU.
+static bool llama_arch_has_rs_snapshots(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_CLOVER_MOE:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
@@ -265,10 +280,10 @@ llama_context::llama_context(
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
 
-    // [1bit] qwen35/qwen35moe keep the snapshot rollback (n_rs_seq + 1 state planes, the 6-source gdn op with K slots,
-    // as before v1.1.1) when a device of their recurrent layers does not run the replay form (ggml-hrx), instead of
-    // leaving every gdn op of the context to the CPU
-    if (cparams.rs_replay && (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) &&
+    // [1bit] keep the snapshot rollback (n_rs_seq + 1 state planes, the 6-source gdn op with K slots, as before v1.1.1)
+    // when a device of the recurrent layers does not run the replay form (ggml-hrx), instead of leaving every gdn op of
+    // the context to the CPU
+    if (cparams.rs_replay && llama_arch_has_rs_snapshots(model.arch) &&
             !llama_rs_replay_supported(model, cparams.n_rs_seq)) {
         cparams.rs_replay = false;
         LLAMA_LOG_INFO("%s: rs_replay off, recurrent rollback keeps %u state snapshots per sequence\n", __func__, cparams.n_rs_seq);
