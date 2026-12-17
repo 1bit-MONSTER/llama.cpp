@@ -183,11 +183,14 @@ bool match_ssm_scan(const DispatchMatchContext & context, DispatchMatch & dispat
 }  // namespace
 
 void register_llm_ssm_scan_dispatch(DispatchRegistryBuilder & registry) {
+    // Priority 50: below the HIP add-on's hip.ssm_scan_f32 (100), so an add-on build keeps its
+    // K=1 route for models that serve today; the Loom kernels take the K>1 rollback form the add-on
+    // declines and every K=1 shape when the add-on is disabled or absent.
     registry.add({
         "llm.ssm_scan.f32",
         GGML_OP_SSM_SCAN,
         DispatchMatchKind::SingleOp,
-        150,
+        50,
         DispatchSource::Llm,
         match_ssm_scan,
     });

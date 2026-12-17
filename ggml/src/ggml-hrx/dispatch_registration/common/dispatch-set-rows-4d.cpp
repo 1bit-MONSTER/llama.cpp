@@ -66,7 +66,10 @@ bool match_set_rows_4d_i32(const DispatchMatchContext & context, DispatchMatch &
     if (rows == nullptr || indices == nullptr || cache == nullptr || output == nullptr ||
         rows->type != GGML_TYPE_F32 || cache->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 ||
         indices->type != GGML_TYPE_I32 || rows->nb[0] != sizeof(float) || cache->nb[0] != sizeof(float) ||
-        output->nb[0] != sizeof(float) || !indices->contiguous || indices->ne[1] != 1 || indices->ne[2] != 1 ||
+        // The conv state store's overlapping windows step one element along dim 1; ordinary 2-D/4-D row
+        // writes have nb[1] >= row bytes. This is the only form this matcher claims.
+        rows->nb[1] != sizeof(float) || output->nb[0] != sizeof(float) || !indices->contiguous ||
+        indices->ne[1] != 1 || indices->ne[2] != 1 ||
         indices->ne[3] != 1 || !same_shape(*cache, *output) ||
         !context.graph.values().same_storage(cache->id, output->id) || rows->storage == cache->storage) {
         return false;

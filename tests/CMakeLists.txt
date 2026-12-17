@@ -995,6 +995,9 @@ if (TARGET ggml-hrx AND NOT GGML_BACKEND_DL)
     add_executable(test-hrx-ops test-hrx-ops.cpp)
     target_link_libraries(test-hrx-ops PRIVATE ggml-hrx ggml hrx::hrx loomc::loomc)
     target_include_directories(test-hrx-ops PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
+    if (GGML_HRX_HIP_ADDON_DIR)
+        target_compile_definitions(test-hrx-ops PRIVATE GGML_HRX_HIP_ADDON)
+    endif()
     add_test(NAME test-hrx-ops COMMAND test-hrx-ops)
     # engine#2393 / #355: the same suite with every add-on registration disabled, so the LOOM path is exercised at
     # all -- until now no row ran it, and the add-on's own kernels hid whatever the loom path does. Measured at

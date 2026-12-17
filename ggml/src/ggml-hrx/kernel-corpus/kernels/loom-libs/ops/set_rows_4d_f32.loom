@@ -18,7 +18,9 @@
 // arbitrary element strides, indices [nr] i32, cache [nc, ne1, ne2, ne3] f32 at arbitrary element
 // strides; for every (i0, w, i2, i3), cache[i0, indices[w], i2, i3] = rows[i0, w, i2, i3].
 // The row dimension is the one the CPU ggml_compute_forward_set_rows indexes; the 2-D matcher
-// (dispatch-rope-set-rows.cpp) only takes I64 indices and 2-D caches.
+// (dispatch-rope-set-rows.cpp) only takes I64 indices and 2-D caches. An index outside [0, ne1)
+// skips the store instead of writing out of bounds; the CPU op asserts and valid graph data never
+// takes that branch.
 
 amdgpu.target<gfx11-generic> @ggml_set_rows_4d_f32_gfx11_wave32 {subgroup_size = 32}
 

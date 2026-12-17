@@ -26,8 +26,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <iomanip>
-#include <sstream>
 #include <utility>
 
 namespace ggml::hrx {
@@ -36,20 +34,17 @@ namespace {
 
 static constexpr KernelCatalogRef kArangeF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_arange_f32");
 
-std::string config_value(float value) {
-    std::ostringstream out;
-    out << std::setprecision(9) << value;
-    return out.str();
-}
-
 bool match_arange_f32(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_ARANGE || !node->inputs.empty()) {
         return false;
     }
     const ArangeParams * params = op_params_as<ArangeParams>(node->params);
-    if (params == nullptr || !std::isfinite(params->start) || !std::isfinite(params->stop) ||
-        !std::isfinite(params->step) || params->step <= 0.0f || !(params->stop > params->start)) {
+    // Only the conv-snapshot slot row this PR needs: ggml_arange(0, K, 1). Other ARANGE sites (glm5-next's
+    // runtime n_kv start, TTS generators) stay on the CPU; a compile-config start/step would JIT and miss the
+    // plan cache per value.
+    if (params == nullptr || params->start != 0.0f || params->step != 1.0f || !std::isfinite(params->stop) ||
+        !(params->stop > 0.0f)) {
         return false;
     }
     const Value * output = context.graph.values().find(node->output);
@@ -70,9 +65,8 @@ bool match_arange_f32(const DispatchMatchContext & context, DispatchMatch & disp
 
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(kArangeF32Kernel);
+    dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
     dispatch.kernel.integer_parameters.emplace("element_count", output->ne[0]);
-    dispatch.kernel.compile_parameters.emplace("ggml.arange_f32.start", config_value(params->start));
-    dispatch.kernel.compile_parameters.emplace("ggml.arange_f32.step", config_value(params->step));
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });
     dispatch_match.covered_nodes.push_back(context.root_index);
     dispatch_match.dispatches.push_back(std::move(dispatch));

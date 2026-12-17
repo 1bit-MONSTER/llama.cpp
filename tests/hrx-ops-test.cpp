@@ -6422,6 +6422,21 @@ static void run_set_rows_4d_cpu_reference_case() {
     ggml_backend_free(hrx);
 }
 
+static const char * expected_ssm_scan_route(int64_t k_planes, bool mamba1) {
+    // The add-on (priority 100) keeps its K=1 route where it matches; the Loom matcher (priority 50) takes
+    // K>1 and every K=1 shape when the add-on is disabled or absent.
+    if (k_planes > 1) {
+        return "loom_libs:llm_ssm_scan_f32";
+    }
+#if defined(GGML_HRX_HIP_ADDON)
+    const char * disabled = std::getenv("GGML_HRX_DISABLE_DISPATCH");
+    if (disabled == nullptr || std::strstr(disabled, "hip.") == nullptr) {
+        return "hip:hip_ssm_scan_f32";
+    }
+#endif
+    return mamba1 ? "loom_libs:llm_ssm_scan_mamba1_f32" : "loom_libs:llm_ssm_scan_f32";
+}
+
 static void run_cast_f32_i32_cpu_reference_case() {
     ggml_backend_t cpu = init_cpu_backend();
     ggml_backend_t hrx = ggml_backend_hrx_init(0);
@@ -6429,7 +6444,6 @@ static void run_cast_f32_i32_cpu_reference_case() {
     struct fixture {
         ggml_context *        ctx    = nullptr;
         ggml_cgraph *         graph  = nullptr;
-        ggml_tensor *         input  = nullptr;
         ggml_tensor *         out    = nullptr;
         ggml_backend_buffer_t buffer = nullptr;
     };
@@ -6437,8 +6451,10 @@ static void run_cast_f32_i32_cpu_reference_case() {
         fixture f{};
         f.ctx = ggml_init({ 2 * 1024 * 1024, nullptr, true });
         REQUIRE(f.ctx != nullptr);
-        f.input = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 7);
-        f.out = ggml_cast(f.ctx, f.input, GGML_TYPE_I32);
+        // The conv-state slot-order chain the cast matcher admits: arange(0,4,1) -> scale_bias(-1,3) -> cast(I32).
+        ggml_tensor * arange = ggml_arange(f.ctx, 0.0f, 4.0f, 1.0f);
+        ggml_tensor * scaled = ggml_scale_bias(f.ctx, arange, -1.0f, 3.0f);
+        f.out = ggml_cast(f.ctx, scaled, GGML_TYPE_I32);
         REQUIRE(f.out != nullptr);
         // ggml_cast sets src[1] to its own result tensor; without the output flag the importer counts that
         // self-reference as a producer use and leaves the result transient, so the command program writes the
@@ -6453,17 +6469,17 @@ static void run_cast_f32_i32_cpu_reference_case() {
     };
     fixture c = build(cpu);
     fixture h = build(hrx);
-    require_kernel_subsequence(scheduled_kernel_sequence(h.graph), { "loom_libs:ggml_cast_f32_i32" });
-    const std::vector<float> values = { -3.75f, -1.0f, -0.5f, 0.0f, 0.5f, 2.9f, 7.0f };
-    set_tensor_pair_bytes(cpu, c.input, hrx, h.input, values.data(), values.size() * sizeof(float));
+    require_kernel_subsequence(scheduled_kernel_sequence(h.graph),
+                               { "loom_libs:ggml_arange_f32", "loom_libs:ggml_cast_f32_i32" });
     REQUIRE(ggml_backend_graph_compute(cpu, c.graph) == GGML_STATUS_SUCCESS);
     REQUIRE(ggml_backend_graph_compute(hrx, h.graph) == GGML_STATUS_SUCCESS);
     ggml_backend_synchronize(cpu);
     ggml_backend_synchronize(hrx);
-    std::vector<int32_t> expected(values.size()), actual(values.size());
+    std::vector<int32_t> expected(4), actual(4);
     ggml_backend_tensor_get(c.out, expected.data(), 0, expected.size() * sizeof(int32_t));
     ggml_backend_tensor_get(h.out, actual.data(), 0, actual.size() * sizeof(int32_t));
     REQUIRE(actual == expected);
+    REQUIRE(expected[0] == 3 && expected[1] == 2 && expected[2] == 1 && expected[3] == 0);
     for (auto * f : { &c, &h }) {
         ggml_backend_buffer_free(f->buffer);
         ggml_free(f->ctx);
@@ -6522,7 +6538,8 @@ static void run_ssm_scan_cpu_reference_case(int64_t d_state,
                                             int64_t state_slots,
                                             bool    xbc_graph,
                                             bool    mamba1,
-                                            const char * expected_kernel) {
+                                            const char * expected_kernel,
+                                            bool    extreme_dt = false) {
     ggml_backend_t cpu = init_cpu_backend();
     ggml_backend_t hrx = ggml_backend_hrx_init(0);
     REQUIRE(hrx != nullptr);
@@ -6596,8 +6613,15 @@ static void run_ssm_scan_cpu_reference_case(int64_t d_state,
         make_pattern_f32(static_cast<size_t>(d_state) * head_dim * n_head * state_slots, 47, 0.02f);
     set_tensor_pair_bytes(cpu, c.state_root, hrx, h.state_root, state.data(), state.size() * sizeof(float));
     std::vector<float> dt(static_cast<size_t>(n_head) * n_tok * n_seqs);
-    for (size_t i = 0; i < dt.size(); ++i) {
-        dt[i] = -0.25f + 0.01f * static_cast<float>(i % 17);
+    if (extreme_dt) {
+        const float pattern[] = { -25.0f, -18.0f, -8.0f, -5.5f, -0.25f, 0.5f, 25.0f };
+        for (size_t i = 0; i < dt.size(); ++i) {
+            dt[i] = pattern[i % 7];
+        }
+    } else {
+        for (size_t i = 0; i < dt.size(); ++i) {
+            dt[i] = -0.25f + 0.01f * static_cast<float>(i % 17);
+        }
     }
     set_tensor_pair_bytes(cpu, c.dt, hrx, h.dt, dt.data(), dt.size() * sizeof(float));
     std::vector<float> A(static_cast<size_t>(mamba1 ? d_state : 1) * n_head);
@@ -6618,7 +6642,15 @@ static void run_ssm_scan_cpu_reference_case(int64_t d_state,
     const std::vector<float> expected = get_f32_tensor(cpu, c.out);
     const std::vector<float> actual   = get_f32_tensor(hrx, h.out);
     REQUIRE(expected.size() == actual.size());
-    require_close(actual, expected, 1.0e-4f, 1.0e-4f);
+    // Only the y tile and the state planes both sides write: slots 0..min(n_tok, K)-1. Slots at or above
+    // n_tok are left unwritten by the op on both backends, so comparing them would be comparing garbage.
+    const int64_t y_elems     = head_dim * n_head * n_tok * n_seqs;
+    const int64_t state_row   = d_state * head_dim * n_head;
+    const int64_t written     = y_elems + std::min(n_tok, k_planes) * n_seqs * state_row;
+    REQUIRE(written <= static_cast<int64_t>(expected.size()));
+    REQUIRE(written <= static_cast<int64_t>(actual.size()));
+    require_close(std::vector<float>(actual.begin(), actual.begin() + written),
+                  std::vector<float>(expected.begin(), expected.begin() + written), 1.0e-4f, 1.0e-4f);
     for (auto * f : { &c, &h }) {
         ggml_backend_buffer_free(f->buffer);
         ggml_free(f->ctx);
@@ -10795,8 +10827,8 @@ static void register_basic_ops_cases(Suite & suite) {
     suite.device_case("arange.small.cpu_reference", [] {
         run_arange_cpu_reference_case(0.0f, 4.0f, 1.0f, 4, "loom_libs:ggml_arange_f32");
     });
-    suite.device_case("arange.frac.cpu_reference", [] {
-        run_arange_cpu_reference_case(-2.0f, 2.0f, 0.5f, 8, "loom_libs:ggml_arange_f32");
+    suite.device_case("arange.eight.cpu_reference", [] {
+        run_arange_cpu_reference_case(0.0f, 8.0f, 1.0f, 8, "loom_libs:ggml_arange_f32");
     });
     suite.device_case("ssm_scan.mamba2.small_k1.cpu_reference", [] {
         run_ssm_scan_cpu_reference_case(32, 8, 4, 2, 5, 2, 1, 4, true, false, "loom_libs:llm_ssm_scan_f32");
@@ -10810,11 +10842,19 @@ static void register_basic_ops_cases(Suite & suite) {
     suite.device_case("ssm_scan.nemotron_lightning.mtp.k4.cpu_reference", [] {
         run_ssm_scan_cpu_reference_case(128, 64, 64, 8, 2, 1, 4, 2, true, false, "loom_libs:llm_ssm_scan_f32");
     });
+    suite.device_case("ssm_scan.nemotron_lightning.mtp.k4.decode.cpu_reference", [] {
+        run_ssm_scan_cpu_reference_case(128, 64, 64, 8, 1, 1, 4, 2, true, false, "loom_libs:llm_ssm_scan_f32");
+    });
     suite.device_case("ssm_scan.nemotron_lightning.prefill.k1.cpu_reference", [] {
-        run_ssm_scan_cpu_reference_case(128, 64, 64, 8, 32, 1, 1, 2, true, false, "loom_libs:llm_ssm_scan_f32");
+        run_ssm_scan_cpu_reference_case(128, 64, 64, 8, 32, 1, 1, 2, true, false,
+                                        expected_ssm_scan_route(1, false));
+    });
+    suite.device_case("ssm_scan.dt_extremes.cpu_reference", [] {
+        run_ssm_scan_cpu_reference_case(32, 8, 4, 2, 5, 1, 1, 4, false, false,
+                                        expected_ssm_scan_route(1, false), true);
     });
     suite.device_case("ssm_scan.mamba1.k1.cpu_reference", [] {
-        run_ssm_scan_cpu_reference_case(32, 4, 2, 1, 4, 1, 1, 2, true, true, "loom_libs:llm_ssm_scan_mamba1_f32");
+        run_ssm_scan_cpu_reference_case(32, 4, 2, 1, 4, 1, 1, 2, true, true, expected_ssm_scan_route(1, true));
     });
     suite.device_case("dynamic_generic_ops.cpu_reference", [] { run_dynamic_generic_ops_cpu_reference_case(); });
     // the model's own gate chain (softplus(alpha + dt) * A, sigmoid(beta), L2-normalised q/k): a direct GATED_DELTA_NET

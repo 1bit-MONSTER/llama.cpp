@@ -26,6 +26,8 @@
 
 #include <cstdio>
 #include <string>
+#include <utility>
+#include <vector>
 #include <cstdlib>
 
 static int g_failures = 0;
@@ -240,6 +242,126 @@ int main() {
                 CHECK(saw_kernel);
             }
             ggml_free(ctx);
+        }
+    }
+
+    // Matcher-path arms (not only the facts predicate): schedule graphs through the real DispatchScheduler.
+    {
+        auto schedule = [](ggml_cgraph * graph, std::vector<std::string> & names) -> bool {
+            ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+            if (!imported.valid()) {
+                return false;
+            }
+            ggml::hrx::DispatchScheduler scheduler;
+            ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+            if (!scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics)) {
+                return false;
+            }
+            for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
+                const ggml::hrx::KernelResolveResult resolved = ggml::hrx::resolve_kernel_definition(
+                    ggml::hrx::get_qwen_kernel_corpus(), "gfx1151", dispatch.kernel.kernel_id);
+                if (resolved.found()) {
+                    names.push_back(ggml::hrx::kernel_definition_name(*resolved.definition));
+                }
+            }
+            return true;
+        };
+        auto has = [](const std::vector<std::string> & names, const char * name) {
+            for (const std::string & value : names) {
+                if (value == name) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // Valid K=4 SSM_SCAN schedules the Loom kernel; d_state 16 K=4 is outside its grid, so scheduling
+        // must fail instead of claiming it.
+        auto ssm_schedule = [&](int64_t d_state, int64_t k_planes) {
+            ggml_init_params ip = {};
+            ip.mem_size = 8 * 1024 * 1024;
+            ip.no_alloc = true;
+            ggml_context * ctx = ggml_init(ip);
+            CHECK(ctx != nullptr);
+            std::vector<std::string> names;
+            bool ok = false;
+            if (ctx != nullptr) {
+                constexpr int64_t head_dim = 4, n_head = 2, n_group = 1, n_tok = 2, n_seqs = 1;
+                ggml_tensor * s_all = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_state * head_dim * n_head * 2);
+                ggml_tensor * s = ggml_view_4d(ctx, s_all, d_state, head_dim, n_head, 2, d_state * sizeof(float),
+                                               d_state * head_dim * sizeof(float),
+                                               d_state * head_dim * n_head * sizeof(float), 0);
+                ggml_tensor * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_head, n_tok, n_seqs);
+                ggml_tensor * dt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_head, n_tok, n_seqs);
+                ggml_tensor * A = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_head);
+                ggml_tensor * B = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, n_tok, n_seqs);
+                ggml_tensor * C = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d_state, n_group, n_tok, n_seqs);
+                ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+                ggml_tensor * out = ggml_ssm_scan(ctx, s, x, dt, A, B, C, ids, k_planes);
+                ggml_cgraph * graph = ggml_new_graph(ctx);
+                ggml_build_forward_expand(graph, out);
+                ok = schedule(graph, names);
+                ggml_free(ctx);
+            }
+            return std::make_pair(ok, names);
+        };
+        {
+            auto [ok, names] = ssm_schedule(32, 4);
+            CHECK(ok);
+            CHECK(has(names, "loom_libs:llm_ssm_scan_f32"));
+        }
+        {
+            auto [ok, names] = ssm_schedule(16, 4);
+            (void) names;
+            CHECK(!ok);
+        }
+
+        // ARANGE(0,4,1) is admitted; a runtime-start/step ARANGE is not.
+        auto arange_schedule = [&](float start, float stop, float step) {
+            ggml_init_params ip = {};
+            ip.mem_size = 2 * 1024 * 1024;
+            ip.no_alloc = true;
+            ggml_context * ctx = ggml_init(ip);
+            CHECK(ctx != nullptr);
+            std::vector<std::string> names;
+            bool ok = false;
+            if (ctx != nullptr) {
+                ggml_tensor * out = ggml_arange(ctx, start, stop, step);
+                ggml_cgraph * graph = ggml_new_graph(ctx);
+                ggml_build_forward_expand(graph, out);
+                ok = schedule(graph, names);
+                ggml_free(ctx);
+            }
+            return std::make_pair(ok, names);
+        };
+        {
+            auto [ok, names] = arange_schedule(0.0f, 4.0f, 1.0f);
+            CHECK(ok);
+            CHECK(has(names, "loom_libs:ggml_arange_f32"));
+        }
+        {
+            auto [ok, names] = arange_schedule(-2.0f, 2.0f, 0.5f);
+            (void) names;
+            CHECK(!ok);
+        }
+
+        // Direct cast (not the conv-state chain) is not claimed.
+        {
+            ggml_init_params ip = {};
+            ip.mem_size = 2 * 1024 * 1024;
+            ip.no_alloc = true;
+            ggml_context * ctx = ggml_init(ip);
+            CHECK(ctx != nullptr);
+            if (ctx != nullptr) {
+                ggml_tensor * input = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+                ggml_tensor * out = ggml_cast(ctx, input, GGML_TYPE_I32);
+                ggml_set_output(out);
+                ggml_cgraph * graph = ggml_new_graph(ctx);
+                ggml_build_forward_expand(graph, out);
+                std::vector<std::string> names;
+                CHECK(!schedule(graph, names));
+                ggml_free(ctx);
+            }
         }
     }
 

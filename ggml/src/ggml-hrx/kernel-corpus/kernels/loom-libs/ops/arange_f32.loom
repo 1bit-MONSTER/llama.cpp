@@ -13,14 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// GGML_OP_ARANGE on contiguous F32: output[i] = start + step * i, for i in [0, element_count).
-// ggml_arange builds the index row `s_slot_rev` in the rollback-snapshot conv state store
-// (llama-graph.cpp build_conv_state_store) for every recurrent layer when n_rs_seq > 0; without
-// this kernel every such MTP/prefill graph carries one ARANGE off HRX per recurrent layer.
-
-config.decl @ggml.arange_f32.start : f32
-
-config.decl @ggml.arange_f32.step : f32
+// GGML_OP_ARANGE on contiguous F32 for the one form the rollback-snapshot conv state store builds:
+// start 0, step 1, so output[i] = i for i in [0, element_count). ggml_arange builds the slot-order row
+// `s_slot_rev` in build_conv_state_store() for every recurrent layer when n_rs_seq > 0; without this
+// kernel every such MTP/prefill graph carries one ARANGE off HRX per recurrent layer. The matcher
+// declines every other start/step so runtime-start ARANGE sites stay on the CPU.
 
 amdgpu.target<gfx11-generic> @ggml_arange_f32_gfx11_wave32 {subgroup_size = 32}
 
@@ -33,8 +30,6 @@ kernel.def target(@ggml_arange_f32_gfx11_wave32) export("ggml_arange_f32") @ggml
   kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
 } launch(%element_count: index, %output: buffer) {
   %count = index.assume %element_count [range(%element_count, 1, 134217728)] : index
-  %start = config.get @ggml.arange_f32.start : f32
-  %step = config.get @ggml.arange_f32.step : f32
   %wg0 = kernel.workgroup.id<x> : index
   %item0 = kernel.workitem.id<x> : index
   %c0 = index.constant 0 : index
@@ -51,9 +46,7 @@ kernel.def target(@ggml_arange_f32_gfx11_wave32) export("ggml_arange_f32") @ggml
     %linear = index.assume %linear0 [range(%linear0, 0, 134217727)] : index
     %linear_i32 = index.cast %linear : index to i32
     %linear_f32 = scalar.sitofp %linear_i32 : i32 to f32
-    %scaled = scalar.mulf %step, %linear_f32 : f32
-    %value = scalar.addf %start, %scaled : f32
-    view.store %value, %output_view[%linear] : f32, view<134217728xf32>
+    view.store %linear_f32, %output_view[%linear] : f32, view<134217728xf32>
   }
   kernel.return
 }

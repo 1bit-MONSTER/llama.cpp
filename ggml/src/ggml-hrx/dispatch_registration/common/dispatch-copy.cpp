@@ -1,6 +1,7 @@
 #include "dispatch-copy.h"
 
 #include "dispatch-layout-utils.h"
+#include "graph/op-params.h"
 #include "ggml-impl.h"
 #include "ggml.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
@@ -474,7 +475,31 @@ static bool match_cast_f32_i32_dispatch(const DispatchMatchContext & context, Di
         source->element_count != target->element_count || source->element_count != output->element_count ||
         source->byte_count != static_cast<size_t>(source->element_count) * sizeof(float) ||
         target->byte_count != static_cast<size_t>(source->element_count) * sizeof(int32_t) ||
-        output->byte_count != target->byte_count || source->storage == output->storage) {
+        output->byte_count != target->byte_count || source->storage == output->storage ||
+        source->ne[1] != 1 || source->ne[2] != 1 || source->ne[3] != 1 ||
+        !context.graph.has_index()) {
+        return false;
+    }
+    // Only the rollback-snapshot conv slot-order chain this PR needs:
+    //   arange(0, K, 1) -> scale_bias(-1, K-1) -> cast(I32)
+    // Other F32->I32 cast sites (qwen4exp selection, GroveMoE expert ids, backend sampling, ...) stay on
+    // the CPU, so their placement and splits are unchanged. The chain values are finite integers in range.
+    const GraphNode * scale_node = context.graph.index().producer(source->id);
+    if (scale_node == nullptr || scale_node->op != GGML_OP_SCALE || scale_node->inputs.empty()) {
+        return false;
+    }
+    const ScaleParams * scale_params = op_params_as<ScaleParams>(scale_node->params);
+    if (scale_params == nullptr || scale_params->scale != -1.0f ||
+        scale_params->bias != static_cast<float>(source->element_count - 1)) {
+        return false;
+    }
+    const GraphNode * arange_node = context.graph.index().producer(scale_node->inputs[0]);
+    if (arange_node == nullptr || arange_node->op != GGML_OP_ARANGE) {
+        return false;
+    }
+    const ArangeParams * arange_params = op_params_as<ArangeParams>(arange_node->params);
+    if (arange_params == nullptr || arange_params->start != 0.0f || arange_params->step != 1.0f ||
+        arange_params->stop != static_cast<float>(source->element_count)) {
         return false;
     }
     Dispatch dispatch;

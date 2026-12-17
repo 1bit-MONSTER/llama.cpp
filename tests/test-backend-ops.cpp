@@ -3622,6 +3622,72 @@ struct test_set : public test_case {
 };
 
 // GGML_OP_CPY
+// GGML_OP_SET_ROWS conv-store form: overlapping windows [n_cols, Kw, channels, 1] written into a
+// strided 4-D cache [n_cols, K, channels, 1] with a 1-D I32 slot list (llama-graph.cpp
+// build_conv_state_store, the rollback-snapshot MTP graph). The existing i32 cases all have
+// indices ne[1] or ne[2] > 1 and do not reach the 4-D I32 matcher.
+struct test_set_rows_conv_store : public test_case {
+    const ggml_type type_src;
+    const ggml_type type_dst;
+    const ggml_type type_idx;
+    const int64_t n_cols, kw, chan, k_pl;
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_src, type_dst, type_idx, n_cols, kw, chan, k_pl);
+    }
+
+    test_set_rows_conv_store(ggml_type type_src = GGML_TYPE_F32, ggml_type type_dst = GGML_TYPE_F32,
+                             ggml_type type_idx = GGML_TYPE_I32, int64_t n_cols = 3, int64_t kw = 2,
+                             int64_t chan = 6144, int64_t k_pl = 4)
+        : type_src(type_src), type_dst(type_dst), type_idx(type_idx), n_cols(n_cols), kw(kw), chan(chan),
+          k_pl(k_pl) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t row_size = n_cols * chan * ggml_type_size(type_dst);
+        ggml_tensor * conv_x = ggml_new_tensor_3d(ctx, type_src, n_cols + kw, chan, 1);
+        ggml_set_name(conv_x, "conv_x");
+        ggml_tensor * state = ggml_new_tensor_2d(ctx, type_dst, n_cols * chan, k_pl);
+        ggml_set_name(state, "state");
+        ggml_tensor * windows = ggml_view_4d(ctx, conv_x, n_cols, kw, chan, 1, ggml_type_size(type_src),
+                                             conv_x->nb[1], conv_x->nb[2], ggml_row_size(type_src, 1));
+        ggml_set_name(windows, "windows");
+        ggml_tensor * slots = ggml_view_4d(ctx, state, n_cols, k_pl, chan, 1, row_size,
+                                           ggml_row_size(type_dst, n_cols), row_size, 0);
+        ggml_set_name(slots, "slots");
+        ggml_tensor * order = ggml_new_tensor_1d(ctx, type_idx, kw);
+        ggml_set_name(order, "order");
+        ggml_tensor * out = ggml_set_rows(ctx, slots, windows, order);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32 || t->type == GGML_TYPE_I64) {
+                if (strcmp(t->name, "order") == 0) {
+                    std::vector<int32_t> data(t->ne[0]);
+                    for (int64_t i = 0; i < t->ne[0]; ++i) {
+                        data[i] = static_cast<int32_t>(t->ne[0] - 1 - i);
+                    }
+                    if (t->type == GGML_TYPE_I32) {
+                        ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+                    } else {
+                        std::vector<int64_t> data64(data.begin(), data.end());
+                        ggml_backend_tensor_set(t, data64.data(), 0, data64.size() * sizeof(int64_t));
+                    }
+                } else {
+                    init_set_rows_row_ids(t, k_pl);
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_cpy : public test_case {
     const ggml_type type_src;
     const ggml_type type_dst;
@@ -13278,6 +13344,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
+    test_cases.emplace_back(new test_set_rows_conv_store());
     // engine #1251: the Qwen4-exp QSA mask rebuild is an element-wise (hidden == 1) scatter batched over the ubatch,
     // i.e. [1, n_kv, n_ubatch] with one slice per token, and the HIP matcher slices dim 2/3 into one dispatch each. A
     // batch past the old cap of 64 sent the node to the CPU backend, so 128 slices is the shape that has to run here.
