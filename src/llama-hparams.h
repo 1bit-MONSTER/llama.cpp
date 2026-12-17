@@ -121,6 +121,7 @@ struct llama_hparams {
     struct llama_hparams_convnext convnext;
 
     uint32_t n_shortconv_l_cache  = 0;
+    uint32_t n_sconv_channels     = 0;
 
     // per-layer arrays: a new one must also be copied in alias_loop_layers() (looped depth, see n_layer_loop)
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
@@ -151,6 +152,8 @@ struct llama_hparams {
     float    expert_group_scale   = 0.05f;
     float    expert_weights_scale = 0.0f;
     bool     expert_weights_norm  = false;
+    float    expert_weights_norm_eps = 0.0f; // > 0: weights / (sum + eps), else the sum is clamped
+    bool     expert_router_f32    = false;   // compute the router logits in F32
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
     uint32_t moe_every_n_layers   = 0;
     uint32_t moe_latent_size      = 0;
@@ -247,10 +250,7 @@ struct llama_hparams {
 
     // kimi-k3
     uint32_t n_expert_latent      = 0;      // routed_expert_hidden_size (0 = experts run at n_embd)
-    // inkling2
-    uint32_t n_sconv_channels        = 0;     // > 0: one conv state of n_sconv_channels x (n_shortconv_l_cache - 1) per layer
-    float    expert_weights_norm_eps = 0.0f;  // > 0: weights / (sum + eps), else the sum is clamped
-    bool     expert_router_f32       = false; // compute the router logits in F32
+    // inkling2 (n_sconv_channels, expert_weights_norm_eps, expert_router_f32 are declared above with upstream's)
     uint32_t n_relative        = 0;
     uint32_t n_relative_extent = 0;
     uint32_t n_vocab_unpadded  = 0;
@@ -320,6 +320,9 @@ struct llama_hparams {
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
 
+    // output vocabulary size (0 = use the tokenizer vocabulary size)
+    uint32_t n_vocab_out_impl = 0;
+
     uint32_t dflash_block_size       = 0;
     uint32_t dflash_conv_kernel_size = 0;
     uint32_t dflash_conv_group_size  = 0;
@@ -331,6 +334,8 @@ struct llama_hparams {
     bool     dflash_mtp_t1_residual      = false;
     uint32_t dflash_hc_count             = 0;
     uint32_t dflash_hc_low_rank          = 0;
+    bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
+    bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
     uint32_t lilicorr_hidden_size    = 0;
     uint32_t lilicorr_candidate_topk = 0;
     uint32_t lilicorr_num_heads      = 0;
@@ -349,6 +354,9 @@ struct llama_hparams {
 
     // realtime models: number of tokens the output lags behind the audio input
     uint32_t n_tokens_delay          = 0;
+
+    // each sequence is paired with an unconditional one
+    bool     classifier_free_guidance = false;
 
     // gemma3n altup
     uint32_t n_altup      = 4; // altup_num_inputs

@@ -1442,7 +1442,6 @@ static bool zero_output_elision_safe_op(enum ggml_op op) {
         case GGML_OP_DUP:
         case GGML_OP_ADD:
         case GGML_OP_ADD_ID:
-        case GGML_OP_ADD1:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
@@ -1475,8 +1474,6 @@ static bool zero_output_elision_safe_op(enum ggml_op op) {
         case GGML_OP_GET_ROWS:
         case GGML_OP_GET_ROWS_BACK:
         case GGML_OP_DIAG:
-        case GGML_OP_DIAG_MASK_INF:
-        case GGML_OP_DIAG_MASK_ZERO:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_SOFT_MAX_BACK:
         case GGML_OP_ROPE:
@@ -1928,6 +1925,11 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
         return false;
     }
     if (!ggml::hrx::moe_tail_claimable(device, op)) {
+        return false;
+    }
+    // The replay form of GATED_DELTA_NET (src[6..9], upstream #31669) has no HRX dispatch: every matcher takes the
+    // 6-source form. llama_context asks this to keep the snapshot rollback for qwen35 / qwen35moe on HRX.
+    if (op->op == GGML_OP_GATED_DELTA_NET && op->src[6] != nullptr) {
         return false;
     }
     // GET_ROWS: one predicate, two callers (engine#2704). #408 settled WHICH requirement to state -- source contiguity,

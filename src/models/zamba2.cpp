@@ -168,10 +168,10 @@ void llama_model_zamba2::load_arch_tensors(llama_model_loader & ml) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_zamba2::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
-llama_model_zamba2::graph::graph(const llama_model & model, const llm_graph_params & params) :
+llama_model_zamba2::graph::graph(const llm_graph_params & params) :
     llm_build_mamba_base(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
@@ -220,14 +220,8 @@ llama_model_zamba2::graph::graph(const llama_model & model, const llm_graph_para
 
             // RoPE (conditional: Zamba2 models with use_mem_rope=false have n_rot=0)
             if (n_rot > 0) {
-                Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr,
-                    n_rot, hparams.rope_type, n_ctx_orig,
-                    freq_base, freq_scale,
-                    ext_factor, attn_factor, beta_fast, beta_slow);
-                Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr,
-                    n_rot, hparams.rope_type, n_ctx_orig,
-                    freq_base, freq_scale,
-                    ext_factor, attn_factor, beta_fast, beta_slow);
+                Qcur = build_rope(Qcur, inp_pos, il);
+                Kcur = build_rope(Kcur, inp_pos, il);
             }
 
             cb(Qcur, "Qcur", il);
@@ -236,7 +230,7 @@ llama_model_zamba2::graph::graph(const llama_model & model, const llm_graph_para
 
             // Build attention (O projects from n_heads*head_dim to n_embd)
             cur = build_attn(inp->get_attn(),
-                    model.layers[il].wo, NULL, model.layers[il].wo_s,
+                    model.layers[il].wo, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
 
@@ -256,9 +250,9 @@ llama_model_zamba2::graph::graph(const llama_model & model, const llm_graph_para
             }
 
             cur = build_ffn(cur,
-                    model.layers[il].ffn_up,   NULL, NULL,
-                    NULL,                      NULL, NULL,
-                    model.layers[il].ffn_down, NULL, NULL,
+                    model.layers[il].ffn_up,   NULL,
+                    NULL,                      NULL,
+                    model.layers[il].ffn_down, NULL,
                     NULL, LLM_FFN_GEGLU, LLM_FFN_SEQ, il, gate_up_delta);
             cb(cur, "ffn_out", il);
 
@@ -275,7 +269,7 @@ llama_model_zamba2::graph::graph(const llama_model & model, const llm_graph_para
             cb(cur, "mamba_norm", il);
 
             // Mamba-2 layer
-            cur = build_mamba2_layer(inp->get_recr(), cur, model, ubatch, il);
+            cur = build_mamba2_layer(inp->get_recr(), cur, ubatch, il);
             cb(cur, "mamba_out", il);
 
             // Residual: original hidden + mamba output
@@ -293,7 +287,7 @@ llama_model_zamba2::graph::graph(const llama_model & model, const llm_graph_para
             cb(cur, "attn_norm", il);
 
             // Mamba-2 layer
-            cur = build_mamba2_layer(inp->get_recr(), cur, model, ubatch, il);
+            cur = build_mamba2_layer(inp->get_recr(), cur, ubatch, il);
             cb(cur, "mamba_out", il);
 
             // Residual

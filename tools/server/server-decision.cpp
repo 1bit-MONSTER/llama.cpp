@@ -1,6 +1,6 @@
 #include "server-decision.h"
 
-#include "../../src/llama-ext.h" // staging API: llama_decision_order
+#include "../../src/llama-ext.h" // staging API: llama_pool_span_type
 
 #include <algorithm>
 #include <cctype>
@@ -242,7 +242,7 @@ static bool decision_is_payload(const json & val) {
     return val.is_string() || val.is_object() || val.is_array();
 }
 
-std::vector<server_decision_question> server_decision_context::parse_questions(const json & body) const {
+std::vector<server_decision_question> server_decision_context::parse_questions(const json & body, bool support_audio_input) const {
     // lfm2-d1, lfm2-d1-omni, lfm3-d1 and vllm-d3 accept a null state, for example to ask about images only
     const bool null_state = type == COMMON_DECISION_TYPE_LFM2_D1 || type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || type == COMMON_DECISION_TYPE_VLLM_D3 || type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI;
     if (!body.contains("state") || (body.at("state").is_null() && !null_state)) {
@@ -278,8 +278,8 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
         if (strict_payload && (!decision_is_payload(instructions) || instructions == "")) {
             throw err("\"instructions\" must be non-empty text, an object or an array");
         }
-        if (type == COMMON_DECISION_TYPE_LFM3_D1 && decision_is_spoken(instructions)) {
-            throw err("spoken instructions need a model with audio input");
+        if ((type != COMMON_DECISION_TYPE_LFM3_D1_OMNI || !support_audio_input) && decision_is_spoken(instructions)) {
+            throw err("spoken instructions are only supported by lfm3-d1-omni with audio input");
         }
 
         server_decision_question question;
@@ -1485,6 +1485,72 @@ void server_decision_context::fill_task_d1omni(
 //
 
 // given to the template: text between the pieces of the prompt, and at the start of the span of a question or of an option
+// lfm3-d1 packs the questions of a state as d1 attention.py pack_set does
+static const std::string D1_HEAD   = "<|startoftext|><|im_start|>user\n";
+static const std::string D1_HEADER = "QUESTION:\n";
+
+size_t server_decision_context::set_size(const std::vector<server_decision_question> & questions) const {
+    if (!is_lfm3_d1()) {
+        return 0;
+    }
+    // TODO: pack spoken questions
+    for (const auto & question : questions) {
+        if (decision_is_spoken(question.instructions)) {
+            return 0;
+        }
+    }
+    return COMMON_DECISION_LFM3_D1_SET_SIZE;
+}
+
+void server_decision_context::fill_task_set(
+        const json & state,
+        const std::vector<server_decision_question> & questions,
+        const std::vector<raw_buffer> & files,
+        mtmd_context * mctx,
+        const mtmd_helper_init_opt & init_opt,
+        server_task & task) const {
+    GGML_ASSERT(!questions.empty());
+
+    std::string head = D1_HEAD;
+    for (size_t i = 0; i < files.size(); i++) {
+        head += get_media_marker();
+    }
+    auto suffix = [&](const server_decision_question & question) {
+        const std::string lone = render(json(), questions, question, 0, files.size());
+        if (!string_starts_with(lone, head)) {
+            throw std::runtime_error("unexpected layout of the decision prompt");
+        }
+        return lone.substr(head.size());
+    };
+
+    // the first question is its lone prompt
+    fill_task(state, questions, questions[0], 0, files, mctx, init_opt, task);
+    const size_t n_first = common_tokenize(vocab, suffix(questions[0]), false, true).size();
+    if (n_first >= task.tokens.size()) {
+        throw std::runtime_error("unexpected layout of the decision prompt");
+    }
+    task.decision.attn_scope.assign(task.tokens.size(), 0);
+    std::fill(task.decision.attn_scope.end() - n_first, task.decision.attn_scope.end(), 1);
+    task.decision.label_pos.assign(task.decision.label_groups.size(), task.tokens.size() - 1);
+
+    for (size_t k = 1; k < questions.size(); k++) {
+        const std::string text = (state.is_null() ? "" : D1_HEADER) + suffix(questions[k]);
+        for (const llama_token token : common_tokenize(vocab, text, false, true)) {
+            task.tokens.push_back(token);
+            task.decision.attn_scope.push_back(k + 1);
+        }
+
+        std::vector<std::string>  texts;
+        std::vector<llama_tokens> groups;
+        d1_labels(questions[k], texts, groups);
+        for (const auto & group : groups) {
+            task.decision.labels.insert(task.decision.labels.end(), group.begin(), group.end());
+            task.decision.label_groups.push_back(group.size());
+            task.decision.label_pos.push_back(task.tokens.size() - 1);
+        }
+    }
+}
+
 static const std::string CLEF_MARKER        = "<<clef:";
 static const std::string CLEF_SEP           = "<<clef:sep>>";
 static const std::string CLEF_MARK_QUESTION = "<<clef:question>>";
@@ -1561,44 +1627,52 @@ void server_decision_context::fill_task_joint(
             throw invalid;
         }
         task.tokens = process_mtmd_prompt(mctx, head, media, init_opt);
-        task.decision.order.resize(task.tokens.size(), LLAMA_DECISION_ORDER_NONE);
+        task.decision.span.resize(task.tokens.size(), 0);
     }
 
     size_t i_question = 0;
+    size_t n_scores   = 0;
     for (; i_piece < pieces.size(); i_piece++) {
         std::string piece = pieces[i_piece];
-        int32_t order = LLAMA_DECISION_ORDER_NONE;
+        int32_t type = LLAMA_POOL_SPAN_TYPE_DEFAULT;
         if (string_starts_with(piece, CLEF_MARK_QUESTION)) {
             piece = piece.substr(CLEF_MARK_QUESTION.size());
             if (i_question >= questions.size()) {
                 throw invalid;
             }
             switch (questions[i_question++].type) {
-                case SERVER_DECISION_QUESTION_NOUL:   order = LLAMA_DECISION_ORDER_QUESTION_NOUL;   break;
-                case SERVER_DECISION_QUESTION_CHOICE: order = LLAMA_DECISION_ORDER_QUESTION_CHOICE; break;
-                case SERVER_DECISION_QUESTION_SCORE:  order = LLAMA_DECISION_ORDER_QUESTION_SCORE;  break;
+                case SERVER_DECISION_QUESTION_NOUL:   type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL;   break;
+                case SERVER_DECISION_QUESTION_CHOICE: type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE; break;
+                case SERVER_DECISION_QUESTION_SCORE:  type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE;  break;
             }
         } else if (string_starts_with(piece, CLEF_MARK_OPTION)) {
             piece = piece.substr(CLEF_MARK_OPTION.size());
-            order = LLAMA_DECISION_ORDER_OPTION;
-            task.decision.n_scores++;
+            type = LLAMA_POOL_SPAN_TYPE_DECISION_OPTION;
+            n_scores++;
         }
 
         const llama_tokens piece_tokens = common_tokenize(vocab, piece, false, true);
-        if (order != LLAMA_DECISION_ORDER_NONE && piece_tokens.empty()) {
+        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT && piece_tokens.empty()) {
             throw std::invalid_argument("the instructions and the options of a question must not be empty");
         }
         for (const llama_token token : piece_tokens) {
             task.tokens.push_back(token);
         }
-        task.decision.order.resize(task.tokens.size(), order);
+
+        // each question and each option is one span
+        int32_t span = 0;
+        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT) {
+            task.decision.span_types.push_back(type);
+            span = task.decision.span_types.size();
+        }
+        task.decision.span.resize(task.tokens.size(), span);
     }
 
     size_t n_options = 0;
     for (const auto & question : questions) {
         n_options += question.options.size();
     }
-    if (i_question != questions.size() || (size_t) task.decision.n_scores != n_options) {
+    if (i_question != questions.size() || n_scores != n_options) {
         throw invalid;
     }
 }
@@ -1800,7 +1874,7 @@ std::vector<server_task> server_decision_group_tasks(std::vector<server_task> &&
         size_t n_shared = parent.tokens.size() - 1;
         for (size_t j = i + 1; j < end; j++) {
             n_shared = std::min(n_shared, parent.tokens.get_common_prefix(tasks[j].tokens));
-            n_shared = std::min(n_shared, tasks[j].tokens.size() - 1);
+            n_shared = std::min({n_shared, tasks[j].tokens.size() - 1, (size_t) parent.decision.pos_first(), (size_t) tasks[j].decision.pos_first()});
         }
 
         if (end - i < 2 || n_shared == 0) {

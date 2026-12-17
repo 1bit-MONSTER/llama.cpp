@@ -193,7 +193,7 @@ void llama_model_kimi_k31::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_kimi_k31::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
 // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * linear_beta*tanh(up/linear_beta)
@@ -259,8 +259,8 @@ ggml_tensor * llama_model_kimi_k31::graph::res_mix(ggml_tensor * cur, ggml_tenso
     return out;
 }
 
-llama_model_kimi_k31::graph::graph(const llama_model & model, const llm_graph_params & params) :
-    llm_build_delta_net_base(params), model(model) {
+llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
+    llm_build_delta_net_base(params) {
 
     ggml_tensor * cur;
     ggml_tensor * inpL;
@@ -348,10 +348,10 @@ llama_model_kimi_k31::graph::graph(const llama_model & model, const llm_graph_pa
         cb(cur, "ffn_norm", il);
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
-            ggml_tensor * g = ggml_mul_mat(ctx0, layer.ffn_gate, cur);
-            ggml_tensor * u = ggml_mul_mat(ctx0, layer.ffn_up,   cur);
+            ggml_tensor * g = build_lora_mm(layer.ffn_gate, cur);
+            ggml_tensor * u = build_lora_mm(layer.ffn_up,   cur);
             cur = kimi_k31_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
-            cur = ggml_mul_mat(ctx0, layer.ffn_down, cur);
+            cur = build_lora_mm(layer.ffn_down, cur);
             cb(cur, "ffn_out", il);
         } else {
             cur = build_latent_moe(cur, layer, n_embd_latent, il);
@@ -378,7 +378,7 @@ llama_model_kimi_k31::graph::graph(const llama_model & model, const llm_graph_pa
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = ggml_mul_mat(ctx0, model.output, cur);
+    cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -396,32 +396,23 @@ ggml_tensor * llama_model_kimi_k31::graph::build_kda_conv1d(
     const int64_t conv_state_size = (d_conv - 1) * d_inner;
     const int64_t n_embd_r_total  = 3 * conv_state_size;
 
-    ggml_tensor * conv_state_x = ggml_view_3d(ctx0, conv_state_all, d_conv - 1, d_inner, n_seqs,
-        (d_conv - 1)   * ggml_element_size(conv_state_all),
-        n_embd_r_total * ggml_element_size(conv_state_all),
-        qkv * conv_state_size * ggml_element_size(conv_state_all));
-
-    ggml_tensor * x_proj = ggml_mul_mat(ctx0, proj_w, x);
+    ggml_tensor * x_proj = build_lora_mm(proj_w, x);
     ggml_tensor * x_3d   = ggml_reshape_3d(ctx0, x_proj, d_inner, n_seq_tokens, n_seqs);
-    ggml_tensor * conv_x = ggml_concat(ctx0, conv_state_x, ggml_transpose(ctx0, x_3d), 0);
 
-    // group s holds the conv window s tokens back.
-    // [TAG_RECURRENT_ROLLBACK_SPLITS]: the last K_rs tokens must share one ubatch.
-    const auto * mctx_cur = inp_rs->mctx;
-    const int64_t kv_head = mctx_cur->get_head();
-    const int64_t mem_size = mctx_cur->get_size();
-    const int64_t K_rs     = (int64_t) cparams.n_rs_seq + 1;
+    ggml_tensor * conv_x = nullptr;
+    if (cparams.rs_replay) {
+        // the row holds the q, k and v conv histories one after the other
+        conv_x = build_conv_state_replay(inp_rs, conv_states_all, x_3d, d_conv - 1, d_inner, il, conv_state_all, qkv);
+    } else {
+        ggml_tensor * conv_state_x = ggml_view_3d(ctx0, conv_state_all, d_conv - 1, d_inner, n_seqs,
+            (d_conv - 1)   * ggml_element_size(conv_state_all),
+            n_embd_r_total * ggml_element_size(conv_state_all),
+            qkv * conv_state_size * ggml_element_size(conv_state_all));
 
-    for (int64_t s = 0; s < K_rs; ++s) {
-        const int64_t s_idx = std::max<int64_t>(0, n_seq_tokens - s);
-        ggml_tensor * conv_x_s = ggml_view_3d(ctx0, conv_x, d_conv - 1, d_inner, n_seqs,
-            conv_x->nb[1], conv_x->nb[2], s_idx * conv_x->nb[0]);
-        ggml_build_forward_expand(gf,
-            ggml_cpy(ctx0, conv_x_s,
-                ggml_view_3d(ctx0, conv_states_all, d_conv - 1, d_inner, n_seqs,
-                    (d_conv - 1)   * ggml_element_size(conv_states_all),
-                    n_embd_r_total * ggml_element_size(conv_states_all),
-                    ((s * mem_size + kv_head) * n_embd_r_total + qkv * conv_state_size) * ggml_element_size(conv_states_all))));
+        conv_x = ggml_concat(ctx0, conv_state_x, ggml_transpose(ctx0, x_3d), 0);
+
+        build_conv_state_store(inp_rs, conv_states_all, conv_x, d_conv - 1,
+            ggml_row_size(conv_states_all->type, qkv * conv_state_size));
     }
 
     ggml_tensor * conv_weight = ggml_reshape_2d(ctx0, conv_w, d_conv, d_inner);
@@ -440,7 +431,7 @@ ggml_tensor * llama_model_kimi_k31::graph::build_kda_layer(
     const auto * mctx_cur = inp_rs->mctx;
 
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
-    ggml_tensor * conv_state_all  = build_rs(inp_rs, conv_states_all, hparams.n_embd_r(), n_seqs);
+    ggml_tensor * conv_state_all  = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
 
     ggml_tensor * Qcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
     ggml_tensor * Kcur = build_kda_conv1d(inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv, d_conv, head_dim, n_head_kda, n_seq_tokens, n_seqs, il);
@@ -453,8 +444,8 @@ ggml_tensor * llama_model_kimi_k31::graph::build_kda_layer(
     //   unset (kimi-linear):  g = -exp(A_log) * softplus(f_b(f_a(x)) + dt_bias)
     //   set   (K3, -5.0):     g = lower_bound * sigmoid(exp(A_log) * (f_b(f_a(x)) + dt_bias))
     // ssm_a holds -exp(A_log) (folded at conversion time), so exp(A_log) == -ssm_a
-    ggml_tensor * f_a = ggml_mul_mat(ctx0, layer.ssm_f_a, cur);
-    ggml_tensor * g1  = ggml_mul_mat(ctx0, layer.ssm_f_b, f_a);
+    ggml_tensor * f_a = build_lora_mm(layer.ssm_f_a, cur);
+    ggml_tensor * g1  = build_lora_mm(layer.ssm_f_b, f_a);
     g1 = ggml_add(ctx0, g1, layer.ssm_dt_b);
 
     ggml_tensor * A = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head_kda, 1);
@@ -473,7 +464,7 @@ ggml_tensor * llama_model_kimi_k31::graph::build_kda_layer(
 
     g1 = ggml_reshape_4d(ctx0, g1, head_dim, n_head_kda, n_seq_tokens, n_seqs);
 
-    ggml_tensor * beta = ggml_mul_mat(ctx0, layer.ssm_beta, cur);
+    ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
     beta = ggml_reshape_4d(ctx0, beta, 1, n_head_kda, n_seq_tokens, n_seqs);
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "kda_beta", il);
@@ -494,7 +485,7 @@ ggml_tensor * llama_model_kimi_k31::graph::build_kda_layer(
 
     // K3: single full-rank gate (kimi-linear factors this as g_b(g_a(x)))
     ggml_tensor * cur_2d = ggml_reshape_2d(ctx0, cur_3d, cur_3d->ne[0], n_seq_tokens * n_seqs);
-    ggml_tensor * g2     = ggml_mul_mat(ctx0, layer.ssm_g, cur_2d);
+    ggml_tensor * g2     = build_lora_mm(layer.ssm_g, cur_2d);
     g2 = ggml_reshape_3d(ctx0, g2, head_dim, n_head_kda, n_seq_tokens * n_seqs);
 
     ggml_tensor * o      = ggml_reshape_3d(ctx0, output, head_dim, n_head_kda, n_seq_tokens * n_seqs);
@@ -504,7 +495,7 @@ ggml_tensor * llama_model_kimi_k31::graph::build_kda_layer(
     ggml_tensor * gated  = ggml_mul(ctx0, normed, ggml_sigmoid(ctx0, g2));
 
     gated = ggml_cont_2d(ctx0, gated, d_inner, n_tokens);
-    cur   = ggml_mul_mat(ctx0, layer.wo, gated);
+    cur   = build_lora_mm(layer.wo, gated);
     cb(cur, "kda_out", il);
 
     return cur;
@@ -532,11 +523,11 @@ llama_model_kimi_k31::graph::build_dsa_layer(
     // --- MLA query; the indexer reads the same q latent ---
     GGML_ASSERT(layer.wq_a && layer.wq_b && "K3.1 MLA is served from the q latent");
 
-    ggml_tensor * qr = ggml_mul_mat(ctx0, layer.wq_a, cur);
+    ggml_tensor * qr = build_lora_mm(layer.wq_a, cur);
     qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
-    ggml_tensor * Qcur = ggml_mul_mat(ctx0, layer.wq_b, qr);
+    ggml_tensor * Qcur = build_lora_mm(layer.wq_b, qr);
 
-    ggml_tensor * kv_cmpr_pe = ggml_mul_mat(ctx0, layer.wkv_a_mqa, cur);
+    ggml_tensor * kv_cmpr_pe = build_lora_mm(layer.wkv_a_mqa, cur);
 
     ggml_tensor * kv_cmpr = ggml_view_2d(ctx0, kv_cmpr_pe, kv_lora_rank, n_tokens,
         ggml_row_size(kv_cmpr_pe->type, kv_lora_rank + n_embd_head_qk_rope), 0);
@@ -560,7 +551,7 @@ llama_model_kimi_k31::graph::build_dsa_layer(
         ggml_row_size(Qcur->type, n_embd_head_qk_nope));
 
     q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
-    ggml_tensor * q_nope_absorbed = ggml_mul_mat(ctx0, layer.wk_b, q_nope);
+    ggml_tensor * q_nope_absorbed = build_lora_mm(layer.wk_b, q_nope);
     q_nope_absorbed = ggml_permute(ctx0, q_nope_absorbed, 0, 2, 1, 3);
 
     ggml_tensor * Q = ggml_concat(ctx0, q_nope_absorbed, q_pe, 0);
@@ -572,10 +563,10 @@ llama_model_kimi_k31::graph::build_dsa_layer(
     if (hparams.is_indexer_full(il) && layer.indexer_attn_q_b) {
         GGML_ASSERT(mctx_idx != nullptr);
 
-        ggml_tensor * iq = ggml_mul_mat(ctx0, layer.indexer_attn_q_b, qr);
+        ggml_tensor * iq = build_lora_mm(layer.indexer_attn_q_b, qr);
         iq = ggml_reshape_3d(ctx0, iq, n_idx_dim, n_idx_head, n_tokens);
 
-        ggml_tensor * ik = ggml_mul_mat(ctx0, layer.indexer_attn_k, cur);
+        ggml_tensor * ik = build_lora_mm(layer.indexer_attn_k, cur);
         ik = build_norm(ik, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
         ik = ggml_reshape_3d(ctx0, ik, n_idx_dim, 1, n_tokens);
         cb(ik, "indexer_k", il);
@@ -583,7 +574,7 @@ llama_model_kimi_k31::graph::build_dsa_layer(
         // the indexer keys go to the cells of the matching attention layer
         ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, ik, inp_attn->get_k_idxs(), il));
 
-        ggml_tensor * iw = ggml_mul_mat(ctx0, layer.indexer_proj, cur);
+        ggml_tensor * iw = build_lora_mm(layer.indexer_proj, cur);
         // pre-scale so the huge score tensor is not scaled afterwards
         iw = ggml_scale(ctx0, iw, 1.0f / sqrtf(float(n_idx_dim * n_idx_head)));
 
@@ -596,36 +587,19 @@ llama_model_kimi_k31::graph::build_dsa_layer(
         iw = ggml_view_4d(ctx0, iw, n_idx_head, n_tokens/n_stream, 1, n_stream,
                 iw->nb[1], iw->nb[2]/n_stream, iw->nb[2]/n_stream, 0);
 
-        ggml_tensor * kq_mask_lid = inp_attn->self_kq_mask;
-        if (cparams.fused_lid && kq_mask_lid->type != GGML_TYPE_F16) {
+        ggml_tensor * kq_mask_lid = inp_attn->self_attn_mask.raw;
+        if (kq_mask_lid->type != GGML_TYPE_F16) {
             kq_mask_lid = ggml_cast(ctx0, kq_mask_lid, GGML_TYPE_F16);
         }
 
-        ggml_tensor * score;
-        if (cparams.fused_lid) {
-            score = ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_lid);
-            res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
-        } else {
-            ggml_tensor * q_p = ggml_permute(ctx0, iq, 0, 2, 1, 3); // [n_idx_dim, n_tokens, n_idx_head]
-            ggml_tensor * k_p = ggml_permute(ctx0, ik, 0, 2, 1, 3); // [n_idx_dim, n_kv, 1]
-
-            ggml_tensor * kq = ggml_mul_mat(ctx0, k_p, q_p);        // [n_kv, n_tokens, n_idx_head]
-            kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3)); // [n_idx_head, n_tokens, n_kv]
-
-            score = ggml_relu(ctx0, kq);
-            score = ggml_mul(ctx0, score, iw);
-            score = ggml_sum_rows(ctx0, score);                      // [1, n_tokens, n_kv]
-            score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)); // [n_kv, n_tokens, 1]
-
-            score = ggml_add(ctx0, score, kq_mask_lid);
-        }
+        ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_lid);
         cb(score, "indexer_score", il);
 
         const int64_t n_top_k = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
         ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top_k));
         cb(top_k, "indexer_top_k", il);
 
-        sel = build_top_k_mask(inp_attn->self_kq_mask, top_k, il);
+        sel = build_top_k_mask(inp_attn->self_attn_mask.raw, top_k, il);
         cb(sel, "kq_mask_dsa", il);
     } else {
         GGML_ASSERT(sel != nullptr && "shared indexer layer must follow a full indexer layer");
@@ -644,18 +618,18 @@ llama_model_kimi_k31::graph::build_dsa_layer(
     // the cache holds at least 4096 cells. on the dense fallbacks the mask keeps the result correct
     // but the kq and kqv products still run over the whole cache, and the indexer is pure overhead
     const int64_t n_sel = std::min<int64_t>(mctx_mla->get_n_kv(), hparams.indexer_top_k);
-    ggml_tensor * out = build_attn_mha(Q, k, v, nullptr, sel, nullptr, layer.wv_b,
+    ggml_tensor * out = build_attn_mha(Q, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b,
                                        n_sel, kq_scale, il);
     cb(out, "kqv_out", il);
 
     // K3.1: attn_output *= sigmoid(g_proj(x)), then o_proj
     if (layer.wqkv_gate) {
-        ggml_tensor * g = ggml_sigmoid(ctx0, ggml_mul_mat(ctx0, layer.wqkv_gate, inp_gate));
+        ggml_tensor * g = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inp_gate));
         out = ggml_mul(ctx0, out, g);
         cb(out, "mla_gated", il);
     }
 
-    out = ggml_mul_mat(ctx0, layer.wo, out);
+    out = build_lora_mm(layer.wo, out);
     cb(out, "mla_out", il);
 
     return { out, sel };
@@ -672,12 +646,12 @@ ggml_tensor * llama_model_kimi_k31::graph::build_latent_moe(
     ggml_tensor * identity = cur;
 
     ggml_tensor * routed_in = layer.ffn_routed_down
-        ? ggml_mul_mat(ctx0, layer.ffn_routed_down, cur)
+        ? build_lora_mm(layer.ffn_routed_down, cur)
         : cur;
 
     // the router scores the full-width input while the experts take the latent one,
     // so the logits are computed here and passed to build_moe_ffn
-    ggml_tensor * logits = ggml_mul_mat(ctx0, layer.ffn_gate_inp, identity);
+    ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, identity);
     cb(logits, "ffn_moe_logits", il);
 
     ggml_tensor * moe_out = build_moe_ffn(routed_in,
@@ -699,15 +673,15 @@ ggml_tensor * llama_model_kimi_k31::graph::build_latent_moe(
         moe_out = build_norm(moe_out, layer.ffn_routed_norm, NULL, LLM_NORM_RMS, il);
     }
     if (layer.ffn_routed_up) {
-        moe_out = ggml_mul_mat(ctx0, layer.ffn_routed_up, moe_out);
+        moe_out = build_lora_mm(layer.ffn_routed_up, moe_out);
     }
     GGML_UNUSED(n_embd_latent);
 
     if (layer.ffn_gate_shexp) {
-        ggml_tensor * g = ggml_mul_mat(ctx0, layer.ffn_gate_shexp, identity);
-        ggml_tensor * u = ggml_mul_mat(ctx0, layer.ffn_up_shexp,   identity);
+        ggml_tensor * g = build_lora_mm(layer.ffn_gate_shexp, identity);
+        ggml_tensor * u = build_lora_mm(layer.ffn_up_shexp,   identity);
         ggml_tensor * sh = kimi_k31_situ(ctx0, g, u, hparams.situ_beta, hparams.situ_linear_beta);
-        sh = ggml_mul_mat(ctx0, layer.ffn_down_shexp, sh);
+        sh = build_lora_mm(layer.ffn_down_shexp, sh);
         cb(sh, "ffn_shexp", il);
         moe_out = ggml_add(ctx0, moe_out, sh);
     }

@@ -2571,7 +2571,7 @@ static void run_dsv4_flash_attention_masked_keys_case(int64_t streams, uint16_t 
         o.m             = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, N, T, 1, streams);
         o.sinks         = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
         o.out           = ggml_flash_attn_ext(ctx, q, k, v, o.m, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(o.out, GGML_PREC_F32);
+        ggml_prec_set_acc(o.out, GGML_PREC_F32);
         ggml_flash_attn_ext_add_sinks(o.out, o.sinks);
         return o;
     };

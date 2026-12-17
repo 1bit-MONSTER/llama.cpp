@@ -177,13 +177,13 @@ void llama_model_zaya::load_arch_tensors(llama_model_loader &) {
 
 std::unique_ptr<llm_graph_context> llama_model_zaya::build_arch_graph(const llm_graph_params & params) const {
     if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
-        return std::make_unique<graph<true>>(*this, params);
+        return std::make_unique<graph<true>>(params);
     }
-    return std::make_unique<graph<false>>(*this, params);
+    return std::make_unique<graph<false>>(params);
 }
 
 template <bool iswa>
-llama_model_zaya::graph<iswa>::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+llama_model_zaya::graph<iswa>::graph(const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_k();
     const int64_t n_expert    = hparams.n_expert;
     const int64_t n_seqs      = ubatch.n_seqs;
@@ -432,22 +432,15 @@ llama_model_zaya::graph<iswa>::graph(const llama_model & model, const llm_graph_
         cb(Qcur, "Qcur_pre_rope", il);
         cb(Kcur, "Kcur_pre_rope", il);
 
-        ggml_tensor * rope_factors = model.get_rope_factors(cparams, il);
-        // sliding layers (ZAYA1-74B) have their own base; for other models this is freq_base
-        const float freq_base_l  = model.get_rope_freq_base (cparams, il);
-        const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
-        Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, rope_factors,
-                n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
-                ext_factor, attn_factor, beta_fast, beta_slow);
-        Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, rope_factors,
-                n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
-                ext_factor, attn_factor, beta_fast, beta_slow);
+        // sliding layers (ZAYA1-74B) have their own base: get_rope_params() takes it per layer
+        Qcur = build_rope(Qcur, inp_pos, il);
+        Kcur = build_rope(Kcur, inp_pos, il);
         cb(Qcur, "Qcur", il);
         cb(Kcur, "Kcur", il);
 
         Vcur = ggml_reshape_3d(ctx0, cont_if_needed(Vcur), n_embd_head, n_head_kv, n_tokens);
 
-        cur = build_attn(inp->get_attn(), vlora ? nullptr : layer.wo, nullptr, nullptr,
+        cur = build_attn(inp->get_attn(), vlora ? nullptr : layer.wo, nullptr,
             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
             1.0f / sqrtf((float) n_embd_head), il);
         if (vlora) {
@@ -560,10 +553,7 @@ llama_model_zaya::graph<iswa>::graph(const llama_model & model, const llm_graph_
                 /* il */              il,
                 /* probs_in */        gate_probs,
                 /* gate_up_exps */    layer.ffn_gate_up_exps,
-                /* gate_up_exps_b */  nullptr,
-                /* up_exps_s */       nullptr,
-                /* gate_exps_s */     nullptr,
-                /* down_exps_s */     nullptr);
+                /* gate_up_exps_b */  nullptr);
         }
         cb(cur, "moe_out", il);
 
