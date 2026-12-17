@@ -454,13 +454,14 @@ kernel.def target(@ggml_binary_f32_gfx11_wave64) export("ggml_dsv4_hc_pre_f32") 
   %x_count0 = index.mul %n_embd, %n_tokens : index
   %x_count1 = index.mul %x_count0, %n_hc : index
   %x_count = index.assume %x_count1 [range(%x_count1, 1, 2147483647)] : index
+  %is_gated = index.cmp eq, %gated, %c1 : index
   %w_flat0 = index.mul %n_hc, %n_tokens : index
-  %w_count0 = index.mul %n_embd, %w_flat0 : index
+  %w_gated0 = index.mul %n_embd, %w_flat0 : index
+  %w_count0 = scf.select %is_gated, %w_gated0, %w_flat0 : index
   %w_count = index.assume %w_count0 [range(%w_count0, 1, 2147483647)] : index
   %x_view = buffer.view %x[%zero_offset] : buffer -> view<[%x_count]xf32>
   %w_view = buffer.view %weights[%zero_offset] : buffer -> view<[%w_count]xf32>
   %out_view = buffer.view %output[%zero_offset] : buffer -> view<[%count]xf32>
-  %is_gated = index.cmp eq, %gated, %c1 : index
   scf.if %in_bounds {
     %bounded = index.assume %linear [lt(%linear, %count)] : index
     %i0 = index.rem %bounded, %n_embd : index
@@ -484,8 +485,9 @@ kernel.def target(@ggml_binary_f32_gfx11_wave64) export("ggml_dsv4_hc_pre_f32") 
         %sig = scalar.divf %one_f, %den : f32
         scf.yield %sig : f32
       } else {
-        %w_ih0 = index.mul %ih, %n_tokens : index
-        %w_idx1 = index.add %w_ih0, %it : index
+        // weights [hc, n_tokens] contiguous: w = weights[ih + it*n_hc]
+        %w_it0 = index.mul %it, %n_hc : index
+        %w_idx1 = index.add %w_it0, %ih : index
         %w_idx = index.assume %w_idx1 [lt(%w_idx1, %w_count)] : index
         %wv = view.load %w_view[%w_idx] : view<[%w_count]xf32> -> f32
         scf.yield %wv : f32
@@ -501,7 +503,7 @@ kernel.def target(@ggml_binary_f32_gfx11_wave64) export("ggml_dsv4_hc_pre_f32") 
 }
 
 config.decl @ggml.dsv4_hc_comb.eps : f32
-config.decl @ggml.dsv4_hc_comb.n_iter : %value: index where [range(%value, 1, 16)]
+config.decl @ggml.dsv4_hc_comb.n_iter : %value: index where [range(%value, 1, 64)]
 
 // DeepSeek-V4 fused HC comb (GGML_OP_DSV4_HC_COMB, ggml-cpu/ops.cpp ggml_compute_forward_dsv4_hc_comb_f32):
 // per token: mixes[24]*scale[2] + base[24] -> per isrc-row softmax over idst + eps -> norm_cols ->

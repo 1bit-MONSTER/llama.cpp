@@ -579,7 +579,7 @@ static bool match_dsv4_hc_comb(const DispatchMatchContext & context, DispatchMat
     if (params == nullptr || mixes == nullptr || scale == nullptr || base == nullptr || output == nullptr) {
         return false;
     }
-    if (params->n_iter < 1 || params->n_iter > 15) {
+    if (params->n_iter < 1 || params->n_iter > 63) {
         return false;
     }
     if (mixes->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || base->type != GGML_TYPE_F32 ||
