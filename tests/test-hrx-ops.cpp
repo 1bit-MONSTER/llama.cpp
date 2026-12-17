@@ -8094,7 +8094,7 @@ static void add_cases(test_runner::Suite & suite) {
         run_arange_cpu_reference_case(0.0f, 8.0f, 1.0f, 8, "loom_libs:ggml_arange_f32");
     });
     add(suite, "ssm_scan.mamba2.small_k1.cpu_reference", [=] {
-        run_ssm_scan_cpu_reference_case(32, 8, 4, 2, 5, 2, 1, 4, true, false, "loom_libs:llm_ssm_scan_f32");
+        run_ssm_scan_cpu_reference_case(32, 8, 4, 2, 5, 2, 1, 4, true, false, expected_ssm_scan_route(1, false));
     });
     add(suite, "ssm_scan.mamba2.rollback.k4.cpu_reference", [=] {
         run_ssm_scan_cpu_reference_case(32, 8, 4, 2, 2, 1, 4, 3, true, false, "loom_libs:llm_ssm_scan_f32");
