@@ -7367,7 +7367,7 @@ static void run_ssm_scan_cpu_reference_case(int64_t d_state,
     };
     fixture c = build(cpu);
     fixture h = build(hrx);
-    require_kernel_subsequence(scheduled_kernel_sequence(h.graph), { expected_kernel });
+    require_ssm_scan_route(h.graph, expected_kernel);
 
     const int64_t d_inner = head_dim * n_head;
     const size_t xbc_elements =
