@@ -232,8 +232,8 @@ GraphTraversalOrder GraphTraversalOrder::build(const Graph & graph) {
     // node (a DIV) then overwrote the DIV's input before the DIV ran (engine #4625, test-fp8 --kv: the V cache received
     // the K projection). Such a pair keeps ggml's order: the later node also waits for the earlier one.
     std::vector<std::vector<size_t>> alias_dependents(nodes.size());
-    for (const auto & edge :
-         graph_alias_order_edges(graph, [](const Value & value) { return value.tensor; })) {
+    result.alias_order_edges_ = graph_alias_order_edges(graph, [](const Value & value) { return value.tensor; });
+    for (const auto & edge : result.alias_order_edges_) {
         alias_dependents[edge.first].push_back(edge.second);
         ++pending_inputs[edge.second];
     }

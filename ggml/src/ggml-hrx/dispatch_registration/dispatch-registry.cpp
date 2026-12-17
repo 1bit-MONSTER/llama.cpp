@@ -276,6 +276,26 @@ static void dispatch_log_match(const DispatchRegistration & registration) {
 // ("weight value 0 has conflicting resident layout requests", llama_decode ret = -3). Declining the match here lets the
 // next registration for the same root op - the native-format one - handle the node, so both consumers share a single
 // resident copy. Before this, moving the input layer onto the device was a hard failure rather than an option.
+// True when |candidate| covers the later node of an alias pair whose earlier node is neither covered by the same
+// match nor scheduled already. The root itself never is: the traversal only hands out a root whose pairs are done.
+static bool match_runs_ahead_of_alias_pair(const DispatchMatchContext & context, const DispatchMatch & candidate) {
+    if (context.alias_order_edges == nullptr || context.alias_order_edges->empty() ||
+        candidate.covered_nodes.size() < 2) {
+        return false;
+    }
+    const auto covers = [&](size_t node) {
+        return std::find(candidate.covered_nodes.begin(), candidate.covered_nodes.end(), node) !=
+               candidate.covered_nodes.end();
+    };
+    for (const auto & edge : *context.alias_order_edges) {
+        const bool earlier_done = edge.first < context.covered_nodes.size() && context.covered_nodes[edge.first];
+        if (!earlier_done && covers(edge.second) && !covers(edge.first)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool match_requests_packed_layout_of_natively_read_weight(const DispatchMatchContext & context,
                                                                 const DispatchMatch &        candidate,
                                                                 const char *                 registration_name) {
@@ -356,6 +376,13 @@ bool DispatchRegistry::match(const DispatchMatchContext & context,
         bool          matched = registration.matcher != nullptr && registration.matcher(context, candidate);
         if (matched && match_requests_packed_layout_of_natively_read_weight(context, candidate, registration.name)) {
             // engine #1316: see the helper - the next registration for this root op gets the node instead.
+            matched = false;
+        }
+        // A match must not run a node ahead of an earlier node whose bytes it overwrites (see alias_order_edges):
+        // the fused MUL_MAT + ADD of the K projection wrote Kcur over Qcur before the Q ROPE had read it, because
+        // ggml-alloc gives the three projections the same slot in turn (test-llama-archs llama4 / granite_swa on
+        // HRX0, engine #4625).
+        if (matched && match_runs_ahead_of_alias_pair(context, candidate)) {
             matched = false;
         }
         // AMD: a match whose weights cannot take the layout it asks for declines, so a narrower registration gets the node

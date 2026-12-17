@@ -38,9 +38,11 @@ static bool try_match_registration(const Graph &              graph,
                                    const DispatchTarget &     target,
                                    ValueId                    next_plan_value,
                                    DispatchMatch &            match,
-                                   DispatchMatchDiagnostics * diagnostics) {
+                                   DispatchMatchDiagnostics * diagnostics,
+                                   const std::vector<std::pair<size_t, size_t>> * alias_order_edges = nullptr) {
     const DispatchMatchContext context = {
         graph, node, node_index, covered_nodes, plan, next_plan_value, nullptr, target.row64_weight_policy,
+        alias_order_edges,
     };
     return registry.match(context, match, diagnostics);
 }
@@ -393,7 +395,7 @@ bool DispatchScheduler::schedule_graph(Graph &                       graph,
                                                                       plan_.completion_counter_requests.size()));
         DispatchMatchDiagnostics match_diagnostics;
         if (!try_match_registration(graph, node, i, covered_nodes, plan_, *registry, target, next_plan_value, match,
-                                    &match_diagnostics)) {
+                                    &match_diagnostics, &traversal.alias_order_edges())) {
             if (can_elide_node(graph, *node, covered_nodes)) {
                 pending_diagnostics.append(match.status);
                 covered_nodes[i] = true;

@@ -22,12 +22,15 @@
 // The graph below is that chunk: out_v = DIV(v, scale), out_k = MUL_MAT(w, x), no value in common. The tensors get
 // addresses by hand (nothing here reads them), once with out_k on v's bytes and once apart.
 
+#include "dispatch/dispatch-scheduler.h"
 #include "graph/graph-traversal.h"
 #include "graph/graph.h"
+#include "kernel-corpus/kernel-corpus.h"
 #include "ggml.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <string>
 
 static int g_failures = 0;
 
@@ -107,6 +110,70 @@ static chunk_order run(layout how) {
     return result;
 }
 
+// The second form of the same hazard (test-llama-archs llama4 / granite_swa on HRX0): a fused match covers the later
+// node. q = ADD(MUL_MAT(wq, x), bq) is read by a SCALE; k = ADD(MUL_MAT(wk, x), bk) comes after it in ggml's order and
+// ggml-alloc has given k the bytes of q. The K MUL_MAT is a ready root and common.mul_mat_postops would cover the K
+// ADD with it, writing k over q before the SCALE has read q. Returns how many MUL_MAT + bias kernels the plan holds,
+// or -1 when the graph does not schedule.
+static int fused_bias_kernels(bool k_on_q) {
+    ggml_init_params ip = {};
+    ip.mem_size         = 32u * 1024u * 1024u;
+    ip.no_alloc         = true;
+    ggml_context * ctx  = ggml_init(ip);
+
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 64);
+    ggml_tensor * wq   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 256);
+    ggml_tensor * bq   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+    ggml_tensor * wk   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 256);
+    ggml_tensor * bk   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+    ggml_tensor * q_mm = ggml_mul_mat(ctx, wq, x);
+    ggml_tensor * q    = ggml_add(ctx, q_mm, bq);
+    ggml_tensor * q_rd = ggml_scale(ctx, q, 2.0f);
+    ggml_tensor * k_mm = ggml_mul_mat(ctx, wk, x);
+    ggml_tensor * k    = ggml_add(ctx, k_mm, bk);
+    ggml_set_output(q);
+    ggml_set_output(q_rd);
+    ggml_set_output(k);
+
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, q_rd);
+    ggml_build_forward_expand(graph, k);
+
+    const uintptr_t base = 0x20000000;
+    const uintptr_t slot = 0x20000;   // one [256, 64] f32 tensor is 0x10000 bytes
+    x->data    = reinterpret_cast<void *>(base);
+    wq->data   = reinterpret_cast<void *>(base + 1 * slot);
+    bq->data   = reinterpret_cast<void *>(base + 3 * slot);
+    wk->data   = reinterpret_cast<void *>(base + 4 * slot);
+    bk->data   = reinterpret_cast<void *>(base + 6 * slot);
+    q_mm->data = reinterpret_cast<void *>(base + 7 * slot);
+    q->data    = q_mm->data;   // ggml-alloc runs the ADD in place
+    q_rd->data = reinterpret_cast<void *>(base + 8 * slot);
+    k_mm->data = reinterpret_cast<void *>(base + (k_on_q ? 7 : 9) * slot);
+    k->data    = k_mm->data;
+
+    int                          count    = -1;
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    ggml::hrx::DispatchScheduler scheduler;
+    if (imported.valid() && scheduler.schedule_graph(imported.graph, { "gfx1151" })) {
+        count = 0;
+        for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
+            const ggml::hrx::KernelResolveResult resolved = ggml::hrx::resolve_kernel_definition(
+                ggml::hrx::get_qwen_kernel_corpus(), "gfx1151", dispatch.kernel.kernel_id);
+            if (resolved.found() &&
+                ggml::hrx::kernel_definition_name(*resolved.definition) == "loom_libs:ggml_mul_mat_bias_f32_f32_wmma") {
+                ++count;
+            }
+        }
+    } else {
+        for (const std::string & error : scheduler.plan().status.errors()) {
+            std::fprintf(stderr, "schedule error: %s\n", error.c_str());
+        }
+    }
+    ggml_free(ctx);
+    return count;
+}
+
 int main() {
     // apart: no shared bytes, so the root goes first as it always did. This arm is what makes the next one a test:
     // without it "DIV first" could simply be the index order.
@@ -134,6 +201,14 @@ int main() {
     CHECK(unallocated.imported);
     CHECK(unallocated.edges == 0 && unallocated.signature == 0);
     CHECK(unallocated.mul_mat_at < unallocated.div_at);
+
+    // a fused match must not cover the later node of a pair whose earlier node has not run: apart, both projections
+    // take the fused MUL_MAT + bias kernel; with k on q's bytes only the Q projection may
+    const int fused_apart = fused_bias_kernels(false);
+    const int fused_on_q  = fused_bias_kernels(true);
+    std::printf("fused MUL_MAT + bias kernels: apart %d, k on q %d\n", fused_apart, fused_on_q);
+    CHECK(fused_apart == 2);
+    CHECK(fused_on_q == 1);
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test-hrx-alias-order: %d check(s) failed\n", g_failures);
