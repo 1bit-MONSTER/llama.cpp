@@ -30,9 +30,6 @@
 #include <cstdlib>
 #include <cstring>
 
-#ifdef GGML_HRX_HIP_ADDON
-#    include "hip/hip-code-objects.h"
-#endif
 
 namespace ggml::hrx {
 
@@ -152,12 +149,12 @@ inline int rope_generic_kernel_mode(const RopeParams & params) {
 }
 
 // Routed-expert weight types that the HRX MUL_MAT_ID kernels cannot execute
-// correctly, so the scheduler must keep the expert GEMM on CPU: none in a
-// no-addon build -- the Loom WMMA path dequantizes IQ4_NL (the codebook lookup,
-// the XOR-12 nibble remap removed) and IQ2_S (ggml_iq2s_f32_vector4) through the
-// shared f16 dequantizer in dequant.loom, and the contraction rule (input_size
-// % 256) is the other half of this function. With the HIP add-on IQ2_S is
-// refused by type here and allowed at run time only through mul_mat_id_iq2s_on_hip.
+// correctly, so the scheduler must keep the expert GEMM on CPU: none -- the Loom
+// WMMA path dequantizes IQ4_NL (the codebook lookup, the XOR-12 nibble remap
+// removed) and IQ2_S (ggml_iq2s_f32_vector4) through the shared f16 dequantizer
+// in dequant.loom (#674, #676), and the add-on's HIP kernels win on priority
+// where they exist. The contraction width is the other half of the rule
+// (mul_mat_id_requires_cpu below / mul_mat_id_input_size_supported).
 inline bool mul_mat_id_weight_type_requires_cpu(ggml_type type) {
     // One body, two callers: the scheduler asks this per node, and the loader asks it from GGUF metadata before the
     // weights load -- `ggml::hrx::mul_mat_id_weight_type_refused`, in mul-mat-id-admission.h, carries the table and its
@@ -167,67 +164,14 @@ inline bool mul_mat_id_weight_type_requires_cpu(ggml_type type) {
     return ggml::hrx::mul_mat_id_weight_type_refused(type);
 }
 
-#ifdef GGML_HRX_HIP_ADDON
-// True when the add-on prefill GEMM code object carries the IQ2_S routed-expert kernels (plain and gate/up
-// SwiGLU). Looked up by export name in the embedded code object (translated through hip_addon_kernel_symbol),
-// so the answer does not depend on when the dispatch registry is built.
-inline bool hip_addon_has_iq2s_prefill() {
-    static const bool present = [] {
-        for (const char * target : { "gfx1151", "gfx1100" }) {
-            size_t       size = 0;
-            const void * data = hip_code_object_data("hrx_prefill_gemm", target, &size);
-            if (data == nullptr || size == 0) {
-                continue;
-            }
-            const char * bytes = static_cast<const char *>(data);
-            bool         all   = true;
-            for (const char * kernel : { "hrx_prefill_mmid_iq2_s_m64_w4", "hrx_prefill_mmid_swiglu_iq2_s_m64_w4" }) {
-                // the add-on may compile it under another symbol (hip-code-objects.h)
-                const char * name  = hip_addon_kernel_symbol(kernel);
-                const size_t n     = std::strlen(name) + 1;  // with the terminator: an exact symbol-table entry
-                bool         found = false;
-                for (size_t i = 0; !found && i + n <= size; ++i) {
-                    found = bytes[i] == name[0] && std::memcmp(bytes + i, name, n) == 0;
-                }
-                all = all && found;
-            }
-            if (all) {
-                return true;
-            }
-        }
-        return false;
-    }();
-    return present;
-}
-
-// IQ2_S routed experts (Qwen3.8-Flash-Next UD-IQ3_XXS gate / up) run on the add-on IQ2_S prefill GEMM when the
-// code object has it, at every batch size: the loader probes support with a 512-token MUL_MAT_ID and then places
-// the expert weights in HRX memory, where a CPU decode is far slower (UD-IQ3_XXS tg128 12.82 -> 0.64 tok/s with
-// one-token batches left on the CPU). GGML_HRX_HIP_IQ2S_MIN_TOKENS (default 1) raises the floor; the add-on
-// matcher reads the same variable.
-inline int64_t iq2s_min_tokens() {
-    static const int64_t value = [] {
-        const char * env = std::getenv("GGML_HRX_HIP_IQ2S_MIN_TOKENS");
-        const int64_t v  = env == nullptr || *env == '\0' ? 1 : std::atoll(env);
-        return v < 1 ? int64_t{ 1 } : v;
-    }();
-    return value;
-}
-
-inline bool mul_mat_id_iq2s_on_hip(const ggml_tensor * op) {
-    const ggml_tensor * ids = op->src[2];
-    return op->src[0]->ne[0] % 256 == 0 && ids != nullptr && ids->ne[1] >= iq2s_min_tokens() &&
-           hip_addon_has_iq2s_prefill();
-}
-#endif
 
 // Whole-node decision for whether a MUL_MAT_ID must stay on CPU. No weight type is refused any more
 // (mul_mat_id_weight_type_requires_cpu -> mul_mat_id_weight_type_refused: IQ4_NL and IQ2_S both decode on the in-tree
-// Loom WMMA path, and the add-on's HIP kernels win on priority where they exist). Without the HIP add-on the
-// contraction width is the per-format table the matcher takes (mul_mat_id_input_size_supported), not the blanket 256
-// that kept 17 catalogue rows / 12 files off HRX (BACKLOG 12-17, st-q4nx item 2); with the add-on the mmid takes
-// input_size % 32, and IQ2_S's % 256 rule is the loader admission's (a valid IQ2_S tensor is a multiple of its
-// 256-value block anyway, and where mul_mat_id_iq2s_on_hip says no the in-tree fallback decodes it).
+// Loom WMMA path, and the add-on's HIP kernels win on priority where they exist). The contraction width is the
+// per-format table the matcher takes (mul_mat_id_input_size_supported), in BOTH build types -- the add-on MUL_MAT_ID
+// matchers apply the same 256..32768 + per-format modulus; the old blanket % 256 kept 17 catalogue rows / 12 files
+// off HRX without the add-on (BACKLOG 12-17, st-q4nx item 2), and B1 of the fork #673 review (13:13) closed the
+// add-on half: the admission and the scheduler no longer admit a width no matcher runs.
 inline bool mul_mat_id_requires_cpu(const ggml_tensor * op) {
     if (op == nullptr || op->op != GGML_OP_MUL_MAT_ID || op->src[0] == nullptr) {
         return false;
@@ -236,13 +180,9 @@ inline bool mul_mat_id_requires_cpu(const ggml_tensor * op) {
     if (mul_mat_id_weight_type_requires_cpu(weight->type)) {
         return true;
     }
-#ifndef GGML_HRX_HIP_ADDON
     if (!mul_mat_id_input_size_supported(weight->type, weight->ne[0])) {
         return true;
     }
-#else
-    (void) weight;
-#endif
     return false;
 }
 

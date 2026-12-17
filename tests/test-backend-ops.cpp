@@ -15191,6 +15191,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 37, 2, false, 65, n, 256));
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 4, 2, false, 512, 17, 512));
+    // BACKLOG 12-17 (st-q4nx item 2 / fork #673 review B2): eval-mode MUL_MAT_ID cases for the (type, width) pairs
+    // the per-format admission now takes off the 256 grid -- q8_0 at 640/704/896/1152 (the motivating type: Mellum
+    // Q8_0 experts at 896, Qwen3.8-Flash-Next down at 640), q5_1 at 704/1408, q4_1 at 640 (32-grid, off 256), nvfp4
+    // and q2_0 at 640, and a negative q8_0 at 224 (below the range: the HRX matcher must decline it).
+    {
+        const struct { ggml_type type_a; int64_t k; } newly_admitted[] = {
+            { GGML_TYPE_Q8_0, 640 },
+            { GGML_TYPE_Q8_0, 704 },
+            { GGML_TYPE_Q8_0, 896 },
+            { GGML_TYPE_Q8_0, 1152 },
+            { GGML_TYPE_Q5_1, 704 },
+            { GGML_TYPE_Q5_1, 1408 },
+            { GGML_TYPE_Q4_1, 640 },
+            { GGML_TYPE_NVFP4, 640 },
+            { GGML_TYPE_Q2_0, 640 },
+            { GGML_TYPE_Q8_0, 224 },   // negative: below range(256, 32768)
+        };
+        for (const auto & c : newly_admitted) {
+            test_cases.emplace_back(new test_mul_mat_id(c.type_a, GGML_TYPE_F32, 32, 4, false, 512, 8, c.k));
+        }
+    }
+
+
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 16, 4, true, 72, 13, 512));
 
     // Ragged expert slices, strided routing IDs and broadcast activations.

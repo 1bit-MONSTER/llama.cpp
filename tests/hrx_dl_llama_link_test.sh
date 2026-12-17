@@ -26,19 +26,25 @@ set -uo pipefail
 
 lib=${1:?usage: hrx_dl_llama_link_test.sh <path to libllama.so>}
 if [ ! -e "$lib" ]; then
-    echo "no libllama at $lib"
-    exit 4
+    echo "FAIL no libllama at $lib"
+    exit 1
 fi
 if ! command -v nm >/dev/null 2>&1; then
     echo "nm not available; skipping the undefined-symbol check"
     exit 77
 fi
 
-# mangled and demangled forms: the modules' namespace is ggml::hrx
-undef=$(nm -D --undefined-only "$lib" 2>/dev/null | awk '{print $NF}' | grep -E '^_ZN4ggml3hrx|^ggml::hrx' || true)
-if [ -n "$undef" ]; then
+# Demangled names (nm -C): the modules' namespace is ggml::hrx. An nm that cannot read the library is a FAILURE --
+# an empty answer from a broken tool must not read as "no undefined symbols" (fork #673 review 13:13).
+undef=$(nm -D -C --undefined-only "$lib" 2>&1) || {
+    echo "FAIL nm could not read $lib:"
+    printf '%s\n' "$undef" | head -3
+    exit 1
+}
+hits=$(printf '%s\n' "$undef" | grep 'ggml::hrx' || true)
+if [ -n "$hits" ]; then
     echo "FAIL libllama references ggml-hrx symbols (a DL=ON build loads that module at run time):"
-    printf '  %s\n' $undef
+    printf '  %s\n' $hits
     exit 1
 fi
 echo "ok   libllama has no undefined ggml-hrx symbol (DL module boundary clean)"

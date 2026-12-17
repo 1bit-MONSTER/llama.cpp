@@ -9,18 +9,18 @@
 // answer at all -- which is the property the fix claims ("decided before the weights load").
 //
 // Shapes are real in the sense that ggml rejects a ne0 that is not a whole number of blocks, so Q2_0/Q4_K/IQ2_S carry
-// their own block sizes. The two arms that differ by build configuration say so out loud: with the HIP add-on the Q2_0
-// expert GEMM is placeable (the add-on mmid carries its code book) and the Loom WMMA 256-multiple constraint does not
-// exist, so the arm that expects a refusal there is compiled out.
+// their own block sizes. The rule is the same in both build types now (fork #673 review B1, 13:13): no weight type is
+// refused, and the contraction width is the per-format matcher table (mul_mat_id_input_size_supported) -- every
+// add-on MUL_MAT_ID matcher builds on common_match_mul_mat_id_any_format, which applies the same table.
 
 // BACKLOG 12-17 (st-q4nx items 1 and 2 for #4611), on top of #674/#676:
-//   * no-addon builds still asked a blanket `ne0 % 256 == 0` of every routed-expert type and refused 12 catalogue
-//     files / 17 rows (Q5_0/Q5_1/Q8_0/MXFP4 at ne0 704..2880, all % 32; NVFP4 at % 64) although the Loom WMMA
-//     MUL_MAT_ID kernel declares multiple_of(32) and its matcher takes the per-format table. The admission now
-//     applies the same table (mul_mat_id_input_size_supported);
+//   * the admission asked a blanket `ne0 % 256 == 0` of every routed-expert type and refused 12 catalogue files / 17
+//     rows (Q5_0/Q5_1/Q8_0/MXFP4 at ne0 704..2880, all % 32; NVFP4 at % 64) although the Loom WMMA MUL_MAT_ID kernel
+//     declares multiple_of(32) and its matcher takes the per-format table. The admission now applies the same table
+//     (mul_mat_id_input_size_supported) in both builds;
 //   * add-on builds refused every IQ2_S routed expert by type; no type is refused any more (the in-tree Loom path
-//     decodes IQ2_S -- #676 -- and the add-on kernels win on priority), only IQ2_S's contraction stays a multiple of
-//     256 (mul_mat_id_iq2s_on_hip).
+//     decodes IQ2_S -- #676 -- and the add-on kernels win on priority), and IQ2_S's 256-value block is the table's
+//     default % 256 branch.
 
 #include "ggml.h"
 #include "gguf.h"
@@ -126,13 +126,13 @@ int main() {
         check(!mul_mat_id_input_size_supported(GGML_TYPE_Q8_0, 32800), "table: Q8_0 refuses 32800 (above 32768)");
     }
 
-    // 1b. The refusal for a width the table does not take, on the no-addon build: Q8_0 at 224 is a whole number of
-    //     its 32-value blocks but below the kernels' range(256, 32768).
+    // 1b. The refusal for a width the table does not take, in both build types: Q8_0 at 224 is a whole number of its
+    //     32-value blocks but below the kernels' range(256, 32768) (fork #673 review B1: the add-on admits no width
+    //     the table does not).
     {
         gguf_context * gguf = write_and_read(path_a, { { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, 224 } });
         const std::string refusal = ggml::hrx::mul_mat_id_metadata_refusal(gguf);
-#ifndef GGML_HRX_HIP_ADDON
-        check(!refusal.empty(), "Q8_0 expert with a 224-wide contraction is refused without the HIP add-on");
+        check(!refusal.empty(), "Q8_0 expert with a 224-wide contraction is refused in this build");
         check(contains(refusal, "blk.0.ffn_gate_exps.weight"), "the refusal names the tensor");
         check(contains(refusal, "q8_0"), "the refusal names the type (ggml_type_name: \"q8_0\")");
         check(contains(refusal, "ne0=224"), "the refusal names the contraction");
@@ -140,15 +140,12 @@ int main() {
         check(contains(refusal, "GGML_HRX_STRICT=0"), "the refusal names the escape that works");
         check(contains(refusal, "1 of 1 routed-expert tensors"), "the refusal counts the tensors");
         std::printf("  line: %s\n", refusal.c_str());
-#else
-        check(refusal.empty(), "with the add-on the mmid takes the width: 224 is admitted");
-#endif
         gguf_free(gguf);
     }
 
     // 2. IQ2_S: no type is refused any more (#676 gave the in-tree Loom path the IQ2_S dequant; with the add-on the
     //    HIP kernels win on priority), so a 512-wide IQ2_S expert is admitted in BOTH configurations. Its contraction
-    //    stays a multiple of 256 (mul_mat_id_iq2s_on_hip; IQ2_S is a 256-value block).
+    //    stays a multiple of 256 -- the table's default branch, IQ2_S being a 256-value block.
     {
         gguf_context * gguf = write_and_read(path_b, { { "blk.3.ffn_up_exps.weight", GGML_TYPE_IQ2_S, 512 } });
         const std::string refusal = ggml::hrx::mul_mat_id_metadata_refusal(gguf);
@@ -160,17 +157,13 @@ int main() {
         check(ggml::hrx::mul_mat_id_placement_of(GGML_TYPE_IQ2_S, 640) == ggml::hrx::mul_mat_id_placement::contraction,
               "table: IQ2_S at ne0=640 is refused as a contraction (% 256)");
         const std::string r640 = ggml::hrx::mul_mat_id_refusal_message("blk.3.ffn_up_exps.weight", GGML_TYPE_IQ2_S, 640, 1, 1);
-#ifdef GGML_HRX_HIP_ADDON
-        check(contains(r640, "multiple of 256"), "the IQ2_S contraction refusal names the % 256 rule (add-on)");
-#else
-        check(contains(r640, "%256"), "the IQ2_S contraction refusal names the per-format width rule (no-addon)");
-#endif
+        check(contains(r640, "%256"), "the IQ2_S contraction refusal names the per-format width rule");
     }
 
     // 2b. IQ4_NL is placeable in BOTH configurations: with the add-on its real code book runs on HIP, without the
     //     add-on the Loom WMMA path dequantizes it through the shared f16 IQ4_NL codebook (dequant.loom's
-    //     ggml_iq4nl_f32_vector4 -> table lookup, the XOR-12 nibble remap is gone). A 512-wide contraction passes the
-    //     no-addon 256-multiple clause, so the weight type is the only clause this asks.
+    //     ggml_iq4nl_f32_vector4 -> table lookup, the XOR-12 nibble remap is gone). 512 % 32 == 0 and in range, so
+    //     the per-format table admits it.
     {
         gguf_context * gguf = write_and_read(path_b, { { "blk.3.ffn_up_exps.weight", GGML_TYPE_IQ4_NL, 512 } });
         const std::string refusal = ggml::hrx::mul_mat_id_metadata_refusal(gguf);
@@ -196,74 +189,67 @@ int main() {
     // 4. The same answer through the REAL loader: not the metadata helper, but the object `load_tensors` holds, built on
     //    the same file with a sparse hole where the weights would be. This is the point of the fix -- the loader knows
     //    enough to refuse before it reads a byte -- so it is asserted against the loader itself rather than a model of it.
-    //    A dense Q2_0 expert here, because the claim is about the loader path, not about one shape.
+    //    Two shapes: Q8_0 at 224 (below the range) refused, Q8_0 at 704 (the Qwen3.8-Flash-Next down width) admitted.
     {
-        const char * path_d = "test-hrx-mmid-admission-d.gguf";
+        const struct { ggml_type type; int64_t ne0; bool expect_refusal; const char * what; } cases[] = {
+            { GGML_TYPE_Q8_0, 224, true,  "refused (224 is below range 256..32768)" },
+            { GGML_TYPE_Q8_0, 704, false, "admitted (704 % 32 == 0, in range)" },
+        };
+        for (const auto & c : cases) {
+            const char * path_d = "test-hrx-mmid-admission-d.gguf";
 
-        ggml_init_params params = { 1024 * 1024, nullptr, false };
-        ggml_context * tmp = ggml_init(params);
-        struct gguf_context * w = gguf_init_empty();
-        gguf_set_val_str(w, "general.architecture", "llama");
-        gguf_set_val_u32(w, "llama.block_count", 1);
-        gguf_set_val_u32(w, "llama.context_length", 64);
-#ifdef GGML_HRX_HIP_ADDON
-        // add-on: nothing routed-expert is refused by type any more and a valid IQ2_S tensor is a multiple of its
-        // 256-value block, so the loader admits the pack
-        const enum ggml_type loader_type    = GGML_TYPE_IQ2_S;
-        const int64_t         loader_ne0     = 512;
-        const bool            expect_refusal = false;
-#else
-        // no-addon: Q8_0 at 224 is a whole number of 32-value blocks but below the kernels' range 256..32768
-        const enum ggml_type loader_type    = GGML_TYPE_Q8_0;
-        const int64_t         loader_ne0     = 224;
-        const bool            expect_refusal = true;
-#endif
-        ggml_tensor * tensor = ggml_new_tensor_2d(tmp, loader_type, loader_ne0, 8);
-        ggml_set_name(tensor, "blk.0.ffn_gate_exps.weight");
-        gguf_add_tensor(w, tensor);
-        gguf_write_to_file(w, path_d, /*only_meta =*/ true);
-        gguf_free(w);
-        ggml_free(tmp);
+            ggml_init_params params = { 1024 * 1024, nullptr, false };
+            ggml_context * tmp = ggml_init(params);
+            struct gguf_context * w = gguf_init_empty();
+            gguf_set_val_str(w, "general.architecture", "llama");
+            gguf_set_val_u32(w, "llama.block_count", 1);
+            gguf_set_val_u32(w, "llama.context_length", 64);
+            ggml_tensor * tensor = ggml_new_tensor_2d(tmp, c.type, c.ne0, 8);
+            ggml_set_name(tensor, "blk.0.ffn_gate_exps.weight");
+            gguf_add_tensor(w, tensor);
+            gguf_write_to_file(w, path_d, /*only_meta =*/ true);
+            gguf_free(w);
+            ggml_free(tmp);
 
-        gguf_init_params read_params = { /*.no_alloc =*/ true, /*.ctx      =*/ nullptr };
-        struct gguf_context * meta = gguf_init_from_file(path_d, read_params);
-        check(meta != nullptr, "the metadata-only file reads back");
+            gguf_init_params read_params = { /*.no_alloc =*/ true, /*.ctx      =*/ nullptr };
+            struct gguf_context * meta = gguf_init_from_file(path_d, read_params);
+            check(meta != nullptr, "the metadata-only file reads back");
 
-        // The loader validates that each tensor's data lies inside the file, so give it the file the metadata describes:
-        // a sparse hole, no bytes written, no space charged.
-        if (meta != nullptr) {
-            int64_t need = (int64_t) gguf_get_data_offset(meta);
-            for (int64_t i = 0; i < gguf_get_n_tensors(meta); ++i) {
-                need += (int64_t) gguf_get_tensor_size(meta, i);
-            }
-            FILE * pad = std::fopen(path_d, "r+b");
-            if (pad != nullptr) {
-                const int truncated = ftruncate(fileno(pad), (off_t) need + 4096);
-                std::fclose(pad);
-                check(truncated == 0, "the file is padded to the size its metadata describes (sparse)");
-
-                FILE * file = std::fopen(path_d, "rb");
-                std::vector<std::string> splits;
-                llama_model_loader ml(meta, nullptr, nullptr, path_d, splits, file, LLAMA_LOAD_MODE_MMAP,
-                                      /*check_tensors =*/ false, /*no_alloc =*/ true, /*load_mtp =*/ false,
-                                      nullptr, nullptr, 0);
-                check(ml.n_tensors == 1, "the loader sees the expert tensor in its metadata map");
-
-                const std::string refusal = llama_hrx_expert_admission_refusal(ml);
-                check(expect_refusal == !refusal.empty(),
-                      expect_refusal ? "the loader path refuses the pack" : "the loader path admits the pack");
-                if (expect_refusal) {
-                    check(contains(refusal, "blk.0.ffn_gate_exps.weight"), "the loader refusal names the tensor");
-                    check(contains(refusal, "ne0=224"), "the loader refusal names the contraction");
-                    std::printf("  line: %s\n", refusal.c_str());
+            if (meta != nullptr) {
+                int64_t need = (int64_t) gguf_get_data_offset(meta);
+                for (int64_t i = 0; i < gguf_get_n_tensors(meta); ++i) {
+                    need += (int64_t) gguf_get_tensor_size(meta, i);
                 }
-                std::fclose(file);
+                FILE * pad = std::fopen(path_d, "r+b");
+                if (pad != nullptr) {
+                    const int truncated = ftruncate(fileno(pad), (off_t) need + 4096);
+                    std::fclose(pad);
+                    check(truncated == 0, "the file is padded to the size its metadata describes (sparse)");
+
+                    FILE * file = std::fopen(path_d, "rb");
+                    std::vector<std::string> splits;
+                    llama_model_loader ml(meta, nullptr, nullptr, path_d, splits, file, LLAMA_LOAD_MODE_MMAP,
+                                          /*check_tensors =*/ false, /*no_alloc =*/ true, /*load_mtp =*/ false,
+                                          nullptr, nullptr, 0);
+                    check(ml.n_tensors == 1, "the loader sees the expert tensor in its metadata map");
+
+                    const std::string refusal = llama_hrx_expert_admission_refusal(ml);
+                    check(c.expect_refusal == !refusal.empty(),
+                          c.expect_refusal ? "the loader path refuses the pack -- Q8_0 224" : "the loader path admits the pack -- Q8_0 704");
+                    if (c.expect_refusal && !refusal.empty()) {
+                        check(contains(refusal, "blk.0.ffn_gate_exps.weight"), "the loader refusal names the tensor");
+                        check(contains(refusal, "ne0=224"), "the loader refusal names the contraction");
+                        std::printf("  line: %s\n", refusal.c_str());
+                    }
+                    (void) c.what;
+                    std::fclose(file);
+                }
             }
+            if (meta != nullptr) {
+                gguf_free(meta);
+            }
+            std::remove(path_d);
         }
-        if (meta != nullptr) {
-            gguf_free(meta);
-        }
-        std::remove(path_d);
     }
 
     std::remove(path_a);
