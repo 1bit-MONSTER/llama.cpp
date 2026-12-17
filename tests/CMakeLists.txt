@@ -648,6 +648,13 @@ if (GGML_HRX_HIP_ADDON_DIR)
     target_compile_definitions(test-hrx-mmid-admission PRIVATE GGML_HRX_HIP_ADDON)
 endif()
 add_test(NAME test-hrx-mmid-admission COMMAND test-hrx-mmid-admission)
+# fork #673 review (12-17, cl-qkern): a GGML_BACKEND_DL=ON build -- the release shape -- loads ggml-hrx as a MODULE,
+# so libllama must not reference a symbol only the module defines (libllama linked against
+# ggml::hrx::hrx_hip_addon_has_iq2s() only at link time: "undefined reference" in the DL+add-on tree).
+if (GGML_BACKEND_DL AND TARGET llama AND GGML_HRX_HIP_ADDON_DIR)
+    add_test(NAME hrx_dl_llama_link COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/hrx_dl_llama_link_test.sh $<TARGET_FILE:llama>)
+    set_tests_properties(hrx_dl_llama_link PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
