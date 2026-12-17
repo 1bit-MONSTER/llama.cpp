@@ -1918,26 +1918,62 @@ static bool ssm_scan_state_copy_supported(const ggml_tensor * op) {
         }
     }
     // A packed destination belongs to the existing copy_f32 matcher.
-    const bool packed_target = ggml_is_contiguous(target);
-    if (packed_target) {
+    if (ggml_is_contiguous(target)) {
         return false;
     }
-    // Walk the source view chain to its SSM_SCAN producer; the source must be a view, not the SSM_SCAN output itself.
-    const ggml_tensor * root = source;
-    while (root->view_src != nullptr) {
-        root = root->view_src;
-    }
-    if (root == source || root->op != GGML_OP_SSM_SCAN) {
+    // Mirror the matcher's producer chain exactly: one VIEW step directly on the SSM_SCAN output.
+    if (source->view_src == nullptr || source->view_src->op != GGML_OP_SSM_SCAN) {
         return false;
     }
-    const int64_t max_elems = ggml::hrx::kSsmScanMaxElements;
-    if (ggml_nelements(source) <= 0 || ggml_nelements(source) > max_elems ||
+    // Distinct storage: the source tail view and the destination cache view do not share a storage root.
+    const ggml_tensor * target_root = target;
+    while (target_root->view_src != nullptr) {
+        target_root = target_root->view_src;
+    }
+    if (target_root == source || target_root == source->view_src) {
+        return false;
+    }
+    if (target->ne[0] <= 0 || target->ne[1] <= 0 || target->ne[2] <= 0 ||
+        (target->ne[2] > 1 && source->nb[2] != source->nb[1] * static_cast<size_t>(source->ne[1]))) {
+        return false;
+    }
+    const int64_t max_elems_i = static_cast<int64_t>(ggml::hrx::kSsmScanMaxElements) - 1;
+    const uint64_t max_elems  = static_cast<uint64_t>(max_elems_i);
+    uint64_t element_count    = 1;
+    const auto stride_elements = [max_elems](uint64_t bytes, uint64_t & out) {
+        if (bytes % sizeof(float) != 0) {
+            return false;
+        }
+        out = bytes / sizeof(float);
+        return out <= max_elems;
+    };
+    uint64_t s_nb1 = 0, s_nb2 = 0, d_nb1 = 0, d_nb2 = 0;
+    if (!stride_elements(source->nb[1], s_nb1) || !stride_elements(source->nb[2], s_nb2) ||
+        !stride_elements(target->nb[1], d_nb1) || !stride_elements(target->nb[2], d_nb2)) {
+        return false;
+    }
+    for (const int64_t factor : { target->ne[0], target->ne[1], target->ne[2] }) {
+        const uint64_t f = static_cast<uint64_t>(factor);
+        if (factor <= 0 || static_cast<uint64_t>(factor) > max_elems || element_count > max_elems / f) {
+            return false;
+        }
+        element_count *= f;
+    }
+    if (ggml_nelements(source) <= 0 || ggml_nelements(source) > max_elems_i ||
         ggml_nelements(source) != ggml_nelements(target) ||
-        target->nb[1] > static_cast<size_t>(max_elems) * sizeof(float) ||
-        target->nb[2] > static_cast<size_t>(max_elems) * sizeof(float)) {
+        ggml_nelements(source) != static_cast<int64_t>(element_count)) {
         return false;
     }
-    const size_t max_bytes = static_cast<size_t>(max_elems) * sizeof(float);
+    const uint64_t max_src = (static_cast<uint64_t>(target->ne[0]) - 1) +
+                             (static_cast<uint64_t>(target->ne[1]) - 1) * s_nb1 +
+                             (static_cast<uint64_t>(target->ne[2]) - 1) * s_nb2;
+    const uint64_t max_dst = (static_cast<uint64_t>(target->ne[0]) - 1) +
+                             (static_cast<uint64_t>(target->ne[1]) - 1) * d_nb1 +
+                             (static_cast<uint64_t>(target->ne[2]) - 1) * d_nb2;
+    if (max_src > max_elems || max_dst > max_elems) {
+        return false;
+    }
+    const size_t max_bytes = max_elems * sizeof(float);
     if (ggml_nbytes(source) == 0 || ggml_nbytes(source) > max_bytes || ggml_nbytes(op) == 0 ||
         ggml_nbytes(op) > max_bytes) {
         return false;

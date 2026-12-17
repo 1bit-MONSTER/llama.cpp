@@ -513,7 +513,9 @@ static bool match_copy_strided_dest_f32_dispatch(const DispatchMatchContext & co
     const int64_t n1        = target->ne[1];
     const int64_t n2        = target->ne[2];
     uint64_t element_count = 1;
-    const uint64_t max_elems = static_cast<uint64_t>(kSsmScanMaxElements);
+    // Clamp to max_elems - 1: every extent/stride/offset is an index or count admitted into the kernel's
+    // range(..., 134217727) assumes.
+    const uint64_t max_elems = static_cast<uint64_t>(kSsmScanMaxElements) - 1;
     for (const int64_t factor : { row_width, n1, n2 }) {
         const uint64_t f = static_cast<uint64_t>(factor);
         if (f == 0 || element_count > max_elems / f) {
@@ -531,6 +533,11 @@ static bool match_copy_strided_dest_f32_dispatch(const DispatchMatchContext & co
     uint64_t s_nb1 = 0, s_nb2 = 0, d_nb1 = 0, d_nb2 = 0;
     if (!stride_elements(source->nb[1], s_nb1) || !stride_elements(source->nb[2], s_nb2) ||
         !stride_elements(target->nb[1], d_nb1) || !stride_elements(target->nb[2], d_nb2)) {
+        return false;
+    }
+    // With ne2 > 1 the source's dim-2 stride is part of the packed layout; check it explicitly (with
+    // ne2 == 1 the kernel's i2 is always 0, and the raw byte stride above is still validated).
+    if (source->ne[2] > 1 && source->nb[2] != source->nb[1] * static_cast<size_t>(source->ne[1])) {
         return false;
     }
     const uint64_t max_bytes = max_elems * sizeof(float);
