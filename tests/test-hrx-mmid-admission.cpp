@@ -125,6 +125,20 @@ int main() {
         gguf_free(gguf);
     }
 
+    // 2b. IQ4_NL is placeable in BOTH configurations: with the add-on its real code book runs on HIP, without the
+    //     add-on the Loom WMMA path dequantizes it through the shared f16 IQ4_NL codebook (dequant.loom's
+    //     ggml_iq4nl_f32_vector4 -> table lookup, the XOR-12 nibble remap is gone). A 512-wide contraction passes the
+    //     no-addon 256-multiple clause, so the weight type is the only clause this asks.
+    {
+        gguf_context * gguf = write_and_read(path_b, { { "blk.3.ffn_up_exps.weight", GGML_TYPE_IQ4_NL, 512 } });
+        const std::string refusal = ggml::hrx::mul_mat_id_metadata_refusal(gguf);
+        check(refusal.empty(), "IQ4_NL expert with a 512-wide contraction is admitted in this build");
+        if (!refusal.empty()) {
+            std::printf("  line: %s\n", refusal.c_str());
+        }
+        gguf_free(gguf);
+    }
+
     // 3. A placeable pack, and a dense weight of the same (unplaceable) type beside it: the scan must stay quiet in both
     //    cases, because it answers for routed experts only. A Q4_K expert at 512 is placeable on either path.
     {

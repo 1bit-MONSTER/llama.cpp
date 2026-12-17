@@ -1974,9 +1974,9 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
 #endif
         }
     }
-    // Qwen3.8-Flash-Next routed experts have no correct/compilable HRX MUL_MAT_ID
-    // kernel (IQ4_NL/IQ2_S weight types, or a 640-wide contraction that violates the
-    // kernel's 256-multiple input_size constraint), so keep the expert GEMM on CPU.
+    // Routed experts: IQ2_S has no HRX MUL_MAT_ID kernel at all, and in a build without the HIP add-on a
+    // 640-wide contraction violates the Loom WMMA kernel's 256-multiple input_size constraint -- both stay on
+    // the CPU (mul_mat_id_requires_cpu). IQ4_NL is placeable on both paths.
     if (op->op == GGML_OP_MUL_MAT_ID && ggml::hrx::mul_mat_id_requires_cpu(op)) {
         return false;
     }
