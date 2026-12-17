@@ -114,14 +114,22 @@ int main() {
         gguf_free(gguf);
     }
 
-    // 2. IQ2_S is unplaceable in BOTH configurations: no HRX MUL_MAT_ID dequantizes it for routed experts (the add-on
-    //    carries it only on the prefill GEMM, and only when the code object has it).
+    // 2. IQ2_S: with the HIP add-on it is refused by type here (the add-on carries it only on the prefill GEMM, and
+    //    only when the code object has it: mul_mat_id_iq2s_on_hip); without the add-on the Loom WMMA MUL_MAT_ID path
+    //    dequantizes it through the shared f16 dequantizer (ggml_iq2s_f32_vector4), so a 512-wide expert is admitted.
     {
         gguf_context * gguf = write_and_read(path_b, { { "blk.3.ffn_up_exps.weight", GGML_TYPE_IQ2_S, 512 } });
         const std::string refusal = ggml::hrx::mul_mat_id_metadata_refusal(gguf);
-        check(!refusal.empty(), "IQ2_S expert is refused in this build");
+#ifdef GGML_HRX_HIP_ADDON
+        check(!refusal.empty(), "IQ2_S expert is refused by type in this build (with the HIP add-on)");
         check(contains(refusal, "no HRX MUL_MAT_ID kernel"), "the refusal names the type rule");
         check(contains(refusal, "blk.3.ffn_up_exps.weight"), "the refusal names the IQ2_S tensor");
+#else
+        check(refusal.empty(), "IQ2_S expert with a 512-wide contraction is admitted in this build");
+        if (!refusal.empty()) {
+            std::printf("  line: %s\n", refusal.c_str());
+        }
+#endif
         gguf_free(gguf);
     }
 
