@@ -432,6 +432,12 @@ static std::string f32_config(float value) {
 // FILL of a packed F32 tensor (out[i] = value). DeepSeek-V4's HC Sinkhorn builds its eps with ggml_fill, one element
 // per call, and the kq mask with -INFINITY; with no matcher the 128 FILL nodes of a DSV4 decode graph ran on the CPU
 // and paid a host round-trip each.
+//
+// The output may be a view (ggml_fill_inplace on a view of a larger tensor): build_rs clears one recurrent state that
+// way in every graph of a recurrent model. A packed view is one contiguous byte range, and the binding of a value
+// resolves to its own range inside the storage it aliases, so the kernel writes those elements and nothing around them.
+// Declining it here while supports_op claims FILL left the node on HRX with no dispatch ("unsupported HRX node ...
+// FILL ... <-VIEW", graph_compute -1) in every build without the HIP add-on's own fill.
 static bool match_fill(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_FILL || node->inputs.size() != 1) {
@@ -439,7 +445,7 @@ static bool match_fill(const DispatchMatchContext & context, DispatchMatch & mat
     }
     const Value * output = context.graph.values().find(node->output);
     const FillParams * params = op_params_as<FillParams>(node->params);
-    if (output == nullptr || params == nullptr || output->alias_source.value >= 0 ||
+    if (output == nullptr || params == nullptr || !output->contiguous ||
         (output->type != GGML_TYPE_F32 && output->type != GGML_TYPE_F16) ||
         !packed(*output, ggml_type_size(output->type)) || output->element_count <= 0 ||
         output->element_count > 536870911) {
