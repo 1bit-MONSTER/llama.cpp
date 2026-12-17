@@ -30,6 +30,16 @@ struct PadParams {
 };
 
 // ggml_fill's constant (op-param 0): part of the program-cache key, so a cached FILL never replays another value
+struct Dsv4HcPreParams {
+    float   scale = 1.0f;
+    int32_t gated = 0;
+};
+
+struct Dsv4HcCombParams {
+    float   eps    = 1e-6f;
+    int32_t n_iter = 4;
+};
+
 struct FillParams {
     float value = 0.0f;
 };
@@ -172,6 +182,8 @@ using OpParams = std::variant<
     SoftMaxParams,
     PadParams,
     FillParams,
+    Dsv4HcPreParams,
+    Dsv4HcCombParams,
     ArgsortParams,
     ClampParams,
     Pool1DParams,

@@ -414,3 +414,88 @@ kernel.def target(@ggml_binary_f32_gfx11_wave64) export("ggml_dsv4_hc_post_f32")
   }
   kernel.return
 }
+
+config.decl @ggml.dsv4_hc_pre.n_embd : %value: index where [range(%value, 1, 131072)]
+config.decl @ggml.dsv4_hc_pre.n_hc : %value: index where [range(%value, 1, 16)]
+config.decl @ggml.dsv4_hc_pre.n_tokens : %value: index where [range(%value, 1, 65536)]
+config.decl @ggml.dsv4_hc_pre.scale : f32
+config.decl @ggml.dsv4_hc_pre.gated : %value: index where [range(%value, 0, 1)]
+
+// DeepSeek-V4 fused HC pre (GGML_OP_DSV4_HC_PRE, ggml-cpu/ops.cpp ggml_compute_forward_dsv4_hc_pre_f32):
+//   out[i0, it] = scale * sum_ih x[i0, ih, it] * w   (w = weights[ih, it] non-gated; sigmoid(weights[i0, ih, it]) gated)
+kernel.def target(@ggml_binary_f32_gfx11_wave64) export("ggml_dsv4_hc_pre_f32") @ggml_dsv4_hc_pre_f32(%element_count: index) {
+  %one = index.constant 1 : index
+  %twofiftysix = index.constant 256 : index
+  %rounding = index.constant 255 : index
+  %rounded = index.add %element_count, %rounding : index
+  %workgroup_count = index.div %rounded, %twofiftysix : index
+  kernel.launch.config workgroups(%workgroup_count, %one, %one) workgroup_size(%twofiftysix, %one, %one) : index
+} launch(%element_count: index, %x: buffer, %weights: buffer, %output: buffer) {
+  %count = index.assume %element_count [range(%element_count, 1, 536870912)] : index
+  %n_embd = config.get @ggml.dsv4_hc_pre.n_embd : index
+  %n_hc = config.get @ggml.dsv4_hc_pre.n_hc : index
+  %n_tokens = config.get @ggml.dsv4_hc_pre.n_tokens : index
+  %scale = config.get @ggml.dsv4_hc_pre.scale : f32
+  %gated = config.get @ggml.dsv4_hc_pre.gated : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %zero = scalar.constant 0.0 : f32
+  %one_f = scalar.constant 1.0 : f32
+  %zero_offset = index.constant 0 : offset
+  %workgroup = kernel.workgroup.id<x> : index
+  %workitem = kernel.workitem.id<x> : index
+  %twofiftysix = index.constant 256 : index
+  %c65536 = index.constant 65536 : index
+  %workgroup_base = index.mul %workgroup, %twofiftysix : index
+  %linear0 = index.add %workgroup_base, %workitem : index
+  %linear = index.assume %linear0 [range(%linear0, 0, 536871167)] : index
+  %in_bounds = index.cmp ult, %linear, %count : index
+  %x_count0 = index.mul %n_embd, %n_tokens : index
+  %x_count1 = index.mul %x_count0, %n_hc : index
+  %x_count = index.assume %x_count1 [range(%x_count1, 1, 2147483647)] : index
+  %w_flat0 = index.mul %n_hc, %n_tokens : index
+  %w_count0 = index.mul %n_embd, %w_flat0 : index
+  %w_count = index.assume %w_count0 [range(%w_count0, 1, 2147483647)] : index
+  %x_view = buffer.view %x[%zero_offset] : buffer -> view<[%x_count]xf32>
+  %w_view = buffer.view %weights[%zero_offset] : buffer -> view<[%w_count]xf32>
+  %out_view = buffer.view %output[%zero_offset] : buffer -> view<[%count]xf32>
+  %is_gated = index.cmp eq, %gated, %c1 : index
+  scf.if %in_bounds {
+    %bounded = index.assume %linear [lt(%linear, %count)] : index
+    %i0 = index.rem %bounded, %n_embd : index
+    %it = index.div %bounded, %n_embd : index
+    %accf = scf.for %ih = [%c0 to %n_hc step %c1](%acc = %zero : f32) -> (f32) {
+      %x_tok0 = index.mul %it, %n_embd : index
+      %x_tok1 = index.mul %x_tok0, %n_hc : index
+      %x_ih0 = index.mul %ih, %n_embd : index
+      %x_idx0 = index.add %x_tok1, %x_ih0 : index
+      %x_idx1 = index.add %x_idx0, %i0 : index
+      %x_idx = index.assume %x_idx1 [lt(%x_idx1, %x_count)] : index
+      %xv = view.load %x_view[%x_idx] : view<[%x_count]xf32> -> f32
+      %wv = scf.if %is_gated -> (f32) {
+        %g_idx0 = index.add %x_tok1, %x_ih0 : index
+        %g_idx1 = index.add %g_idx0, %i0 : index
+        %g_idx = index.assume %g_idx1 [lt(%g_idx1, %w_count)] : index
+        %gv = view.load %w_view[%g_idx] : view<[%w_count]xf32> -> f32
+        %neg = scalar.negf %gv : f32
+        %e = scalar.expf<afn> %neg : f32
+        %den = scalar.addf %one_f, %e : f32
+        %sig = scalar.divf %one_f, %den : f32
+        scf.yield %sig : f32
+      } else {
+        %w_ih0 = index.mul %ih, %n_tokens : index
+        %w_idx1 = index.add %w_ih0, %it : index
+        %w_idx = index.assume %w_idx1 [lt(%w_idx1, %w_count)] : index
+        %wv = view.load %w_view[%w_idx] : view<[%w_count]xf32> -> f32
+        scf.yield %wv : f32
+      }
+      %term = scalar.mulf %xv, %wv : f32
+      %accn = scalar.addf %acc, %term : f32
+      scf.yield %accn : f32
+    }
+    %scaled = scalar.mulf %scale, %accf : f32
+    view.store %scaled, %out_view[%bounded] : f32, view<[%count]xf32>
+  }
+  kernel.return
+}
