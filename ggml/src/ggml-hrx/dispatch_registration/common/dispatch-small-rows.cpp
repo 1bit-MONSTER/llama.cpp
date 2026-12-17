@@ -42,6 +42,7 @@ static constexpr KernelCatalogRef kClampKernel         = GGML_HRX_KERNEL_REF("lo
 static constexpr KernelCatalogRef kFillF32Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_fill_f32");
 static constexpr KernelCatalogRef kDsv4HcPostF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_dsv4_hc_post_f32");
 static constexpr KernelCatalogRef kDsv4HcPreF32Kernel  = GGML_HRX_KERNEL_REF("loom_libs", "ggml_dsv4_hc_pre_f32");
+static constexpr KernelCatalogRef kDsv4HcCombF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_dsv4_hc_comb_f32");
 static constexpr KernelCatalogRef kFillF16Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_fill_f16");
 static constexpr KernelCatalogRef kClampInplaceKernel  = GGML_HRX_KERNEL_REF("loom_libs", "ggml_clamp_inplace_f32");
 static constexpr KernelCatalogRef kCopyF32F16Kernel    = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_f32_f16");
@@ -562,6 +563,49 @@ static bool match_dsv4_hc_pre(const DispatchMatchContext & context, DispatchMatc
     return true;
 }
 
+// DeepSeek-V4 fused HC comb (GGML_OP_DSV4_HC_COMB): per token Sinkhorn over the 4x4 comb (mixes[24] affine ->
+// softmax row + eps -> column/row normalisations, n_iter); one workitem per token. Replaces the decomposed chain
+// (softmax, fill, add, permute+cont, sum_rows, add, permute, div per iteration) with one dispatch.
+static bool match_dsv4_hc_comb(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_DSV4_HC_COMB || node->inputs.size() != 3) {
+        return false;
+    }
+    const Dsv4HcCombParams * params = op_params_as<Dsv4HcCombParams>(node->params);
+    const Value * mixes  = context.graph.values().find(node->inputs[0]);
+    const Value * scale  = context.graph.values().find(node->inputs[1]);
+    const Value * base   = context.graph.values().find(node->inputs[2]);
+    const Value * output = context.graph.values().find(node->output);
+    if (params == nullptr || mixes == nullptr || scale == nullptr || base == nullptr || output == nullptr) {
+        return false;
+    }
+    if (params->n_iter < 1 || params->n_iter > 15) {
+        return false;
+    }
+    if (mixes->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || base->type != GGML_TYPE_F32 ||
+        output->type != GGML_TYPE_F32 || output->alias_source.value >= 0 || !mixes->contiguous ||
+        !scale->contiguous || !base->contiguous || !output->contiguous) {
+        return false;
+    }
+    const int64_t n_tokens = mixes->ne[1];
+    if (mixes->ne[0] != 24 || n_tokens < 1 || n_tokens > 65535 || scale->ne[0] < 3 || scale->ne[1] != 1 ||
+        scale->ne[2] != 1 || scale->ne[3] != 1 || base->ne[0] != 24 || base->ne[1] != 1 || base->ne[2] != 1 ||
+        base->ne[3] != 1 || output->ne[0] != 4 || output->ne[1] != 4 || output->ne[2] != n_tokens) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kDsv4HcCombF32Kernel);
+    dispatch.kernel.integer_parameters.emplace("token_count", n_tokens);
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_comb.eps", f32_config(params->eps));
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_comb.n_iter", std::to_string(params->n_iter));
+    dispatch.bindings.push_back({ mixes->id, 0, mixes->byte_count });
+    dispatch.bindings.push_back({ scale->id, 0, scale->byte_count });
+    dispatch.bindings.push_back({ base->id, 0, base->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    finish(context, match, std::move(dispatch));
+    return true;
+}
+
 // CLAMP of a packed F32 tensor on its own (fused router clamps match first, at their own priority)
 static bool match_clamp(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
@@ -983,6 +1027,8 @@ void register_small_rows_dispatches(DispatchRegistryBuilder & registry) {
                    DispatchSource::Common, match_dsv4_hc_post });
     registry.add({ "common.dsv4_hc_pre_f32", GGML_OP_DSV4_HC_PRE, DispatchMatchKind::SingleOp, 0,
                    DispatchSource::Common, match_dsv4_hc_pre });
+    registry.add({ "common.dsv4_hc_comb_f32", GGML_OP_DSV4_HC_COMB, DispatchMatchKind::SingleOp, 0,
+                   DispatchSource::Common, match_dsv4_hc_comb });
     registry.add({ "common.norm_rows_f32", GGML_OP_NORM, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
                    match_norm_rows });
     registry.add({ "common.sum_rows_f32", GGML_OP_SUM_ROWS, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
