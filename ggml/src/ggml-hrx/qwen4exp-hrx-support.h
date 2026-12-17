@@ -221,32 +221,27 @@ inline bool mul_mat_id_iq2s_on_hip(const ggml_tensor * op) {
 }
 #endif
 
-// Whole-node decision for whether a MUL_MAT_ID must stay on CPU. In addition to
-// the correctness-broken weight types above, the HRX WMMA MUL_MAT_ID kernels
-// require the per-expert contraction dimension (src0->ne[0]) to be a multiple of
-// 256 (the ggml.mul_mat_id.input_size 'mul' constraint). Qwen3.8-Flash-Next routes
-// its Q8_0 expert down-projection with a 640-wide contraction, which no HRX
-// MUL_MAT_ID kernel can compile, so it must run on CPU.
+// Whole-node decision for whether a MUL_MAT_ID must stay on CPU. No weight type is refused any more
+// (mul_mat_id_weight_type_requires_cpu -> mul_mat_id_weight_type_refused: IQ4_NL and IQ2_S both decode on the in-tree
+// Loom WMMA path, and the add-on's HIP kernels win on priority where they exist). Without the HIP add-on the
+// contraction width is the per-format table the matcher takes (mul_mat_id_input_size_supported), not the blanket 256
+// that kept 17 catalogue rows / 12 files off HRX (BACKLOG 12-17, st-q4nx item 2); with the add-on the mmid takes
+// input_size % 32, and IQ2_S's % 256 rule is the loader admission's (a valid IQ2_S tensor is a multiple of its
+// 256-value block anyway, and where mul_mat_id_iq2s_on_hip says no the in-tree fallback decodes it).
 inline bool mul_mat_id_requires_cpu(const ggml_tensor * op) {
     if (op == nullptr || op->op != GGML_OP_MUL_MAT_ID || op->src[0] == nullptr) {
         return false;
     }
     const ggml_tensor * weight = op->src[0];
-#ifdef GGML_HRX_HIP_ADDON
-    if (weight->type == GGML_TYPE_IQ2_S && mul_mat_id_iq2s_on_hip(op)) {
-        return false;
-    }
-#endif
     if (mul_mat_id_weight_type_requires_cpu(weight->type)) {
         return true;
     }
 #ifndef GGML_HRX_HIP_ADDON
-    // The Loom WMMA MUL_MAT_ID requires input_size % 256 == 0 ("value 640 violates constraint 'mul'"),
-    // so a 640-wide contraction cannot compile there and must stay on CPU. The HIP add-on's mmid handles
-    // input_size % 32 (and % 256 for the K-quant / IQ3_S formats), so this restriction lifts when it is built.
-    if (weight->ne[0] % 256 != 0) {
+    if (!mul_mat_id_input_size_supported(weight->type, weight->ne[0])) {
         return true;
     }
+#else
+    (void) weight;
 #endif
     return false;
 }

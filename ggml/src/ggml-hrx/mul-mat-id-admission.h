@@ -47,33 +47,74 @@ namespace ggml::hrx {
 enum class mul_mat_id_placement {
     placeable,
     weight_type,     // no kernel dequantizes this type for routed experts
-    contraction,     // ne0 is not a multiple of 256 and this build has no HIP add-on to lift that
+    contraction,     // the contraction width is one the HRX MUL_MAT_ID kernels do not take
 };
 
-// The type half of the rule, byte for byte what `mul_mat_id_weight_type_requires_cpu` answers.
+// The type half of the rule, byte for byte what `mul_mat_id_weight_type_requires_cpu` answers. No routed-expert
+// weight type is refused any more: the in-tree Loom WMMA path dequantizes IQ4_NL and IQ2_S through dequant.loom's
+// shared f16 dequantizer (#674, #676), and the add-on's HIP kernels win on priority where they exist. IQ2_S with the
+// add-on is admitted by type too -- its width rule is in mul_mat_id_placement_of and the run-time gate stays
+// `mul_mat_id_iq2s_on_hip` (qwen4exp-hrx-support.h), which sends a batch below GGML_HRX_HIP_IQ2S_MIN_TOKENS or
+// without the kernels to the same in-tree fallback.
 inline bool mul_mat_id_weight_type_refused(enum ggml_type type) {
-#ifdef GGML_HRX_HIP_ADDON
-    // The add-on carries the real code books for IQ4_NL / IQ3_S / Q5_1 / Q8_0 / Q4_K / Q5_K / Q6_K / MXFP4 /
-    // NVFP4 / Q2_0; IQ2_S rides the add-on prefill GEMM only when the code object has it, else the CPU.
-    return type == GGML_TYPE_IQ2_S;
-#else
-    // No add-on: the Loom WMMA MUL_MAT_ID path dequantizes every format its matcher accepts through the shared f16
-    // dequantizer in dequant.loom, IQ4_NL (the codebook lookup, the XOR-12 nibble remap removed) and IQ2_S (the
-    // ggml_iq2s_f32_vector4 body the dense path uses) included -- so no type is refused here. The contraction rule
-    // below still applies: the kernel's input_size must be a multiple of 256 (IQ2_S is a 256-value block).
+    (void) type;
     return false;
-#endif
+}
+
+// The contraction widths the HRX MUL_MAT_ID kernels take for a weight of `type`: the per-format table the matchers
+// apply -- common_mul_mat_id_supported_dense_input_size (dispatch-mul-mat-id-common.h), which for the quantized
+// formats is common_mul_mat_supported_dense_input_size (dispatch-mul-mat-weight-format.h), with the dense floats at
+// % 32 as the MUL_MAT_ID path allows -- over the kernels' declared range 256..32768. The no-addon admission asked a
+// blanket `ne0 % 256 == 0` of every type and refused 12 catalogue files / 17 rows whose experts are Q5_0/Q5_1/Q8_0/
+// MXFP4 (ne0 704..2880, all % 32) or NVFP4 (% 64) even though the in-tree Loom WMMA MUL_MAT_ID kernel declares
+// multiple_of(32) and its matcher accepts them (BACKLOG 12-17, st-q4nx item 2).
+inline bool mul_mat_id_input_size_supported(enum ggml_type type, int64_t ne0) {
+    if (ne0 <= 0) {
+        return true;   // unknown width: no contraction refusal, as the rule this replaced did
+    }
+    if (ne0 < 256 || ne0 > 32768) {
+        return false;
+    }
+    switch (type) {
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PTQ1_0:
+            return ne0 % 128 == 0;
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_NVFP4:
+            return ne0 % 64 == 0;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q8_1:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_F32:
+            return ne0 % 32 == 0;
+        default:
+            return ne0 % 256 == 0;
+    }
 }
 
 inline mul_mat_id_placement mul_mat_id_placement_of(enum ggml_type type, int64_t ne0) {
     if (mul_mat_id_weight_type_refused(type)) {
         return mul_mat_id_placement::weight_type;
     }
-#ifndef GGML_HRX_HIP_ADDON
-    // The Loom WMMA MUL_MAT_ID requires input_size % 256 == 0 ("value 640 violates constraint 'mul'"). The add-on
-    // mmid handles input_size % 32, so this clause is the no-addon build's alone -- the same #ifndef the scheduler
-    // uses, which is why a 640-wide expert FFN is unplaceable here and placeable there.
-    if (ne0 > 0 && ne0 % 256 != 0) {
+#ifdef GGML_HRX_HIP_ADDON
+    // The add-on mmid takes input_size % 32 (and % 256 for the K-quant / IQ3_S formats) for the other formats; its
+    // IQ2_S routed-expert kernels need the contraction a multiple of 256 (mul_mat_id_iq2s_on_hip, qwen4exp-hrx-
+    // support.h), and the in-tree Loom WMMA fallback behind them dequantizes IQ2_S at the same 256-value block.
+    if (type == GGML_TYPE_IQ2_S && ne0 > 0 && ne0 % 256 != 0) {
+        return mul_mat_id_placement::contraction;
+    }
+#else
+    // The contraction width is the per-format table the matcher applies (mul_mat_id_input_size_supported), not the
+    // blanket `ne0 % 256 == 0` that refused the 17 rows above.
+    if (!mul_mat_id_input_size_supported(type, ne0)) {
         return mul_mat_id_placement::contraction;
     }
 #endif
@@ -101,18 +142,19 @@ inline std::string mul_mat_id_refusal_message(const std::string & name, enum ggm
     const char * rule = nullptr;
     switch (mul_mat_id_placement_of(type, ne0)) {
         case mul_mat_id_placement::weight_type:
-#ifdef GGML_HRX_HIP_ADDON
-            // IQ2_S alone reaches here with the add-on, and the add-on does carry an IQ2_S prefill GEMM when its code
-            // object has it (hip_addon_has_iq2s_prefill). Saying "no kernel at all" would be true for decode and too
-            // strong for a prefill-only run, and the user is the one who knows which one they are doing.
-            rule = "no HRX MUL_MAT_ID kernel dequantizes this type for routed-expert decode; a prefill-only workload may "
-                   "place it when the add-on's code object carries that GEMM";
-#else
             rule = "no HRX MUL_MAT_ID kernel dequantizes this type for routed experts";
-#endif
             break;
         case mul_mat_id_placement::contraction:
-            rule = "the contraction is not a multiple of 256 and this build has no HIP add-on to lift that";
+#ifdef GGML_HRX_HIP_ADDON
+            if (type == GGML_TYPE_IQ2_S) {
+                rule = "the add-on's IQ2_S routed-expert kernels (mul_mat_id_iq2s_on_hip) need the contraction a "
+                       "multiple of 256";
+                break;
+            }
+#endif
+            rule = "the contraction is not a width the HRX MUL_MAT_ID kernels take for this weight type "
+                   "(range 256..32768: Q1_0/PQ2_0/PTQ1_0 %128, Q2_0/NVFP4 %64, Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL/MXFP4/"
+                   "Q8_0/Q8_1/F16/BF16/F32 %32, every other type %256)";
             break;
         case mul_mat_id_placement::placeable:
             return {};

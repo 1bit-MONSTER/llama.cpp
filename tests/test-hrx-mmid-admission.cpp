@@ -13,6 +13,15 @@
 // expert GEMM is placeable (the add-on mmid carries its code book) and the Loom WMMA 256-multiple constraint does not
 // exist, so the arm that expects a refusal there is compiled out.
 
+// BACKLOG 12-17 (st-q4nx items 1 and 2 for #4611), on top of #674/#676:
+//   * no-addon builds still asked a blanket `ne0 % 256 == 0` of every routed-expert type and refused 12 catalogue
+//     files / 17 rows (Q5_0/Q5_1/Q8_0/MXFP4 at ne0 704..2880, all % 32; NVFP4 at % 64) although the Loom WMMA
+//     MUL_MAT_ID kernel declares multiple_of(32) and its matcher takes the per-format table. The admission now
+//     applies the same table (mul_mat_id_input_size_supported);
+//   * add-on builds refused every IQ2_S routed expert by type; no type is refused any more (the in-tree Loom path
+//     decodes IQ2_S -- #676 -- and the add-on kernels win on priority), only IQ2_S's contraction stays a multiple of
+//     256 (mul_mat_id_iq2s_on_hip).
+
 #include "ggml.h"
 #include "gguf.h"
 
@@ -94,43 +103,68 @@ int main() {
     const char * path_b = "test-hrx-mmid-admission-b.gguf";
     const char * path_c = "test-hrx-mmid-admission-c.gguf";
 
-    // 1. The shape pi-catalog measured: a 640-wide routed-expert weight, which is what makes the expert MUL_MAT_ID
-    //    unplaceable on the Loom WMMA path (input_size % 256) and placeable on the add-on path (input_size % 32).
+    // 1. The per-format table: the Qwen3.8-Flash-Next / gpt-oss families' expert down projections are Q5_0/Q5_1/
+    //    Q8_0/MXFP4 at ne0 704..2880 (all % 32) and NVFP4 at % 64, and Q2_0 at 640 (% 64). The old blanket
+    //    `ne0 % 256` refused them on a no-addon build.
     {
-        gguf_context * gguf = write_and_read(path_a, { { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q2_0, 640 } });
+        gguf_context * gguf = write_and_read(path_a, { { "blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, 704 } });
         const std::string refusal = ggml::hrx::mul_mat_id_metadata_refusal(gguf);
-#ifdef GGML_HRX_HIP_ADDON
-        check(refusal.empty(), "Q2_0 expert with a 640-wide contraction is placeable with the HIP add-on");
-#else
-        check(!refusal.empty(), "Q2_0 expert with a 640-wide contraction is refused without the HIP add-on");
+        check(refusal.empty(), "Q8_0 expert with a 704-wide contraction is placeable (per-format % 32)");
+        gguf_free(gguf);
+    }
+    {
+        using namespace ggml::hrx;
+        check(mul_mat_id_input_size_supported(GGML_TYPE_Q5_0, 704), "table: Q5_0 % 32 takes 704");
+        check(mul_mat_id_input_size_supported(GGML_TYPE_Q5_1, 1408), "table: Q5_1 % 32 takes 1408");
+        check(mul_mat_id_input_size_supported(GGML_TYPE_Q8_0, 1152), "table: Q8_0 % 32 takes 1152");
+        check(mul_mat_id_input_size_supported(GGML_TYPE_MXFP4, 2880), "table: MXFP4 % 32 takes 2880");
+        check(mul_mat_id_input_size_supported(GGML_TYPE_NVFP4, 1152), "table: NVFP4 % 64 takes 1152");
+        check(!mul_mat_id_input_size_supported(GGML_TYPE_NVFP4, 736), "table: NVFP4 refuses 736 (not % 64)");
+        check(mul_mat_id_input_size_supported(GGML_TYPE_Q2_0, 640), "table: Q2_0 % 64 takes 640");
+        check(mul_mat_id_input_size_supported(GGML_TYPE_Q4_K, 1024), "table: Q4_K (default % 256) takes 1024");
+        check(!mul_mat_id_input_size_supported(GGML_TYPE_Q8_0, 224), "table: Q8_0 refuses 224 (below the 256 floor)");
+        check(!mul_mat_id_input_size_supported(GGML_TYPE_Q8_0, 32800), "table: Q8_0 refuses 32800 (above 32768)");
+    }
+
+    // 1b. The refusal for a width the table does not take, on the no-addon build: Q8_0 at 224 is a whole number of
+    //     its 32-value blocks but below the kernels' range(256, 32768).
+    {
+        gguf_context * gguf = write_and_read(path_a, { { "blk.0.ffn_gate_exps.weight", GGML_TYPE_Q8_0, 224 } });
+        const std::string refusal = ggml::hrx::mul_mat_id_metadata_refusal(gguf);
+#ifndef GGML_HRX_HIP_ADDON
+        check(!refusal.empty(), "Q8_0 expert with a 224-wide contraction is refused without the HIP add-on");
         check(contains(refusal, "blk.0.ffn_gate_exps.weight"), "the refusal names the tensor");
-        check(contains(refusal, "q2_0"), "the refusal names the type (ggml_type_name: \"q2_0\")");
-        check(contains(refusal, "ne0=640"), "the refusal names the contraction");
-        check(contains(refusal, "multiple of 256"), "the refusal names the rule that refused it");
+        check(contains(refusal, "q8_0"), "the refusal names the type (ggml_type_name: \"q8_0\")");
+        check(contains(refusal, "ne0=224"), "the refusal names the contraction");
+        check(contains(refusal, "range 256..32768"), "the refusal names the width rule");
         check(contains(refusal, "GGML_HRX_STRICT=0"), "the refusal names the escape that works");
         check(contains(refusal, "1 of 1 routed-expert tensors"), "the refusal counts the tensors");
         std::printf("  line: %s\n", refusal.c_str());
+#else
+        check(refusal.empty(), "with the add-on the mmid takes the width: 224 is admitted");
 #endif
         gguf_free(gguf);
     }
 
-    // 2. IQ2_S: with the HIP add-on it is refused by type here (the add-on carries it only on the prefill GEMM, and
-    //    only when the code object has it: mul_mat_id_iq2s_on_hip); without the add-on the Loom WMMA MUL_MAT_ID path
-    //    dequantizes it through the shared f16 dequantizer (ggml_iq2s_f32_vector4), so a 512-wide expert is admitted.
+    // 2. IQ2_S: no type is refused any more (#676 gave the in-tree Loom path the IQ2_S dequant; with the add-on the
+    //    HIP kernels win on priority), so a 512-wide IQ2_S expert is admitted in BOTH configurations. Its contraction
+    //    stays a multiple of 256 (mul_mat_id_iq2s_on_hip; IQ2_S is a 256-value block).
     {
         gguf_context * gguf = write_and_read(path_b, { { "blk.3.ffn_up_exps.weight", GGML_TYPE_IQ2_S, 512 } });
         const std::string refusal = ggml::hrx::mul_mat_id_metadata_refusal(gguf);
-#ifdef GGML_HRX_HIP_ADDON
-        check(!refusal.empty(), "IQ2_S expert is refused by type in this build (with the HIP add-on)");
-        check(contains(refusal, "no HRX MUL_MAT_ID kernel"), "the refusal names the type rule");
-        check(contains(refusal, "blk.3.ffn_up_exps.weight"), "the refusal names the IQ2_S tensor");
-#else
         check(refusal.empty(), "IQ2_S expert with a 512-wide contraction is admitted in this build");
         if (!refusal.empty()) {
             std::printf("  line: %s\n", refusal.c_str());
         }
-#endif
         gguf_free(gguf);
+        check(ggml::hrx::mul_mat_id_placement_of(GGML_TYPE_IQ2_S, 640) == ggml::hrx::mul_mat_id_placement::contraction,
+              "table: IQ2_S at ne0=640 is refused as a contraction (% 256)");
+        const std::string r640 = ggml::hrx::mul_mat_id_refusal_message("blk.3.ffn_up_exps.weight", GGML_TYPE_IQ2_S, 640, 1, 1);
+#ifdef GGML_HRX_HIP_ADDON
+        check(contains(r640, "multiple of 256"), "the IQ2_S contraction refusal names the % 256 rule (add-on)");
+#else
+        check(contains(r640, "%256"), "the IQ2_S contraction refusal names the per-format width rule (no-addon)");
+#endif
     }
 
     // 2b. IQ4_NL is placeable in BOTH configurations: with the add-on its real code book runs on HIP, without the
@@ -172,7 +206,19 @@ int main() {
         gguf_set_val_str(w, "general.architecture", "llama");
         gguf_set_val_u32(w, "llama.block_count", 1);
         gguf_set_val_u32(w, "llama.context_length", 64);
-        ggml_tensor * tensor = ggml_new_tensor_2d(tmp, GGML_TYPE_Q2_0, 640, 8);
+#ifdef GGML_HRX_HIP_ADDON
+        // add-on: nothing routed-expert is refused by type any more and a valid IQ2_S tensor is a multiple of its
+        // 256-value block, so the loader admits the pack
+        const enum ggml_type loader_type    = GGML_TYPE_IQ2_S;
+        const int64_t         loader_ne0     = 512;
+        const bool            expect_refusal = false;
+#else
+        // no-addon: Q8_0 at 224 is a whole number of 32-value blocks but below the kernels' range 256..32768
+        const enum ggml_type loader_type    = GGML_TYPE_Q8_0;
+        const int64_t         loader_ne0     = 224;
+        const bool            expect_refusal = true;
+#endif
+        ggml_tensor * tensor = ggml_new_tensor_2d(tmp, loader_type, loader_ne0, 8);
         ggml_set_name(tensor, "blk.0.ffn_gate_exps.weight");
         gguf_add_tensor(w, tensor);
         gguf_write_to_file(w, path_d, /*only_meta =*/ true);
@@ -204,10 +250,13 @@ int main() {
                 check(ml.n_tensors == 1, "the loader sees the expert tensor in its metadata map");
 
                 const std::string refusal = llama_hrx_expert_admission_refusal(ml);
-                check(!refusal.empty(), "the loader path refuses the pack");
-                check(contains(refusal, "blk.0.ffn_gate_exps.weight"), "the loader refusal names the tensor");
-                check(contains(refusal, "ne0=640"), "the loader refusal names the contraction");
-                std::printf("  line: %s\n", refusal.c_str());
+                check(expect_refusal == !refusal.empty(),
+                      expect_refusal ? "the loader path refuses the pack" : "the loader path admits the pack");
+                if (expect_refusal) {
+                    check(contains(refusal, "blk.0.ffn_gate_exps.weight"), "the loader refusal names the tensor");
+                    check(contains(refusal, "ne0=224"), "the loader refusal names the contraction");
+                    std::printf("  line: %s\n", refusal.c_str());
+                }
                 std::fclose(file);
             }
         }
