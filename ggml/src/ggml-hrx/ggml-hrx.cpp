@@ -1877,6 +1877,38 @@ static bool supported_unary_f32_tensor(const ggml_tensor * op) {
     return ggml::hrx::unary_kind_supported(unary_kind);
 }
 
+// The rollback-snapshot conv state store's slot-order cast (llama-graph.cpp build_conv_state_store):
+//   arange(0,K,1) -> scale_bias(-1,K-1) -> cast(I32)
+// The dispatch matcher requires that producer chain, so the standalone one-node oracle inside this
+// function cannot see it; claim the node here from the ggml tensor chain (device_supports_op), and let
+// the real matcher execute it in the full graph. Every other F32->I32 cast stays on the CPU.
+static bool conv_slot_order_cast_supported(const ggml_tensor * op) {
+    if (op == nullptr || op->op != GGML_OP_CPY || op->type != GGML_TYPE_I32 || !ggml_is_contiguous(op) ||
+        op->ne[1] != 1 || op->ne[2] != 1 || op->ne[3] != 1 || op->src[0] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * scale = op->src[0];
+    if (scale->op != GGML_OP_SCALE || scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) ||
+        scale->ne[1] != 1 || scale->ne[2] != 1 || scale->ne[3] != 1 || scale->src[0] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * arange = scale->src[0];
+    if (arange->op != GGML_OP_ARANGE || arange->type != GGML_TYPE_F32 || arange->ne[1] != 1 || arange->ne[2] != 1 ||
+        arange->ne[3] != 1 || op->ne[0] != scale->ne[0] || scale->ne[0] != arange->ne[0]) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(arange, 0) != 0.0f || ggml_get_op_params_f32(arange, 1) != static_cast<float>(arange->ne[0]) ||
+        ggml_get_op_params_f32(arange, 2) != 1.0f) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(scale, 0) != -1.0f ||
+        ggml_get_op_params_f32(scale, 1) != static_cast<float>(scale->ne[0] - 1)) {
+        return false;
+    }
+    return ggml_nbytes(op) == static_cast<size_t>(scale->ne[0]) * sizeof(int32_t) &&
+           ggml_nbytes(scale) == static_cast<size_t>(scale->ne[0]) * sizeof(float);
+}
+
 static bool ssm_scan_tensor_supported(const ggml_tensor * op) {
     if (op == nullptr || op->op != GGML_OP_SSM_SCAN) {
         return false;
@@ -2034,6 +2066,9 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
     }
     if (!ggml::hrx::moe_tail_claimable(device, op)) {
         return false;
+    }
+    if (op->op == GGML_OP_CPY && conv_slot_order_cast_supported(op)) {
+        return true;
     }
     if (op->op == GGML_OP_SSM_SCAN && !ssm_scan_tensor_supported(op)) {
         // The in-tree Loom kernels need d_state % 32 == 0 and only the scalar-A form takes K > 1. The HIP

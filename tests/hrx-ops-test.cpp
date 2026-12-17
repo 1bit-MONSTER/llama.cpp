@@ -6445,10 +6445,29 @@ static const char * expected_ssm_scan_route(int64_t k_planes, bool mamba1) {
         }
     }
     if (!hip_route_disabled) {
-        return "hip:hip_ssm_scan_f32";
+        // The scheduler resolves an add-on kernel definition to the family-prefixed id label (hip:k_<id>),
+        // as the other add-on route tests check with a "hip:" prefix; match the prefix, not an exact name.
+        return "hip:";
     }
 #endif
     return mamba1 ? "loom_libs:llm_ssm_scan_mamba1_f32" : "loom_libs:llm_ssm_scan_f32";
+}
+
+static void require_ssm_scan_route(ggml_cgraph * graph, const char * expected) {
+    const std::vector<std::string> sequence = scheduled_kernel_sequence(graph);
+    if (std::strcmp(expected, "hip:") == 0) {
+        for (const std::string & name : sequence) {
+            if (name.compare(0, 4, "hip:") == 0) {
+                return;
+            }
+        }
+        std::fprintf(stderr, "missing expected hip: kernel\n");
+        for (const std::string & name : sequence) {
+            std::fprintf(stderr, "  scheduled %s\n", name.c_str());
+        }
+        std::abort();
+    }
+    require_kernel_subsequence(sequence, { expected });
 }
 
 static void run_cast_f32_i32_cpu_reference_case() {
@@ -6528,7 +6547,7 @@ static void run_arange_cpu_reference_case(float start, float stop, float step, i
     };
     fixture c = build(cpu);
     fixture h = build(hrx);
-    require_kernel_subsequence(scheduled_kernel_sequence(h.graph), { expected_kernel });
+    require_ssm_scan_route(h.graph, expected_kernel);
     REQUIRE(ggml_backend_graph_compute(cpu, c.graph) == GGML_STATUS_SUCCESS);
     REQUIRE(ggml_backend_graph_compute(hrx, h.graph) == GGML_STATUS_SUCCESS);
     ggml_backend_synchronize(cpu);
