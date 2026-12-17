@@ -5484,6 +5484,66 @@ static constexpr const char * kDecodeSplitKernelName =
     "loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8";
 static constexpr int64_t kDecodeKvTileSize = 64;
 
+// engine #3741: GLM-4.5-Air (glm4moe) runs FLASH_ATTN_EXT at 96 query heads over 8 KV heads (GQA 12), head
+// size 128, f16 K/V cache. The wmma and decode-split matchers capped query/kv head counts at 64, so this shape
+// fell to the strided/rows attention kernels (common.attention_strided_f32_f16, nh <= 1024) and the fast in-tree
+// kernels never ran: prefill was served only by the add-on fa_prompt_f16 (Hq <= 256, n_q >= 32), and decode (1
+// token) by the strided fallback (the add-on fa_decode refuses a GQA ratio above 8, G = 12 here). Host-tier:
+// builds the graph and reads the plan back; it never opens a device.
+static void run_common_flash_attention_many_heads_schedule_case(int64_t      query_head_count,
+                                                                int64_t      key_value_head_count,
+                                                                int64_t      query_token_count,
+                                                                int64_t      key_value_token_count,
+                                                                const char * expected_kernel) {
+    static constexpr int64_t      kHeadSize                 = 128;
+    static constexpr const char * kDisableQwenDispatchEnv   = "GGML_HRX_DISABLE_QWEN_DISPATCH";
+    static constexpr const char * kDisableHipPromptF16Env   = "GGML_HRX_HIP_FA_PROMPT_F16";
+    const char *                  original_env              = std::getenv(kDisableQwenDispatchEnv);
+    const bool                    had_original_env          = original_env != nullptr;
+    const std::string             original_env_value        = had_original_env ? original_env : "";
+    const char *                  original_prompt_env       = std::getenv(kDisableHipPromptF16Env);
+    const bool                    had_original_prompt_env   = original_prompt_env != nullptr;
+    const std::string             original_prompt_env_value = had_original_prompt_env ? original_prompt_env : "";
+    REQUIRE(setenv(kDisableQwenDispatchEnv, "1", 1) == 0);
+    // The add-on prompt kernel covers the 96-head prefill in an add-on build; turn it off here so the row asserts
+    // the in-tree matcher that this issue moved (the decode row has no add-on route regardless).
+    REQUIRE(setenv(kDisableHipPromptF16Env, "0", 1) == 0);
+
+    ggml_init_params params = {};
+    params.mem_size         = 8 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+
+    ggml_tensor * query = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kHeadSize, query_token_count, query_head_count, 1);
+    ggml_tensor * key =
+        ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kHeadSize, key_value_token_count, key_value_head_count, 1);
+    ggml_tensor * value =
+        ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kHeadSize, key_value_token_count, key_value_head_count, 1);
+    ggml_tensor * mask  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, key_value_token_count, query_token_count);
+    REQUIRE(query != nullptr);
+    REQUIRE(key != nullptr);
+    REQUIRE(value != nullptr);
+    REQUIRE(mask != nullptr);
+    ggml_tensor * output = build_qwen_flash_attention_graph(ctx, query, key, value, mask, kHeadSize,
+                                                            1.0f / std::sqrt(static_cast<float>(kHeadSize)));
+
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    REQUIRE(graph != nullptr);
+    ggml_build_forward_expand(graph, output);
+
+    const std::vector<std::string> sequence = scheduled_kernel_sequence(graph);
+    require_kernel_subsequence_route(sequence, { expected_kernel }, nullptr);
+    for (const std::string & kernel : sequence) {
+        REQUIRE(kernel.find("attention_strided") == std::string::npos);
+        REQUIRE(kernel.find("attention_rows") == std::string::npos);
+    }
+
+    restore_environment_value(kDisableQwenDispatchEnv, had_original_env, original_env_value);
+    restore_environment_value(kDisableHipPromptF16Env, had_original_prompt_env, original_prompt_env_value);
+    ggml_free(ctx);
+}
+
 static void run_common_flash_attention_cpu_reference_case(int64_t      head_size,
                                                           int64_t      query_token_count,
                                                           int64_t      key_value_token_count,
@@ -11390,6 +11450,16 @@ static void register_flash_attention_cases(Suite & suite) {
         run_common_flash_attention_cpu_reference_case(128, 256, 256, 1.0f / std::sqrt(128.0f),
                                                       "loom_libs:ggml_flash_attention_f32_f16_wmma", -1,
                                                       "fa_prompt_f16");
+    });
+    // engine #3741: GLM-4.5-Air (glm4moe): 96 query heads over 8 KV heads (GQA 12), head size 128, f16 K/V cache.
+    // Prefill 512 tokens plans the in-tree wmma kernel and decode 1 token plans the in-tree decode-split kernel
+    // (not the attention_strided/rows fallback they were stuck on while the matcher cap was 64).
+    suite.host_case("common_flash_attention.head96.gqa8.prefill.query512.kv512.schedule", [] {
+        run_common_flash_attention_many_heads_schedule_case(96, 8, 512, 512,
+                                                            "loom_libs:ggml_flash_attention_f32_f16_wmma");
+    });
+    suite.host_case("common_flash_attention.head96.gqa8.decode.query1.kv512.schedule", [] {
+        run_common_flash_attention_many_heads_schedule_case(96, 8, 1, 512, kDecodeSplitKernelName);
     });
     for (int64_t head_size = 64; head_size <= 512; head_size += 64) {
         suite.device_case("common_flash_attention.decode.head" + std::to_string(head_size) + ".query2.kv65",
