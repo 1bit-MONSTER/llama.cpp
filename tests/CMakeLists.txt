@@ -763,6 +763,13 @@ if (TARGET ggml-hrx AND NOT GGML_BACKEND_DL)
     add_test(NAME test-hrx-rope-claim-params COMMAND test-hrx-rope-claim-params)
     target_link_libraries(test-hrx-rope-claim-params PRIVATE ggml)
 
+    # the flash-attention matchers' head-count bounds vs the kernels' declared config.decl ranges
+    # (engine #3741: GLM-4.5-Air is 96 query / 8 kv heads; the old cap was 64). Header-only, no device.
+    add_executable(test-hrx-flash-attention-head-count test-hrx-flash-attention-head-count.cpp)
+    target_include_directories(test-hrx-flash-attention-head-count PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
+    add_test(NAME test-hrx-flash-attention-head-count COMMAND test-hrx-flash-attention-head-count)
+    target_link_libraries(test-hrx-flash-attention-head-count PRIVATE ggml)
+
     add_executable(test-hrx-graph-program-budget test-hrx-graph-program-budget.cpp
         ../ggml/src/ggml-hrx/runtime/graph-program-budget.cpp)
     target_include_directories(test-hrx-graph-program-budget PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)

@@ -19,9 +19,9 @@
 // long uniform contexts cannot overflow the running output.
 amdgpu.target<gfx11-generic> @ggml_flash_attention_gfx11_wave64 {subgroup_size = 64}
 
-config.decl @ggml.flash_attention.query_head_count : %value: index where [range(%value, 1, 64)]
+config.decl @ggml.flash_attention.query_head_count : %value: index where [range(%value, 1, 256)]
 
-config.decl @ggml.flash_attention.key_value_head_count : %value: index where [range(%value, 1, 64)]
+config.decl @ggml.flash_attention.key_value_head_count : %value: index where [range(%value, 1, 256)]
 
 config.decl @ggml.flash_attention.qk_head_size : %value: index where [range(%value, 16, 512), multiple_of(%value, 16)]
 

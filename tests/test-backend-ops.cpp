@@ -16216,6 +16216,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // engine #3741: GLM-4.5-Air (glm4moe) is 96 query heads over 8 KV heads (GQA ratio 12) at head size 128.
+    // The wmma and decode-split matchers capped head counts at 64, so the in-tree fast kernels declined it and
+    // attention ran on the strided/rows fallback. Production layout (q/K/V permuted {0, 2, 1, 3}, packed K/V views
+    // off) so `has_query_layout` / `has_key_value_layout` accept the shapes: decode (nb 1), decode-split row chunks
+    // (nb 8, below its 16-row capacity) and wmma prefill (nb 16), each with and without a mask.
+    for (int nb : { 1, 8, 16, }) {
+        for (bool mask : { true, false, }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {12, 1}, 512, nb, mask, false, 0, 0,
+                                                            GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+                                                            {0, 2, 1, 3}, false));
+        }
+    }
+
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
             if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;

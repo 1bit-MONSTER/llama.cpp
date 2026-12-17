@@ -2,6 +2,7 @@
 #include "dispatch-flash-attention.h"
 #include "dispatch-q8-publication.h"
 #include "dispatch-query-chunks.h"
+#include "flash-attention-claim-params.h"
 #include "ubatch-token-limits.h"
 
 #include "ggml.h"
@@ -111,10 +112,6 @@ static bool is_supported_decode_key_value_token_count(int64_t token_count) {
 
 static bool is_supported_decode_query_length(int64_t query_length) {
     return query_length >= 1 && query_length < kDecodeRowCapacity;
-}
-
-static bool is_supported_head_count(int64_t head_count) {
-    return head_count >= 1 && head_count <= 64;
 }
 
 static bool is_supported_qk_head_size(int64_t head_size) {
@@ -268,8 +265,7 @@ static FlashAttentionMatch match_flash_attention_f32_f16(const Graph &       gra
     const int64_t key_value_capacity   = key->ne[1];
     const int64_t key_value_head_count = key->ne[2];
     if (!is_supported_token_count(query_token_count) || key_value_capacity < query_token_count ||
-        !is_supported_head_count(query_head_count) || !is_supported_head_count(key_value_head_count) ||
-        query_head_count % key_value_head_count != 0) {
+        !flash_attention_head_counts_supported(query_head_count, key_value_head_count)) {
         return {};
     }
     if (value->ne[1] != key_value_capacity || value->ne[2] != key_value_head_count ||
@@ -356,8 +352,8 @@ static DecodeSplitFlashAttentionMatch match_decode_split_flash_attention_f32_f16
     const int64_t key_value_token_count = mask->ne[0];
     if (!is_supported_decode_query_length(query_token_count) ||
         !is_supported_decode_key_value_token_count(key_value_token_count) ||
-        key_value_capacity < key_value_token_count || !is_supported_head_count(query_head_count) ||
-        !is_supported_head_count(key_value_head_count) || query_head_count % key_value_head_count != 0) {
+        key_value_capacity < key_value_token_count ||
+        !decode_split_head_counts_supported(query_head_count, key_value_head_count)) {
         return {};
     }
     if (value->ne[1] != key_value_capacity || value->ne[2] != key_value_head_count ||

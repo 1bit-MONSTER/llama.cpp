@@ -695,6 +695,17 @@ int main() {
                                                    { { "query_token_count", 512 }, { "key_value_token_count", 8192 } },
                                                    transposed_attention_config);
     require_compiled_kernel(transposed_attention_ref);
+    // engine #3741: GLM-4.5-Air is 96 query heads over 8 KV heads (GQA 12) at head size 128. The head-count
+    // config.decl range was raised from 1..64 to 1..256 in both kernels, with the 0..63 head-index assumes
+    // widened to 0..255; these two compiles show the raised range instantiates at 96 heads on this target.
+    auto flash_96_prefill = compile_kernel(*sync_jit, "flash-prefill-96-heads", flash_prefill,
+                                           { { "query_token_count", 512 }, { "key_value_token_count", 512 } },
+                                           flash_attention_config("96", "8", "128", "0.0883883461"));
+    require_compiled_kernel(flash_96_prefill);
+    auto flash_96_decode = compile_kernel(*sync_jit, "flash-decode-96-heads", flash_decode,
+                                          flash_attention_decode_workload(512),
+                                          flash_attention_decode_config("96", "8", "128", "0.0883883461", "512"));
+    require_compiled_kernel(flash_96_decode);
 
     const auto & paired_q4 = find_kernel("ggml_mul_mat_swiglu_q4_k_f16_wmma_prefill_wave32");
     const struct {
