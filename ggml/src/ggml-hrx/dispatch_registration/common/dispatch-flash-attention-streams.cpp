@@ -33,6 +33,7 @@
 #include "dispatch-attention-sink.h"
 
 #include "dispatch-query-chunks.h"
+#include "flash-attention-claim-params.h"
 
 #include "ggml.h"
 #include "graph/graph-matcher.h"
@@ -51,7 +52,8 @@ static constexpr KernelCatalogRef kFlashAttentionStreamsKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_flash_attention_f32_f16_wmma");
 
 // The kernel's own bounds (flash_attention_f32_f16_wmma.loom): Q/K head size a multiple of 16 in [16, 576] (the
-// LDS budget), V head size a multiple of 64 in [64, 512] (its `config.decl` of value_head_size), 1..64 heads, at most
+// LDS budget), V head size a multiple of 64 in [64, 512] (its `config.decl` of value_head_size), 1..256 heads
+// (flash-attention-claim-params.h; the declared range of query_head_count / key_value_head_count), at most
 // 2048 query rows per launch (longer streams run as query chunks). A claimed V head size of 576 failed the graph
 // (measured, review of fork #450: "symbol '@ggml.flash_attention.value_head_size' value 576 violates constraint
 // 'range'", then "failed to prepare command"), where a decline is a CPU fallback.
@@ -64,7 +66,6 @@ static constexpr int64_t kMaxValueHeadSize    = 512;
 // always do (n_kv is a multiple of 256); a 113-key mask (planes 7458 bytes apart) ran correctly on gfx1151, but it
 // breaks the kernel's stated assumption, so it is declined rather than relied on.
 static constexpr size_t  kBindingAlignment    = 16;
-static constexpr int64_t kMaxHeads            = 64;
 static constexpr int64_t kMaxQueryTokens      = 2048;
 static constexpr int64_t kMaxKeyValueTokens   = 262144;
 // llama.cpp's LLAMA_MAX_SEQ is 256; a stream count past that is not a graph llama builds.
@@ -143,8 +144,8 @@ static bool match_streams(const Graph & graph, const GraphNode * node, StreamsMa
         Dv > kMaxValueHeadSize || Dv % kValueHeadSizeBlock != 0 || k->ne[0] != D || o->ne[0] != Dv) {
         return false;
     }
-    if (T < 1 || N < T || N > kMaxKeyValueTokens || H < 1 || H > kMaxHeads || Hkv < 1 || Hkv > kMaxHeads ||
-        H % Hkv != 0) {
+    if (T < 1 || N < T || N > kMaxKeyValueTokens ||
+        !flash_attention_head_counts_supported(H, Hkv)) {
         return false;
     }
     if (v->ne[1] != N || v->ne[2] != Hkv || m->ne[0] != N || m->ne[1] != T || o->ne[1] != H || o->ne[2] != T) {

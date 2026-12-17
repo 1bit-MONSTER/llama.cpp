@@ -654,6 +654,13 @@ if (GGML_HRX_HIP_ADDON_DIR)
     target_compile_definitions(test-hrx-mmid-admission PRIVATE GGML_HRX_HIP_ADDON)
 endif()
 add_test(NAME test-hrx-mmid-admission COMMAND test-hrx-mmid-admission)
+# fork #673 review (12-17, cl-qkern): a GGML_BACKEND_DL=ON build -- the release shape -- loads ggml-hrx as a MODULE,
+# so libllama must not reference a symbol only the module defines (libllama linked against
+# ggml::hrx::hrx_hip_addon_has_iq2s() only at link time: "undefined reference" in the DL+add-on tree).
+if (GGML_BACKEND_DL AND TARGET llama AND GGML_HRX_HIP_ADDON_DIR)
+    add_test(NAME hrx_dl_llama_link COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/hrx_dl_llama_link_test.sh $<TARGET_FILE:llama>)
+    set_tests_properties(hrx_dl_llama_link PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
@@ -768,6 +775,13 @@ if (TARGET ggml-hrx AND NOT GGML_BACKEND_DL)
     target_include_directories(test-hrx-rope-claim-params PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
     add_test(NAME test-hrx-rope-claim-params COMMAND test-hrx-rope-claim-params)
     target_link_libraries(test-hrx-rope-claim-params PRIVATE ggml)
+
+    # the flash-attention matchers' head-count bounds vs the kernels' declared config.decl ranges
+    # (engine #3741: GLM-4.5-Air is 96 query / 8 kv heads; the old cap was 64). Header-only, no device.
+    add_executable(test-hrx-flash-attention-head-count test-hrx-flash-attention-head-count.cpp)
+    target_include_directories(test-hrx-flash-attention-head-count PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
+    add_test(NAME test-hrx-flash-attention-head-count COMMAND test-hrx-flash-attention-head-count)
+    target_link_libraries(test-hrx-flash-attention-head-count PRIVATE ggml)
 
     add_executable(test-hrx-graph-program-budget test-hrx-graph-program-budget.cpp
         ../ggml/src/ggml-hrx/runtime/graph-program-budget.cpp)

@@ -19,9 +19,9 @@
 // tile accumulates in F16 and is widened before it is added to the F32 running output (R7 / b148 #194).
 amdgpu.target<gfx11-generic> @ggml_flash_attention_gfx11_wave64 {subgroup_size = 64}
 
-config.decl @ggml.flash_attention.query_head_count : %value: index where [range(%value, 1, 64)]
+config.decl @ggml.flash_attention.query_head_count : %value: index where [range(%value, 1, 256)]
 
-config.decl @ggml.flash_attention.key_value_head_count : %value: index where [range(%value, 1, 64)]
+config.decl @ggml.flash_attention.key_value_head_count : %value: index where [range(%value, 1, 256)]
 
 config.decl @ggml.flash_attention.qk_head_size : %value: index where [range(%value, 16, 36864), multiple_of(%value, 16)]
 

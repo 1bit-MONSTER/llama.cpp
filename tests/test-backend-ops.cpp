@@ -16362,6 +16362,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 37, 2, false, 65, n, 256));
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 4, 2, false, 512, 17, 512));
+    // BACKLOG 12-17 (st-q4nx item 2 / fork #673 review B2): eval-mode MUL_MAT_ID cases for the (type, width) pairs
+    // the per-format admission now takes off the 256 grid -- q8_0 at 640/704/896/1152 (the motivating type: Mellum
+    // Q8_0 experts at 896, Qwen3.8-Flash-Next down at 640), q5_1 at 704/1408, q4_1 at 640 (32-grid, off 256), nvfp4
+    // and q2_0 at 640, and a negative q8_0 at 224 (below the range: the HRX matcher must decline it).
+    {
+        const struct { ggml_type type_a; int64_t k; } newly_admitted[] = {
+            { GGML_TYPE_Q8_0, 640 },
+            { GGML_TYPE_Q8_0, 704 },
+            { GGML_TYPE_Q8_0, 896 },
+            { GGML_TYPE_Q8_0, 1152 },
+            { GGML_TYPE_Q5_1, 704 },
+            { GGML_TYPE_Q5_1, 1408 },
+            { GGML_TYPE_Q4_1, 640 },
+            { GGML_TYPE_NVFP4, 640 },  // negative: scaled type (ggml_needs_scale) -> no HRX MUL_MAT_ID matcher
+            { GGML_TYPE_Q2_0, 640 },
+            { GGML_TYPE_Q8_0, 224 },   // negative: below range(256, 32768)
+        };
+        for (const auto & c : newly_admitted) {
+            test_cases.emplace_back(new test_mul_mat_id(c.type_a, GGML_TYPE_F32, 32, 4, false, 512, 8, c.k));
+        }
+    }
+
+
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 16, 4, true, 72, 13, 512));
 
     // Ragged expert slices, strided routing IDs and broadcast activations.
@@ -17458,6 +17481,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_flash_attn_ext(hs, hs, nh, {nr2, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
                 }
             }
+        }
+    }
+
+    // engine #3741: GLM-4.5-Air (glm4moe) is 96 query heads over 8 KV heads (GQA ratio 12) at head size 128.
+    // The wmma and decode-split matchers capped head counts at 64, so the in-tree fast kernels declined it and
+    // attention ran on the strided/rows fallback. Production layout (q/K/V permuted {0, 2, 1, 3}, packed K/V views
+    // off) so `has_query_layout` / `has_key_value_layout` accept the shapes: decode (nb 1), decode-split row chunks
+    // (nb 8, below its 16-row capacity) and wmma prefill (nb 16), each with and without a mask.
+    for (int nb : { 1, 8, 16, }) {
+        for (bool mask : { true, false, }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {12, 1}, 512, nb, mask, false, 0, 0,
+                                                            GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+                                                            {0, 2, 1, 3}, false));
         }
     }
 
