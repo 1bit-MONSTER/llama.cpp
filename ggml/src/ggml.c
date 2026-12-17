@@ -4566,6 +4566,13 @@ void ggml_rope_yarn_corr_dims(
     dims[1] = MIN(n_dims - 1, end);
 }
 
+// kept for the HRX add-on: the six-argument form of before v1.1.1 (always truncated)
+void ggml_rope_yarn_corr_dims_truncated(
+    int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, float dims[2]
+) {
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, true, dims);
+}
+
 // ggml_rope_back
 
 struct ggml_tensor * ggml_rope_ext_back(
@@ -5665,6 +5672,15 @@ struct ggml_tensor * ggml_flash_attn_ext_rows(
     return ggml_flash_attn_ext_impl(ctx, q, k, v, mask, kv_rows, scale, max_bias, logit_softcap);
 }
 
+
+// kept for the HRX add-on: same op_params slot as ggml_prec_set_acc()
+void ggml_flash_attn_ext_set_prec(
+        struct ggml_tensor * a,
+        enum ggml_prec       prec) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    ggml_prec_set_acc(a, prec);
+}
 
 enum ggml_prec ggml_flash_attn_ext_get_prec(
         const struct ggml_tensor * a) {

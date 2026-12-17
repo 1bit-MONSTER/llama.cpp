@@ -108,7 +108,7 @@ static Graph build(ggml_backend_t backend, const Case & c) {
     ggml_tensor * q_permuted = ggml_permute(g.ctx, g.q, 0, 2, 1, 3);
     ggml_tensor * attention  = ggml_flash_attn_ext(g.ctx, q_permuted, k_view, v_view, g.mask,
                                                    1.0f / std::sqrt(static_cast<float>(kHeadSize)), 0.0f, 0.0f);
-    ggml_flash_attn_ext_set_prec(attention, GGML_PREC_F32);
+    ggml_prec_set_acc(attention, GGML_PREC_F32);
     g.out   = ggml_reshape_2d(g.ctx, attention, kHeadSize * kQueryHeadCount, c.queries);
     g.graph = ggml_new_graph(g.ctx);
     ggml_build_forward_expand(g.graph, g.out);

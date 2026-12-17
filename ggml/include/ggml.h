@@ -2342,6 +2342,17 @@ extern "C" {
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 
+    // kept for the HRX add-on (gpu-kernels/addons/hip-hrx): same as ggml_prec_set_acc() on a FLASH_ATTN_EXT node
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_set_prec(
+            struct ggml_tensor * a,
+            enum ggml_prec       prec),
+        "use ggml_prec_set_acc() instead");
+
+    // kept for the HRX add-on (gpu-kernels/addons/hip-hrx): the six-argument YaRN correction dims of before v1.1.1,
+    // always truncated; C++ callers reach it as ggml_rope_yarn_corr_dims() through the overload at the end of this header
+    GGML_API void ggml_rope_yarn_corr_dims_truncated(
+        int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, float dims[2]);
+
     // Use finite mask entries as a sparse K/V set. Set 0 to disable.
     // n_kv_max must bound the number of finite entries in every mask row.
     GGML_API void ggml_flash_attn_ext_set_n_kv_max(
@@ -2957,5 +2968,12 @@ extern "C" {
     GGML_API bool                          ggml_threadpool_params_match  (const struct ggml_threadpool_params * p0, const struct ggml_threadpool_params * p1);
 
 #ifdef  __cplusplus
+}
+
+// kept for the HRX add-on (gpu-kernels/addons/hip-hrx): six-argument ggml_rope_yarn_corr_dims() as before v1.1.1
+// (a C++ overload of the seven-argument one in ggml-impl.h, which takes the truncate flag)
+inline void ggml_rope_yarn_corr_dims(
+        int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, float dims[2]) {
+    ggml_rope_yarn_corr_dims_truncated(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, dims);
 }
 #endif

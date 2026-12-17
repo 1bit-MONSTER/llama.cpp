@@ -122,7 +122,7 @@ static bool match_streams(const Graph & graph, const GraphNode * node, StreamsMa
     }
     const FlashAttnExtParams * params = op_params_as<FlashAttnExtParams>(node->params);
     if (params == nullptr || std::fabs(params->max_bias) > 1.0e-6f || std::fabs(params->logit_softcap) > 1.0e-6f ||
-        (params->prec != GGML_PREC_DEFAULT && params->prec != GGML_PREC_F32)) {
+        (params->prec != GGML_PREC_UNDEFINED && params->prec != GGML_PREC_F32)) {
         return false;
     }
 
