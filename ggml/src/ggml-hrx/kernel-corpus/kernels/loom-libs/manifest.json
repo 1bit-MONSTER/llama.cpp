@@ -877,6 +877,9 @@
   },
   {
    "path": "ops/set_rows_4d_f32.loom"
+  },
+  {
+   "path": "ops/copy_strided_dest_f32.loom"
   }
  ],
  "exports": [
@@ -15783,6 +15786,69 @@
     "mode": "direct",
     "primary_sources": [
      "ops/set_rows_4d_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "ggml_copy_strided_dest_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_copy_strided_dest_f32",
+   "source": "ops/copy_strided_dest_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    },
+    {
+     "name": "row_width",
+     "type": "index"
+    },
+    {
+     "name": "ne1",
+     "type": "index"
+    },
+    {
+     "name": "ne2",
+     "type": "index"
+    },
+    {
+     "name": "src_nb1",
+     "type": "index"
+    },
+    {
+     "name": "src_nb2",
+     "type": "index"
+    },
+    {
+     "name": "dst_nb1",
+     "type": "index"
+    },
+    {
+     "name": "dst_nb2",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "source",
+    "destination"
+   ],
+   "binding_access": [
+    "read",
+    "write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/copy_strided_dest_f32.loom"
     ],
     "library_sources": []
    },

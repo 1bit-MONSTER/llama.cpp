@@ -7166,6 +7166,95 @@ static void run_set_rows_4d_cpu_reference_case() {
     ggml_backend_free(hrx);
 }
 
+// SSM_SCAN state-store copy into a gap-strided recurrent-cache view (mem_size > n_seqs, the 4-slot
+// unified-KV route). Exercises the strided-destination copy matcher and its placement claim.
+static void run_ssm_scan_state_copy_cpu_reference_case(int64_t n_seqs, int64_t n_written) {
+    ggml_backend_t cpu = init_cpu_backend();
+    ggml_backend_t hrx = ggml_backend_hrx_init(0);
+    REQUIRE(hrx != nullptr);
+    constexpr int64_t d_state = 32, head_dim = 4, n_head = 2, n_group = 1, n_tok = 2, k_planes = 4, mem_size = 4;
+    constexpr int64_t D = d_state * head_dim * n_head;
+    const int64_t y_elems = head_dim * n_head * n_tok * n_seqs;
+    const int64_t cache_rows = mem_size * k_planes;
+    struct fixture {
+        ggml_context *        ctx    = nullptr;
+        ggml_cgraph *         graph  = nullptr;
+        ggml_tensor *         xbc    = nullptr;
+        ggml_tensor *         state  = nullptr;
+        ggml_tensor *         dt     = nullptr;
+        ggml_tensor *         A      = nullptr;
+        ggml_tensor *         ids    = nullptr;
+        ggml_tensor *         cache  = nullptr;
+        ggml_tensor *         out    = nullptr;
+        ggml_backend_buffer_t buffer = nullptr;
+    };
+    const auto build = [&](ggml_backend_t backend) {
+        fixture f{};
+        f.ctx = ggml_init({ 16 * 1024 * 1024, nullptr, true });
+        REQUIRE(f.ctx != nullptr);
+        const int64_t d_inner = head_dim * n_head;
+        const int64_t row = d_inner + 2 * n_group * d_state;
+        f.xbc = ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, row, n_tok, n_seqs);
+        ggml_tensor * x = ggml_view_4d(f.ctx, f.xbc, head_dim, n_head, n_tok, n_seqs, head_dim * sizeof(float),
+                                       f.xbc->nb[1], f.xbc->nb[2], 0);
+        ggml_tensor * B = ggml_view_4d(f.ctx, f.xbc, d_state, n_group, n_tok, n_seqs, d_state * sizeof(float),
+                                       f.xbc->nb[1], f.xbc->nb[2], static_cast<size_t>(d_inner) * sizeof(float));
+        ggml_tensor * C = ggml_view_4d(f.ctx, f.xbc, d_state, n_group, n_tok, n_seqs, d_state * sizeof(float),
+                                       f.xbc->nb[1], f.xbc->nb[2],
+                                       static_cast<size_t>(d_inner + n_group * d_state) * sizeof(float));
+        f.state = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, D * 2);
+        ggml_tensor * s = ggml_view_4d(f.ctx, f.state, d_state, head_dim, n_head, 2, d_state * sizeof(float),
+                                       d_state * head_dim * sizeof(float), D * sizeof(float), 0);
+        f.dt = ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, n_head, n_tok, n_seqs);
+        f.A = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 1, n_head);
+        f.ids = ggml_new_tensor_1d(f.ctx, GGML_TYPE_I32, n_seqs);
+        ggml_tensor * y = ggml_ssm_scan(f.ctx, s, x, f.dt, f.A, B, C, f.ids, k_planes);
+        const size_t row_bytes = D * sizeof(float);
+        ggml_tensor * source = ggml_view_3d(f.ctx, y, D, n_seqs, n_written, row_bytes, row_bytes * n_seqs,
+                                            static_cast<size_t>(y_elems) * sizeof(float));
+        f.cache = ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, D, cache_rows);
+        ggml_tensor * target = ggml_view_3d(f.ctx, f.cache, D, n_seqs, n_written, row_bytes,
+                                            static_cast<size_t>(mem_size) * row_bytes, 0);
+        f.out = ggml_cpy(f.ctx, source, target);
+        ggml_set_output(f.out);
+        f.graph = ggml_new_graph(f.ctx);
+        ggml_build_forward_expand(f.graph, f.out);
+        f.buffer = ggml_backend_alloc_ctx_tensors(f.ctx, backend);
+        REQUIRE(f.buffer != nullptr);
+        return f;
+    };
+    fixture c = build(cpu);
+    fixture h = build(hrx);
+    require_kernel_subsequence(scheduled_kernel_sequence(h.graph),
+                               { "loom_libs:llm_ssm_scan_f32", "loom_libs:ggml_copy_strided_dest_f32" });
+    const int64_t d_inner = head_dim * n_head;
+    const size_t xbc_elems = static_cast<size_t>(d_inner + 2 * n_group * d_state) * n_tok * n_seqs;
+    const std::vector<float> xbc = make_pattern_f32(xbc_elems, 61, 0.05f);
+    set_tensor_pair_bytes(cpu, c.xbc, hrx, h.xbc, xbc.data(), xbc.size() * sizeof(float));
+    const std::vector<float> state = make_pattern_f32(static_cast<size_t>(D * 2), 67, 0.02f);
+    set_tensor_pair_bytes(cpu, c.state, hrx, h.state, state.data(), state.size() * sizeof(float));
+    std::vector<float> dt(static_cast<size_t>(n_head) * n_tok * n_seqs, 0.1f);
+    set_tensor_pair_bytes(cpu, c.dt, hrx, h.dt, dt.data(), dt.size() * sizeof(float));
+    std::vector<float> A(static_cast<size_t>(n_head), -0.1f);
+    set_tensor_pair_bytes(cpu, c.A, hrx, h.A, A.data(), A.size() * sizeof(float));
+    std::vector<int32_t> ids(static_cast<size_t>(n_seqs));
+    for (int64_t i = 0; i < n_seqs; ++i) ids[static_cast<size_t>(i)] = static_cast<int32_t>(i % 2);
+    set_tensor_pair_bytes(cpu, c.ids, hrx, h.ids, ids.data(), ids.size() * sizeof(int32_t));
+    const std::vector<float> cache = make_pattern_f32(static_cast<size_t>(D * cache_rows), 71, 0.03f);
+    set_tensor_pair_bytes(cpu, c.cache, hrx, h.cache, cache.data(), cache.size() * sizeof(float));
+    REQUIRE(ggml_backend_graph_compute(cpu, c.graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx, h.graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu);
+    ggml_backend_synchronize(hrx);
+    require_close(get_f32_tensor(hrx, h.cache), get_f32_tensor(cpu, c.cache), 1.0e-5f, 1.0e-5f);
+    for (auto * f : { &c, &h }) {
+        ggml_backend_buffer_free(f->buffer);
+        ggml_free(f->ctx);
+    }
+    ggml_backend_free(cpu);
+    ggml_backend_free(hrx);
+}
+
 static const char * expected_ssm_scan_route(int64_t k_planes, bool mamba1) {
     // The add-on (priority 100) keeps its K=1 route where it matches; the Loom matcher (priority 50) takes
     // K>1 and every K=1 shape when the add-on is disabled or absent.
@@ -8119,6 +8208,12 @@ static void add_cases(test_runner::Suite & suite) {
     add(suite, "add_f32_cpu_reference",
         [=] { run_add_f32_cpu_reference_case(); });
     add(suite, "cast_f32_i32.cpu_reference", [=] { run_cast_f32_i32_cpu_reference_case(); });
+    add(suite, "ssm_scan.state_copy.ns1.cpu_reference", [=] {
+        run_ssm_scan_state_copy_cpu_reference_case(1, 2);
+    });
+    add(suite, "ssm_scan.state_copy.ns2.cpu_reference", [=] {
+        run_ssm_scan_state_copy_cpu_reference_case(2, 2);
+    });
     add(suite, "set_rows_4d_f32.cpu_reference", [=] { run_set_rows_4d_cpu_reference_case(); });
     add(suite, "arange.small.cpu_reference", [=] {
         run_arange_cpu_reference_case(0.0f, 4.0f, 1.0f, 4, "loom_libs:ggml_arange_f32");

@@ -1,6 +1,7 @@
 #include "dispatch-copy.h"
 
 #include "dispatch-layout-utils.h"
+#include "dispatch_registration/llm/ssm-scan-support.h"
 #include "graph/op-params.h"
 #include "ggml-impl.h"
 #include "ggml.h"
@@ -17,6 +18,8 @@ namespace {
 static constexpr uint64_t         kMaximumCopyElements = uint64_t{ 1 } << 30;
 static constexpr KernelCatalogRef kCopyF32Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_f32");
 static constexpr KernelCatalogRef kCastF32I32Kernel    = GGML_HRX_KERNEL_REF("loom_libs", "ggml_cast_f32_i32");
+static constexpr KernelCatalogRef kCopyStridedDestF32Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_dest_f32");
 static constexpr KernelCatalogRef kCopyStridedSourceF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_source_f32");
 // a multi-plane concat is two copies per plane; llama.cpp's k_all has one plane per stream
@@ -459,6 +462,109 @@ static bool match_concat_dim1_f32_dispatch(const DispatchMatchContext & context,
     return true;
 }
 
+static bool same_shape(const Value & lhs, const Value & rhs) {
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (lhs.ne[i] != rhs.ne[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The SSM_SCAN state-store copy into the recurrent cache when mem_size > n_seqs (the 4-slot unified-KV
+// route): source is the packed state tail view of the SSM_SCAN output, destination is a strided 3-D view
+// of the state cache (nb[1] == D*4, nb[2] == mem_size*D*4). Only that chain is claimed; every other
+// strided-destination CPY keeps its existing route/CPU fallback.
+static bool match_copy_strided_dest_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_CPY || node->inputs.size() != 2 || !context.graph.has_index()) {
+        return false;
+    }
+    const Value * source = graph_value(context.graph, node->inputs[0]);
+    const Value * target = graph_value(context.graph, node->inputs[1]);
+    const Value * output = graph_value(context.graph, node->output);
+    if (source == nullptr || target == nullptr || output == nullptr || source->type != GGML_TYPE_F32 ||
+        target->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 || !source->contiguous ||
+        !packed_f32_layout(*source) || source->ne[3] != 1 || output->ne[3] != 1 || !same_shape(*source, *target) ||
+        !same_shape(*target, *output) || !context.graph.values().same_storage(target->id, output->id) ||
+        source->storage == output->storage || target->nb[0] != sizeof(float) || output->nb[0] != sizeof(float) ||
+        target->ne[0] <= 0 || target->ne[1] <= 0 || target->ne[2] <= 0) {
+        return false;
+    }
+    // A packed destination is common.copy_f32's route; this matcher is only the gap-stride view.
+    if (target->contiguous && packed_f32_layout(*target)) {
+        return false;
+    }
+    if (target->nb[1] != static_cast<size_t>(target->ne[0]) * sizeof(float) || target->nb[1] % sizeof(float) != 0 ||
+        target->nb[2] == 0 || target->nb[2] % sizeof(float) != 0 || output->nb[1] != target->nb[1] ||
+        output->nb[2] != target->nb[2]) {
+        return false;
+    }
+    // Producer chain: source is a view of the SSM_SCAN output.
+    const GraphNode * source_view = context.graph.index().producer(source->id);
+    if (source_view == nullptr || source_view->op != GGML_OP_VIEW || source_view->inputs.size() != 1) {
+        return false;
+    }
+    const GraphNode * scan = context.graph.index().producer(source_view->inputs[0]);
+    if (scan == nullptr || scan->op != GGML_OP_SSM_SCAN) {
+        return false;
+    }
+    const int64_t row_width = target->ne[0];
+    const int64_t n1        = target->ne[1];
+    const int64_t n2        = target->ne[2];
+    uint64_t element_count = 1;
+    const uint64_t max_elems = static_cast<uint64_t>(kSsmScanMaxElements);
+    for (const int64_t factor : { row_width, n1, n2 }) {
+        const uint64_t f = static_cast<uint64_t>(factor);
+        if (f == 0 || element_count > max_elems / f) {
+            return false;
+        }
+        element_count *= f;
+    }
+    const auto stride_elements = [max_elems](uint64_t bytes, uint64_t & out) {
+        if (bytes % sizeof(float) != 0) {
+            return false;
+        }
+        out = bytes / sizeof(float);
+        return out <= max_elems;
+    };
+    uint64_t s_nb1 = 0, s_nb2 = 0, d_nb1 = 0, d_nb2 = 0;
+    if (!stride_elements(source->nb[1], s_nb1) || !stride_elements(source->nb[2], s_nb2) ||
+        !stride_elements(target->nb[1], d_nb1) || !stride_elements(target->nb[2], d_nb2)) {
+        return false;
+    }
+    const uint64_t max_bytes = max_elems * sizeof(float);
+    if (source->byte_count == 0 || source->byte_count > max_bytes || output->byte_count == 0 ||
+        output->byte_count > max_bytes) {
+        return false;
+    }
+    const uint64_t max_src = (static_cast<uint64_t>(row_width) - 1) + (static_cast<uint64_t>(n1) - 1) * s_nb1 +
+                             (static_cast<uint64_t>(n2) - 1) * s_nb2;
+    const uint64_t max_dst = (static_cast<uint64_t>(row_width) - 1) + (static_cast<uint64_t>(n1) - 1) * d_nb1 +
+                             (static_cast<uint64_t>(n2) - 1) * d_nb2;
+    if (max_src > max_elems || max_dst > max_elems) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kCopyStridedDestF32Kernel);
+    dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
+    dispatch.kernel.integer_parameters = {
+        { "element_count", static_cast<int64_t>(element_count) },
+        { "row_width", row_width },
+        { "ne1", n1 },
+        { "ne2", n2 },
+        { "src_nb1", static_cast<int64_t>(s_nb1) },
+        { "src_nb2", static_cast<int64_t>(s_nb2) },
+        { "dst_nb1", static_cast<int64_t>(d_nb1) },
+        { "dst_nb2", static_cast<int64_t>(d_nb2) },
+    };
+    dispatch.bindings.push_back({ source->storage_root, source->storage_offset, source->byte_count });
+    dispatch.bindings.push_back({ output->storage_root, output->storage_offset, output->byte_count });
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 static bool match_cast_f32_i32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_CPY || node->inputs.size() != 2) {
@@ -523,6 +629,14 @@ void register_copy_dispatch(DispatchRegistryBuilder & registry) {
         0,
         DispatchSource::Common,
         match_copy_f32_dispatch,
+    });
+    registry.add({
+        "common.copy_strided_dest_f32",
+        GGML_OP_CPY,
+        DispatchMatchKind::SingleOp,
+        0,
+        DispatchSource::Common,
+        match_copy_strided_dest_f32_dispatch,
     });
     registry.add({
         "common.cast_f32_i32",

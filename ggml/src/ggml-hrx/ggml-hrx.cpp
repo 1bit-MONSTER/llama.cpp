@@ -1883,6 +1883,68 @@ static bool supported_unary_f32_tensor(const ggml_tensor * op) {
 // The dispatch matcher requires that producer chain, so the standalone one-node oracle inside this
 // function cannot see it; claim the node here from the ggml tensor chain (device_supports_op), and let
 // the real matcher execute it in the full graph. Every other F32->I32 cast stays on the CPU.
+// The SSM_SCAN state-store copy into a gap-strided recurrent cache view (mem_size > n_seqs, e.g. the
+// 4-slot unified-KV route). Like the conv slot cast, the dispatch matcher requires the source view's
+// SSM_SCAN producer chain, which the standalone one-node oracle cannot see; claim it from the ggml
+// tensor chain here (and decline when either registration is disabled).
+static bool ssm_scan_state_copy_supported(const ggml_tensor * op) {
+    if (ggml::hrx::dispatch_name_disabled("common.copy_strided_dest_f32") ||
+        ggml::hrx::dispatch_name_disabled("llm.ssm_scan.f32")) {
+        return false;
+    }
+    if (op == nullptr || op->op != GGML_OP_CPY || op->type != GGML_TYPE_F32 || op->src[0] == nullptr ||
+        op->src[1] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * source = op->src[0];
+    const ggml_tensor * target = op->src[1];
+    if (source->type != GGML_TYPE_F32 || target->type != GGML_TYPE_F32 || !ggml_is_contiguous(source) ||
+        source->ne[3] != 1 || target->ne[3] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (source->ne[i] != target->ne[i] || target->ne[i] != op->ne[i]) {
+            return false;
+        }
+    }
+    if (target->nb[0] != sizeof(float) || target->nb[1] != static_cast<size_t>(target->ne[0]) * sizeof(float) ||
+        target->nb[1] % sizeof(float) != 0 || target->nb[2] % sizeof(float) != 0 || target->nb[2] == 0 ||
+        !ggml_are_same_shape(target, op)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (op->nb[i] != target->nb[i]) {
+            return false;
+        }
+    }
+    // A packed destination belongs to the existing copy_f32 matcher.
+    const bool packed_target = ggml_is_contiguous(target);
+    if (packed_target) {
+        return false;
+    }
+    // Walk the source view chain to its SSM_SCAN producer; the source must be a view, not the SSM_SCAN output itself.
+    const ggml_tensor * root = source;
+    while (root->view_src != nullptr) {
+        root = root->view_src;
+    }
+    if (root == source || root->op != GGML_OP_SSM_SCAN) {
+        return false;
+    }
+    const int64_t max_elems = ggml::hrx::kSsmScanMaxElements;
+    if (ggml_nelements(source) <= 0 || ggml_nelements(source) > max_elems ||
+        ggml_nelements(source) != ggml_nelements(target) ||
+        target->nb[1] > static_cast<size_t>(max_elems) * sizeof(float) ||
+        target->nb[2] > static_cast<size_t>(max_elems) * sizeof(float)) {
+        return false;
+    }
+    const size_t max_bytes = static_cast<size_t>(max_elems) * sizeof(float);
+    if (ggml_nbytes(source) == 0 || ggml_nbytes(source) > max_bytes || ggml_nbytes(op) == 0 ||
+        ggml_nbytes(op) > max_bytes) {
+        return false;
+    }
+    return true;
+}
+
 static bool conv_slot_order_cast_supported(const ggml_tensor * op) {
     // A supports_op claim for a node that one registration executes must decline when that registration is
     // disabled, or the node stays on HRX with no dispatch ("unsupported HRX node", engine #2146/#2639). The
@@ -2078,6 +2140,9 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
         return false;
     }
     if (op->op == GGML_OP_CPY && conv_slot_order_cast_supported(op)) {
+        return true;
+    }
+    if (op->op == GGML_OP_CPY && ssm_scan_state_copy_supported(op)) {
         return true;
     }
     if (op->op == GGML_OP_SSM_SCAN && !ssm_scan_tensor_supported(op)) {
