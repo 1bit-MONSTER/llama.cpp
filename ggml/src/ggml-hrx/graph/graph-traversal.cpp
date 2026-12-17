@@ -1,10 +1,55 @@
 #include "graph-traversal.h"
 
+#include "ggml-backend.h"
+
+#include <algorithm>
+#include <map>
 #include <set>
 #include <vector>
 
 namespace ggml::hrx {
 namespace {
+
+struct AliasRange {
+    const void * buffer = nullptr;
+    uintptr_t    begin  = 0;
+    uintptr_t    end    = 0;
+};
+
+// ops whose output is another tensor's bytes seen through a different shape: they write nothing
+static bool is_layout_only_op(ggml_op op) {
+    switch (op) {
+        case GGML_OP_NONE:
+        case GGML_OP_VIEW:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool alias_range_of(const Value * value, const AliasTensorLookup & tensor_of, AliasRange & range) {
+    if (value == nullptr || value->kind != ValueKind::External) {
+        return false;
+    }
+    const ggml_tensor * tensor = tensor_of(*value);
+    if (tensor == nullptr || tensor->data == nullptr) {
+        return false;
+    }
+    if (tensor->buffer != nullptr && ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    const size_t bytes = ggml_nbytes(tensor);
+    if (bytes == 0) {
+        return false;
+    }
+    range.buffer = tensor->buffer;
+    range.begin  = reinterpret_cast<uintptr_t>(tensor->data);
+    range.end    = range.begin + bytes;
+    return true;
+}
 
 static bool is_root_op(ggml_op op) {
     switch (op) {
@@ -86,6 +131,72 @@ static bool select_merge_candidate(const Graph &             graph,
 
 }  // namespace
 
+std::vector<std::pair<size_t, size_t>> graph_alias_order_edges(const Graph & graph, const AliasTensorLookup & tensor_of) {
+    struct Access {
+        uintptr_t end;
+        size_t    node;
+    };
+    using Key = std::pair<const void *, uintptr_t>;
+    std::multimap<Key, Access>             accesses;   // every range a node so far has read or written, by start
+    uintptr_t                              longest = 0;
+    std::vector<std::pair<size_t, size_t>> edges;
+    const std::vector<GraphNode> &         nodes = graph.nodes();
+    const ValueMap &                       values = graph.values();
+
+    for (size_t j = 0; j < nodes.size(); ++j) {
+        const GraphNode & node = nodes[j];
+        if (!node.compute || is_layout_only_op(node.op)) {
+            continue;
+        }
+        AliasRange written;
+        const bool writes = alias_range_of(values.find(node.output), tensor_of, written);
+        if (writes) {
+            const uintptr_t reach = written.begin > longest ? written.begin - longest : 0;
+            const size_t    first = edges.size();
+            auto            it    = accesses.lower_bound(Key{ written.buffer, reach });
+            while (it != accesses.end() && it->first.first == written.buffer && it->first.second < written.end) {
+                const bool overlaps  = it->second.end > written.begin;
+                const bool contained = overlaps && it->first.second >= written.begin && it->second.end <= written.end;
+                if (overlaps && it->second.node != j) {
+                    edges.emplace_back(it->second.node, j);
+                }
+                // A range this write covers completely is superseded: whatever overlaps it later overlaps this write
+                // too, and this node already waits for its reader or writer.
+                it = contained ? accesses.erase(it) : std::next(it);
+            }
+            std::sort(edges.begin() + static_cast<std::ptrdiff_t>(first), edges.end());
+            edges.erase(std::unique(edges.begin() + static_cast<std::ptrdiff_t>(first), edges.end()), edges.end());
+        }
+        for (ValueId input : node.inputs) {
+            AliasRange read;
+            if (input == node.output || !alias_range_of(values.find(input), tensor_of, read)) {
+                continue;
+            }
+            accesses.emplace(Key{ read.buffer, read.begin }, Access{ read.end, j });
+            longest = std::max(longest, read.end - read.begin);
+        }
+        if (writes) {
+            accesses.emplace(Key{ written.buffer, written.begin }, Access{ written.end, j });
+            longest = std::max(longest, written.end - written.begin);
+        }
+    }
+    return edges;
+}
+
+uint64_t graph_alias_order_signature(const Graph & graph, const AliasTensorLookup & tensor_of) {
+    const std::vector<std::pair<size_t, size_t>> edges = graph_alias_order_edges(graph, tensor_of);
+    if (edges.empty()) {
+        return 0;
+    }
+    uint64_t hash = 1469598103934665603ull;
+    for (const auto & edge : edges) {
+        for (uint64_t part : { static_cast<uint64_t>(edge.first), static_cast<uint64_t>(edge.second) }) {
+            hash ^= part + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
+        }
+    }
+    return hash == 0 ? 1 : hash;
+}
+
 GraphTraversalOrder GraphTraversalOrder::build(const Graph & graph) {
     GraphTraversalOrder            result;
     const std::vector<GraphNode> & nodes = graph.nodes();
@@ -114,6 +225,17 @@ GraphTraversalOrder GraphTraversalOrder::build(const Graph & graph) {
                 ++pending_inputs[i];
             }
         }
+    }
+
+    // Two nodes with no value in common can still share bytes: ggml-alloc reuses a tensor's slot for a later node's
+    // output once its last reader has run in ggml's order. Taking a ready root (a MUL_MAT) ahead of an earlier regular
+    // node (a DIV) then overwrote the DIV's input before the DIV ran (engine #4625, test-fp8 --kv: the V cache received
+    // the K projection). Such a pair keeps ggml's order: the later node also waits for the earlier one.
+    std::vector<std::vector<size_t>> alias_dependents(nodes.size());
+    for (const auto & edge :
+         graph_alias_order_edges(graph, [](const Value & value) { return value.tensor; })) {
+        alias_dependents[edge.first].push_back(edge.second);
+        ++pending_inputs[edge.second];
     }
 
     std::set<size_t>  root_queue;
@@ -158,6 +280,15 @@ GraphTraversalOrder GraphTraversalOrder::build(const Graph & graph) {
             --pending_inputs[consumer_index];
             if (pending_inputs[consumer_index] == 0) {
                 add_ready_node(*consumer, consumer_index, selected, root_queue, regular_queue);
+            }
+        }
+        for (size_t dependent : alias_dependents[selected_index]) {
+            if (selected[dependent]) {
+                continue;
+            }
+            --pending_inputs[dependent];
+            if (pending_inputs[dependent] == 0) {
+                add_ready_node(nodes[dependent], dependent, selected, root_queue, regular_queue);
             }
         }
     }

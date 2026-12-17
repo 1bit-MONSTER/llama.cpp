@@ -6,6 +6,7 @@
 #include "dispatch/dispatch-scheduler.h"
 #include "ggml-impl.h"
 #include "ggml.h"
+#include "graph/graph-traversal.h"
 #include "runtime/host-gap-profile.h"
 
 #include <algorithm>
@@ -299,7 +300,10 @@ GraphProgram::GraphProgram(uint64_t                        uid,
     graph_(std::move(graph)),
     commands_(std::move(commands)),
     command_shape_(std::move(command_shape)),
-    command_shape_hash_(command_program_shape_hash(command_shape_)) {}
+    command_shape_hash_(command_program_shape_hash(command_shape_)),
+    alias_order_signature_(graph_ != nullptr ?
+                               graph_alias_order_signature(*graph_, [](const Value & value) { return value.tensor; }) :
+                               0) {}
 
 const GraphProgramExternalSlot * GraphProgram::find_external_slot(ValueId value) const {
     const auto found = external_slot_by_value_.find(value.value);
@@ -592,6 +596,17 @@ GraphProgramMatch GraphProgram::match_current_graph(const ggml_cgraph & current_
             result.status.append(status);
             return result;
         }
+    }
+
+    // The dispatch order of this program was chosen for one pattern of shared bytes between its external tensors.
+    // The same topology allocated differently (the same HRX split inside another full graph) can need another order.
+    const uint64_t current_alias_order = graph_alias_order_signature(*graph_, [&](const Value & value) {
+        const size_t index = value.id.value >= 0 ? static_cast<size_t>(value.id.value) : tensor_by_value.size();
+        return index < tensor_by_value.size() ? tensor_by_value[index] : nullptr;
+    });
+    if (current_alias_order != alias_order_signature_) {
+        result.status.log("current graph shares tensor bytes in a different pattern than the cached HRX graph");
+        return result;
     }
 
     std::optional<std::vector<uint8_t>> command_graph_values;
