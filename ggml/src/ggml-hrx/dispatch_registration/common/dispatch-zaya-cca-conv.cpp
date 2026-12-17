@@ -175,6 +175,10 @@ bool match_zaya_cca_conv(const DispatchMatchContext & context, DispatchMatch & d
         new_state->element_count != 2 * channels) {
         return false;
     }
+    // the kernel reads the state while it writes the new state, so both must live in distinct storage
+    if (graph.values().same_storage(state->id, new_state->id)) {
+        return false;
+    }
 
     // Depthwise conv + bias.
     walk.nodes.push_back(conv);

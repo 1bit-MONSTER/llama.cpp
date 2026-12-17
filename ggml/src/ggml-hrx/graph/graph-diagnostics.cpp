@@ -204,6 +204,7 @@ json op_params_json(const OpParams & params) {
                     { "beta_fast",   value.beta_fast   },
                     { "beta_slow",   value.beta_slow   },
                     { "sections",    value.sections    },
+                    { "truncate",    value.truncate    },
                 };
             } else if constexpr (std::is_same_v<T, UpscaleParams>) {
                 return {
@@ -282,13 +283,15 @@ OpParams parse_op_params(const json & item) {
         if (item.contains("sections")) {
             sections = item["sections"].get<std::array<int, GGML_MROPE_SECTIONS>>();
         }
-        return RopeParams{
+        RopeParams params{
             item.value("n_dims", 0),         item.value("mode", 0),
             item.value("n_ctx_orig", 0),     item.value("freq_base", 0.0f),
             item.value("freq_scale", 0.0f),  item.value("ext_factor", 0.0f),
             item.value("attn_factor", 0.0f), item.value("beta_fast", 0.0f),
             item.value("beta_slow", 0.0f),   sections,
         };
+        params.truncate = item.value("truncate", true);
+        return params;
     }
     return std::monostate{};
 }

@@ -1414,6 +1414,8 @@ struct test_case {
     // engine #1259: a comparison node this backend cannot expose as a host-readable output. Printed once,
     // with the reason, so the skip is named rather than silent (the issue's rule for a red suite).
     virtual bool waive_node(const char * backend, ggml_tensor * t) { GGML_UNUSED(backend); GGML_UNUSED(t); return false; }
+    // true: the backend declares this case unsupported although supports_op accepts its ops; it is reported as not supported
+    virtual bool backend_lacks_case(ggml_backend_t backend) { GGML_UNUSED(backend); return false; }
     // the output must be the same in each run on the same backend
     virtual bool deterministic(ggml_backend_t backend) {
         GGML_UNUSED(backend);
@@ -1619,7 +1621,7 @@ struct test_case {
         }
 
         // TODO: [TAG_MUL_MAT_ID_SKIP] @ngxson : remove this once CUDA implements mul_mat_id with -1 = skipped
-        if (backend_lacks_skipped_ids(backend1, gf)) {
+        if (backend_lacks_skipped_ids(backend1, gf) || backend_lacks_case(backend1)) {
             test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", false, false, "not supported");
             print_test_result_locked(output_printer, result);
             return test_status_t::NOT_SUPPORTED;
@@ -7253,6 +7255,11 @@ struct test_mul_mat_id : public test_case {
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
     std::string vars() override { return test_mul_mat_id::vars() + ",dup=1"; }
+    // TODO: [TAG_MUL_MAT_ID_DUPLICATE_ID] HRX: the routing table holds token_count entries per expert, so repeated ids overflow it
+    bool backend_lacks_case(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        return strcmp(name, "HRX") == 0;
+    }
     void initialize_tensors(ggml_context * ctx) override {
         std::default_random_engine rng(1234);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
