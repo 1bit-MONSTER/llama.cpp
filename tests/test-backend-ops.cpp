@@ -6305,6 +6305,8 @@ struct test_ssm_scan_state_copy : public test_case {
         return ggml_cpy(ctx, cpy, out_cont);
     }
 
+    bool run_whole_graph() override { return true; }
+
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (ggml_is_view_op(t->op)) { continue; }
