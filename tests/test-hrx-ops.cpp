@@ -9073,15 +9073,18 @@ static void add_cases(test_runner::Suite & suite) {
     add(suite, "fa_prefill_full_cache.512",
         [=] { run_qwen_full_cache_prefill_flash_attention_scheduling_case(512); });
     // engine #3741: GLM-4.5-Air shapes - 96 query heads over 8 KV heads (GQA 12), d 128, production layout.
-    // Host-tier schedule rows: decode 1 token kv 512 -> decode-split; nb 8 and prefill (16, 512) -> wmma;
-    // decode 1 token kv 4096 above the 2944 split cap -> general wmma; none on the strided/rows fallback.
+    // Host-tier schedule rows: queries below kDecodeRowCapacity (16) are decode-split territory (q1 and q8 both
+    // plan loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8, the split matcher chunking q8 into one
+    // dispatch per query row); from q16 up the general wmma kernel takes it (q16 below the add-on prompt min_q 32,
+    // q512 in a no-add-on build or labelled hip.fa_prompt_f16 in an add-on build); decode q1 kv4096 is above the
+    // 2944 split cap so it plans the general wmma kernel. None plans the strided/rows fallback.
     suite.host_case("common_flash_attention.many_heads.head96.gqa8.decode.q1.kv512.schedule", [] {
         run_common_flash_attention_many_heads_schedule_case(
             96, 8, 1, 512, "loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8");
     });
-    suite.host_case("common_flash_attention.many_heads.head96.gqa8.prefill.q8.kv512.schedule", [] {
-        run_common_flash_attention_many_heads_schedule_case(96, 8, 8, 512,
-                                                            "loom_libs:ggml_flash_attention_f32_f16_wmma");
+    suite.host_case("common_flash_attention.many_heads.head96.gqa8.decode.q8.kv512.schedule", [] {
+        run_common_flash_attention_many_heads_schedule_case(
+            96, 8, 8, 512, "loom_libs:ggml_flash_attention_decode_split_f32_f16_wmma_next_q8");
     });
     suite.host_case("common_flash_attention.many_heads.head96.gqa8.prefill.q16.kv512.schedule", [] {
         run_common_flash_attention_many_heads_schedule_case(96, 8, 16, 512,
