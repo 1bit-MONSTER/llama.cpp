@@ -57,10 +57,11 @@ inline bool mul_mat_id_weight_type_refused(enum ggml_type type) {
     // NVFP4 / Q2_0; IQ2_S rides the add-on prefill GEMM only when the code object has it, else the CPU.
     return type == GGML_TYPE_IQ2_S;
 #else
-    // No add-on: the only HRX MUL_MAT_ID is the Loom WMMA path, which has no IQ2_S path at all, so IQ2_S stays on
-    // the CPU. IQ4_NL is placeable: its dequantizer is the shared f16 codebook path in dequant.loom
-    // (ggml_iq4nl_f32_vector4 -> ggml_iq4nl_table_codes4, plain table lookup, the XOR-12 nibble remap removed).
-    return type == GGML_TYPE_IQ2_S;
+    // No add-on: the Loom WMMA MUL_MAT_ID path dequantizes every format its matcher accepts through the shared f16
+    // dequantizer in dequant.loom, IQ4_NL (the codebook lookup, the XOR-12 nibble remap removed) and IQ2_S (the
+    // ggml_iq2s_f32_vector4 body the dense path uses) included -- so no type is refused here. The contraction rule
+    // below still applies: the kernel's input_size must be a multiple of 256 (IQ2_S is a 256-value block).
+    return false;
 #endif
 }
 

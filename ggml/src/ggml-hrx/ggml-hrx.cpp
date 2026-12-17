@@ -1974,9 +1974,9 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
 #endif
         }
     }
-    // Routed experts: IQ2_S has no HRX MUL_MAT_ID kernel at all, and in a build without the HIP add-on a
-    // 640-wide contraction violates the Loom WMMA kernel's 256-multiple input_size constraint -- both stay on
-    // the CPU (mul_mat_id_requires_cpu). IQ4_NL is placeable on both paths.
+    // Routed experts: with the HIP add-on IQ2_S is admitted only by type-checked prefill conditions, and in a
+    // build without the add-on a contraction that is not a multiple of 256 violates the Loom WMMA kernel's
+    // input_size constraint -- those stay on the CPU (mul_mat_id_requires_cpu).
     if (op->op == GGML_OP_MUL_MAT_ID && ggml::hrx::mul_mat_id_requires_cpu(op)) {
         return false;
     }

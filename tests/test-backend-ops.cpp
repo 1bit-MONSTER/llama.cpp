@@ -15185,6 +15185,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // the batches of a are padded, nb[2] is not a multiple of nb[1]
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 8, 1, 64, {8, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 16, 16));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 8, 16, 64, {8, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 16, 16));
+    // IQ2_S routed experts through the in-tree Loom WMMA MUL_MAT_ID (the shared f16 dequantizer's IQ2_S branch;
+    // #4611 work item 5): 256-wide blocks, the real UD-IQ3_XXS gate/up k=640 shape, and small direct shapes.
+    for (int n : {1, 3, 17, 33}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 37, 2, false, 65, n, 256));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 4, 2, false, 512, 17, 512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 16, 4, true, 72, 13, 512));
+
     // Ragged expert slices, strided routing IDs and broadcast activations.
     for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K}) {
         for (int n : {3, 17, 33}) {
