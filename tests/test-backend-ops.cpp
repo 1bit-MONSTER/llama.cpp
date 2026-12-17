@@ -15204,7 +15204,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             { GGML_TYPE_Q5_1, 704 },
             { GGML_TYPE_Q5_1, 1408 },
             { GGML_TYPE_Q4_1, 640 },
-            { GGML_TYPE_NVFP4, 640 },
+            { GGML_TYPE_NVFP4, 640 },  // negative: scaled type (ggml_needs_scale) -> no HRX MUL_MAT_ID matcher
             { GGML_TYPE_Q2_0, 640 },
             { GGML_TYPE_Q8_0, 224 },   // negative: below range(256, 32768)
         };

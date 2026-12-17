@@ -52,12 +52,15 @@ enum class mul_mat_id_placement {
     contraction,     // the contraction width is one the HRX MUL_MAT_ID kernels do not take
 };
 
-// The type half of the rule, byte for byte what `mul_mat_id_weight_type_requires_cpu` answers. No routed-expert
-// weight type is refused any more: the in-tree Loom WMMA path dequantizes IQ4_NL and IQ2_S through dequant.loom's
-// shared f16 dequantizer (#674, #676), and the add-on's HIP kernels win on priority where they exist.
+// The type half of the rule, byte for byte what `mul_mat_id_weight_type_requires_cpu` answers. No format that
+// dequantizes on the in-tree Loom path is refused (IQ4_NL and IQ2_S decode there -- #674, #676 -- and the add-on's
+// HIP kernels win on priority where they exist). A weight type that needs a scale tensor (NVFP4, F8_E4M3:
+// ggml_needs_scale) is refused: ggml_mul_mat_id_ext puts the scale in src[3], a 4-input MUL_MAT_ID node, and no HRX
+// MUL_MAT_ID matcher takes one (common_match_mul_mat_id_any_format: node->inputs.size() != 3 -> no match; measured
+// on device 12-17: type_a=nvfp4 at 640 is "not supported" by HRX0 in both the no-addon and the add-on build). The
+// per-format table's NVFP4 entry is the dense one; for routed experts the type is not supported at any width.
 inline bool mul_mat_id_weight_type_refused(enum ggml_type type) {
-    (void) type;
-    return false;
+    return ggml_needs_scale(type);
 }
 
 // The contraction widths the HRX MUL_MAT_ID kernels take for a weight of `type`: the per-format table the matchers
@@ -134,12 +137,14 @@ inline std::string mul_mat_id_refusal_message(const std::string & name, enum ggm
     const char * rule = nullptr;
     switch (mul_mat_id_placement_of(type, ne0)) {
         case mul_mat_id_placement::weight_type:
-            rule = "no HRX MUL_MAT_ID kernel dequantizes this type for routed experts";
+            rule = "no HRX MUL_MAT_ID matcher takes this weight type for routed experts (a type that needs a scale "
+                   "tensor, ggml_needs_scale, is a 4-input node)";
             break;
         case mul_mat_id_placement::contraction:
             rule = "the contraction is not a width the HRX MUL_MAT_ID kernels take for this weight type "
-                   "(range 256..32768: Q1_0/PQ2_0/PTQ1_0 %128, Q2_0/NVFP4 %64, Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL/MXFP4/"
-                   "Q8_0/Q8_1/F16/BF16/F32 %32, IQ2_S and every other type %256)";
+                   "(range 256..32768: Q1_0/PQ2_0/PTQ1_0 %128, Q2_0 %64, Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL/MXFP4/"
+                   "Q8_0/Q8_1/F16/BF16/F32 %32, IQ2_S and every other type %256; NVFP4 needs a scale tensor and is "
+                   "refused by type)";
             break;
         case mul_mat_id_placement::placeable:
             return {};

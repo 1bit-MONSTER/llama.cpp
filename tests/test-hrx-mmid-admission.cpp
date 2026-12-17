@@ -160,6 +160,19 @@ int main() {
         check(contains(r640, "%256"), "the IQ2_S contraction refusal names the per-format width rule");
     }
 
+    // 2a. A scaled weight type (NVFP4: ggml_needs_scale) is refused in both builds: ggml_mul_mat_id_ext puts the scale
+    //     in src[3] -> a 4-input node -> no HRX MUL_MAT_ID matcher takes it (measured on device 12-17: type_a=nvfp4
+    //     at 640 is "not supported" by HRX0 in both builds), so the admission refuses the type rather than admitting a
+    //     width the matcher then declines.
+    {
+        gguf_context * gguf = write_and_read(path_b, { { "blk.1.ffn_down_exps.weight", GGML_TYPE_NVFP4, 640 } });
+        const std::string refusal = ggml::hrx::mul_mat_id_metadata_refusal(gguf);
+        check(!refusal.empty(), "NVFP4 expert is refused in this build (scaled weight type)");
+        check(contains(refusal, "blk.1.ffn_down_exps.weight"), "the NVFP4 refusal names the tensor");
+        check(contains(refusal, "nvfp4"), "the NVFP4 refusal names the type");
+        gguf_free(gguf);
+    }
+
     // 2b. IQ4_NL is placeable in BOTH configurations: with the add-on its real code book runs on HIP, without the
     //     add-on the Loom WMMA path dequantizes it through the shared f16 IQ4_NL codebook (dequant.loom's
     //     ggml_iq4nl_f32_vector4 -> table lookup, the XOR-12 nibble remap is gone). 512 % 32 == 0 and in range, so
