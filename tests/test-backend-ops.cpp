@@ -6300,8 +6300,9 @@ struct test_ssm_scan_state_copy : public test_case {
                 cache->nb[1], mem_size * cache->nb[1], kv_head * cache->nb[1]);
         ggml_tensor * cpy = ggml_cpy(ctx, src, dst);
         ggml_set_name(cpy, "ssm_state_copy");
-        // contiguous copy out is the graph root (CPY op; SUM is not an HRX op)
-        return ggml_cont(ctx, cpy);
+        // contiguous copy out is the graph root (CPY op; SUM/CONT are different ops)
+        ggml_tensor * out_cont = ggml_new_tensor_4d(ctx, type, D, n_seqs, n_written, 1);
+        return ggml_cpy(ctx, cpy, out_cont);
     }
 
     void initialize_tensors(ggml_context * ctx) override {
