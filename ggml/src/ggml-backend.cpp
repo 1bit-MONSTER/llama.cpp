@@ -1800,6 +1800,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             const int view_backend_id = tensor_backend_id(node->view_src);
             if (view_backend_id != -1 && (*cur_backend_id == -1 || !ggml_backend_sched_buffer_supported(sched, node->view_src, *cur_backend_id))) {
                 // An in-place result must be written to the original buffer even if the scheduler copies its inputs.
+                const int prev_backend_id = *cur_backend_id;
                 *cur_backend_id = -1;
                 ggml_backend_sched_set_if_supported(sched, node, view_backend_id, cur_backend_id);
                 for (int b = 0; b < sched->n_backends && *cur_backend_id == -1; b++) {
@@ -1807,7 +1808,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         ggml_backend_sched_set_if_supported(sched, node, b, cur_backend_id);
                     }
                 }
-                GGML_ASSERT(*cur_backend_id != -1);
+                if (*cur_backend_id == -1) {
+                    // no backend accepts the node where view_src lives (e.g. HRX declines a lone RESHAPE): keep the placement from before #33716
+                    *cur_backend_id = prev_backend_id != -1 ? prev_backend_id : view_backend_id;
+                }
                 SET_CAUSE(node, "4.vsrc");
             }
         }
