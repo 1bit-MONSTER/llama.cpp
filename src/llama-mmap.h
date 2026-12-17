@@ -38,6 +38,7 @@ struct llama_file {
     void write_u32(uint32_t val) const;
 
     size_t read_alignment() const;
+    const char * path() const;
     bool has_direct_io() const;
 
     // ask the kernel to drop the clean page-cache pages of [offset, offset + len) (len 0 = to the end of the file);

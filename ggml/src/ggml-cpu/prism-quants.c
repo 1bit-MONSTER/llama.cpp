@@ -29,10 +29,6 @@ void quantize_row_pq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, i
     quantize_row_pq2_0_ref(x, (block_pq2_0 *) y, k);
 }
 
-void quantize_row_ptq1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
-    quantize_row_ptq1_0_ref(x, (block_ptq1_0 *) y, k);
-}
-
 static inline float prism_dot_q8_0_x4(const int8_t * GGML_RESTRICT q, const block_q8_0 * GGML_RESTRICT y) {
     float sum = 0.0f;
     for (int b = 0; b < 4; ++b) {
@@ -68,28 +64,6 @@ void ggml_vec_dot_pq2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
             q[4 * j + 2]    = (int8_t) (((b >> 4) & 3) - 1);
             q[4 * j + 3]    = (int8_t) (((b >> 6) & 3) - 1);
         }
-        sumf += GGML_CPU_FP16_TO_FP32(x[i].d) * prism_dot_q8_0_x4(q, y + 4 * i);
-    }
-    *s = sumf;
-}
-
-void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx,
-                              const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_PTQ1_0 == 0);
-    assert(nrc == 1);
-    (void) bs;
-    (void) bx;
-    (void) by;
-    (void) nrc;
-
-    const block_ptq1_0 * GGML_RESTRICT x  = (const block_ptq1_0 *) vx;
-    const block_q8_0 * GGML_RESTRICT   y  = (const block_q8_0 *) vy;
-    const int                          nb = n / QK_PTQ1_0;
-
-    float sumf = 0.0f;
-    for (int i = 0; i < nb; ++i) {
-        int8_t q[QK_PTQ1_0];
-        ggml_ptq1_0_trits(&x[i], q);
         sumf += GGML_CPU_FP16_TO_FP32(x[i].d) * prism_dot_q8_0_x4(q, y + 4 * i);
     }
     *s = sumf;

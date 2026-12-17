@@ -1924,6 +1924,37 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
     if (op == nullptr) {
         return false;
     }
+    // ggml v1.2.0 lets MUL_MAT / MUL_MAT_ID write a BF16 result (ggml_set_compute_type, ggml_set_type) and lets
+    // SSM_CONV, the q/k/v of GATED_DELTA_NET and IM2COL carry BF16. Every HRX form of these ops reads and writes the
+    // F32 (IM2COL: F16) it always did, so anything else is declined here and keeps its CPU fallback, as the CPU
+    // backend itself declines a matmul result that is neither F32 nor BF16.
+    switch (op->op) {
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_ID:
+            if (op->type != GGML_TYPE_F32) {
+                return false;
+            }
+            break;
+        case GGML_OP_SSM_CONV:
+            if (op->type == GGML_TYPE_BF16 || (op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_BF16)) {
+                return false;
+            }
+            break;
+        case GGML_OP_GATED_DELTA_NET:
+            for (int i = 0; i < 3; ++i) {
+                if (op->src[i] != nullptr && op->src[i]->type == GGML_TYPE_BF16) {
+                    return false;
+                }
+            }
+            break;
+        case GGML_OP_IM2COL:
+            if (op->type == GGML_TYPE_BF16) {
+                return false;
+            }
+            break;
+        default:
+            break;
+    }
     if (!ggml::hrx::moe_tail_claimable(device, op)) {
         return false;
     }

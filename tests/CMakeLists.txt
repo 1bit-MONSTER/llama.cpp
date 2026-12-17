@@ -348,7 +348,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-kv-zero.cpp)
     target_include_directories(test-kv-zero PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-speculative-clip.cpp  LABEL "main behavior")  # engine#3613/#3627
-    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-sampling-fast-greedy.cpp LABEL behavior)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
@@ -546,7 +546,7 @@ set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-downlo
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 # engine#3590: a --device none run must not initialise HRX or open /dev/kfd /dev/dri (our test)
 llama_build_and_test(test-hrx-no-device.cpp LABEL behavior)
-llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
+llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
@@ -563,6 +563,10 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 llama_test(test-backend-ops NAME test-backend-ops-selftest ARGS --selftest)
+llama_build(test-backend-allreduce.cpp LINK ggml)
+
+# MoE cache internal ops and compute buffer borrowing
+llama_build_and_test(test-moe-cache-ops.cpp)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
@@ -601,6 +605,8 @@ endif()
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
+
+llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)

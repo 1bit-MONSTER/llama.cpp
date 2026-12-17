@@ -39,23 +39,15 @@ typedef struct {
 } block_pq2_0;
 static_assert(sizeof(block_pq2_0) == sizeof(ggml_half) + QK_PQ2_0 / 4, "wrong pq2_0 block size/padding");
 
-#define QK_PTQ1_0 128
-typedef struct {
-    uint8_t   qs[(QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5]; // 24 bytes, 5 trits each -> 120 values
-    uint8_t   qh[QK_PTQ1_0 / 64];                       //  2 bytes, 4 trits each ->   8 values
-    ggml_half d;                                        // scale
-} block_ptq1_0;
-static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0 / 64 + (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5,
-              "wrong ptq1_0 block size/padding");
+// PTQ1_0 itself (QK_PTQ1_0, block_ptq1_0, its reference codecs and CPU dot product) comes from upstream ggml
+// since v1.2.0 (ggml-common.h, ggml-quants.h, ggml-cpu/quants.h), byte-identical to PrismML's; only the
+// helpers below are kept here.
 
 GGML_API void quantize_row_pq2_0_ref(const float * GGML_RESTRICT x, block_pq2_0 * GGML_RESTRICT y, int64_t k);
-GGML_API void quantize_row_ptq1_0_ref(const float * GGML_RESTRICT x, block_ptq1_0 * GGML_RESTRICT y, int64_t k);
 
 GGML_API void dequantize_row_pq2_0(const block_pq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
-GGML_API void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 
 GGML_API size_t quantize_pq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
-GGML_API size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 
 // The 128 trits of one PTQ1_0 block in value order (-1, 0, +1).
 GGML_API void ggml_ptq1_0_trits(const block_ptq1_0 * GGML_RESTRICT x, int8_t * GGML_RESTRICT t);
