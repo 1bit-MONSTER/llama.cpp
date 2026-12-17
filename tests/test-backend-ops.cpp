@@ -16736,6 +16736,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // The fused gate_up form of the same routed pair (one ffn_gate_up_exps tensor, two views, SwiGLU). HRX runs one
     // token of it on the routed kquant decode: by default for IQ3_XXS, with GGML_HRX_KQUANT_MOE_DECODE=all for the rest.
     for (ggml_type t : {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_K, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4}) {
+        if (ggml_needs_scale(t)) {
+            continue; // this case builds a plain ggml_mul_mat_id, which aborts for a type that needs a scale
+        }
         test_cases.emplace_back(new test_moe_fused_gate_up(t, 1, 640, 2560, 512, 10));
         test_cases.emplace_back(new test_moe_fused_gate_up(t, 1, 32, 256, 16, 8));
     }
