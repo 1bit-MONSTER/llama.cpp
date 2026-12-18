@@ -374,6 +374,65 @@ static bool match_mul_mat_id_expert_scale_dispatch(const DispatchMatchContext & 
     return true;
 }
 
+// 4-input ggml_mul_mat_id_ext with a weight scale in src[3] (NVFP4 routed experts, e.g. Inkling-2-Mini:
+// 128 experts, 8 routes, per-expert f32 scale [128]). The scaled Loom kernels already exist for the
+// 3-input + separate-scale pattern; this matcher feeds them from the ext form directly.
+static bool match_mul_mat_id_scaled_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const CommonMulMatIdMatch root =
+        common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan, /*allow_scale=*/true);
+    if (!root.matched() || root.scale == nullptr) {
+        return false;
+    }
+    if (root.weight_format != CommonMulMatWeightFormat::NVFP4 || root.expert_count != 128 ||
+        !common_mul_mat_id_is_shape(*root.scale, 128, 1, 1, 1) ||
+        root.route_ids->nb[0] != sizeof(int32_t) || root.route_ids->nb[1] % sizeof(int32_t) != 0) {
+        return false;
+    }
+    const int64_t route_stride = static_cast<int64_t>(root.route_ids->nb[1] / sizeof(int32_t));
+    if (route_stride < 8 || route_stride > 512) {
+        return false;
+    }
+
+    CommandPlanMoeRoutingBundle routing_bundle;
+    if (!common_mul_mat_id_ensure_moe_routing_bundle(context, root, dispatch_match, routing_bundle)) {
+        return false;
+    }
+
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(common_mul_mat_id_is_skinny_route(root) ?
+                                                      kMulMatIdSkinnyScaledF32F32Kernel :
+                                                      kMulMatIdTiledScaledF32F32Kernel);
+    dispatch.kernel.integer_parameters.emplace("token_count", root.token_count);
+    dispatch.kernel.compile_parameters.emplace("ggml.workload.token_capacity",
+                                               common_mul_mat_id_to_config_value(root.token_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.input_size",
+                                               common_mul_mat_id_to_config_value(root.input_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.output_size",
+                                               common_mul_mat_id_to_config_value(root.output_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.expert_count",
+                                               common_mul_mat_id_to_config_value(root.expert_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.route_count",
+                                               common_mul_mat_id_to_config_value(root.route_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.input_route_count",
+                                               common_mul_mat_id_to_config_value(root.input_route_count));
+    dispatch.kernel.compile_parameters.emplace(
+        "ggml.mul_mat_id.weight_format",
+        common_mul_mat_id_to_config_value(common_mul_mat_format_config_value(root.weight_format)));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.scale.route_stride",
+                                               common_mul_mat_id_to_config_value(route_stride));
+    dispatch.bindings.push_back({ root.input->id, 0, root.input->byte_count });
+    dispatch.bindings.push_back({ routing_bundle.expert_table, 0, routing_bundle.expert_table_byte_count });
+    dispatch.bindings.push_back({ routing_bundle.partition_table, 0, routing_bundle.partition_table_byte_count });
+    dispatch.bindings.push_back({ root.weight->id, 0, root.weight->byte_count });
+    dispatch.bindings.push_back({ root.scale->id, 0, root.scale->byte_count });
+    dispatch.bindings.push_back({ root.route_ids->id, 0, root.route_ids->byte_count });
+    dispatch.bindings.push_back({ root.output->id, 0, root.output->byte_count });
+
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 static bool match_mul_mat_id_postops_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     const MulMatIdPostOpsMatch match = match_mul_mat_id_postops(context);
     if (!match.matched()) {
@@ -473,7 +532,15 @@ static bool match_mul_mat_id_postops_dispatch(const DispatchMatchContext & conte
 }
 
 void register_mul_mat_id_dispatches(DispatchRegistryBuilder & registry) {
-registry.add({
+    registry.add({
+        "common.mul_mat_id.scaled_nvfp4.f32_f32_wmma",
+        GGML_OP_MUL_MAT_ID,
+        DispatchMatchKind::SingleOp,
+        195,
+        DispatchSource::Common,
+        match_mul_mat_id_scaled_dispatch,
+    });
+    registry.add({
         "common.mul_mat_id.expert_scale.f32_f32_wmma",
         GGML_OP_MUL_MAT_ID,
         DispatchMatchKind::Fused,

@@ -21,6 +21,7 @@ struct CommonMulMatIdMatch {
     const Value *               weight    = nullptr;
     const Value *               output    = nullptr;
     const Value *               route_ids = nullptr;
+    const Value *               scale     = nullptr;  // src[3] of a scaled (ggml_mul_mat_id_ext) node
     CommandPlanMoeRoutingBundle routing_bundle;
     bool                        has_routing_bundle = false;
     int64_t                     input_size         = 0;
@@ -209,21 +210,31 @@ inline bool common_mul_mat_id_bundle_matches(const CommandPlanMoeRoutingBundle &
            bundle.expert_count == expert_count && bundle.route_stride >= route_count;
 }
 
+// `allow_scale` admits the 4-input `ggml_mul_mat_id_ext` form whose src[3] carries the weight scale
+// (ggml_needs_scale types, e.g. NVFP4's per-expert [n_expert] f32 vector). The existing 3-input
+// registrations keep the default and never see (or silently drop) a scale input; the scaled matcher
+// in dispatch-mul-mat-id.cpp is the only caller that asks for it and validates the exact layout.
 inline CommonMulMatIdMatch common_match_mul_mat_id_any_format(const Graph &       graph,
                                                               const GraphNode *   node,
-                                                              const CommandPlan & plan) {
+                                                              const CommandPlan & plan,
+                                                              bool                allow_scale = false) {
     CommonMulMatIdMatch match;
-    if (node == nullptr || node->op != GGML_OP_MUL_MAT_ID || node->inputs.size() != 3 || !graph.has_index()) {
+    if (node == nullptr || node->op != GGML_OP_MUL_MAT_ID || !graph.has_index()) {
+        return match;
+    }
+    const bool has_scale = node->inputs.size() == 4;
+    if (node->inputs.size() != 3 && !(allow_scale && has_scale)) {
         return match;
     }
 
     const Value * weight    = common_mul_mat_id_graph_value(graph, node->inputs[0]);
     const Value * input     = common_mul_mat_id_graph_value(graph, node->inputs[1]);
     const Value * route_ids = common_mul_mat_id_graph_value(graph, node->inputs[2]);
+    const Value * scale     = has_scale ? common_mul_mat_id_graph_value(graph, node->inputs[3]) : nullptr;
     const Value * output    = common_mul_mat_id_graph_value(graph, node->output);
     if (weight == nullptr || input == nullptr || route_ids == nullptr || output == nullptr || !weight->contiguous ||
         !input->contiguous || !output->contiguous || input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 ||
-        route_ids->type != GGML_TYPE_I32) {
+        route_ids->type != GGML_TYPE_I32 || (has_scale && (scale == nullptr || scale->type != GGML_TYPE_F32 || !scale->contiguous))) {
         return {};
     }
 
@@ -264,6 +275,7 @@ inline CommonMulMatIdMatch common_match_mul_mat_id_any_format(const Graph &     
     match.weight            = weight;
     match.output            = output;
     match.route_ids         = route_ids;
+    match.scale             = scale;
     match.input_size        = input_size;
     match.output_size       = output_size;
     match.token_count       = token_count;

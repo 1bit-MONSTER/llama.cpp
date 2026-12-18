@@ -50,17 +50,18 @@ enum class mul_mat_id_placement {
     placeable,
     weight_type,     // no kernel dequantizes this type for routed experts
     contraction,     // the contraction width is one the HRX MUL_MAT_ID kernels do not take
+    scaled_layout,   // NVFP4 needs the scaled MUL_MAT_ID kernels' 128-expert [128] f32 per-expert layout
 };
 
 // The type half of the rule, byte for byte what `mul_mat_id_weight_type_requires_cpu` answers. No format that
 // dequantizes on the in-tree Loom path is refused (IQ4_NL and IQ2_S decode there -- #674, #676 -- and the add-on's
-// HIP kernels win on priority where they exist). A weight type that needs a scale tensor (NVFP4, F8_E4M3:
-// ggml_needs_scale) is refused: ggml_mul_mat_id_ext puts the scale in src[3], a 4-input MUL_MAT_ID node, and no HRX
-// MUL_MAT_ID matcher takes one (common_match_mul_mat_id_any_format: node->inputs.size() != 3 -> no match; measured
-// on device 12-17: type_a=nvfp4 at 640 is "not supported" by HRX0 in both the no-addon and the add-on build). The
-// per-format table's NVFP4 entry is the dense one; for routed experts the type is not supported at any width.
+// HIP kernels win on priority where they exist). NVFP4 routed experts are executed by the scaled MUL_MAT_ID
+// kernels (ggml_mul_mat_id_{tiled,skinny}_input_f32_scaled_publish_f32): the model's per-expert [128] f32 weight-
+// scale vector is the scales binding those kernels take, so the type is admitted by the width table and the
+// metadata scan below checks its 128-expert layout. Other scale-carrying weight types (F8_E4M3) have no HRX
+// MUL_MAT_ID matcher that binds a scale and stay refused by type.
 inline bool mul_mat_id_weight_type_refused(enum ggml_type type) {
-    return ggml_needs_scale(type);
+    return ggml_needs_scale(type) && type != GGML_TYPE_NVFP4;
 }
 
 // The contraction widths the HRX MUL_MAT_ID kernels take for a weight of `type`: the per-format table the matchers
@@ -133,9 +134,13 @@ inline bool tensor_is_routed_expert(const char * name) {
 // problem. It says what a reader needs next: the tensor, the type, the contraction, which clause refused it, and
 // the escape that works (measured: GGML_HRX_STRICT=0 serves this pack at 17-19 tok/s).
 inline std::string mul_mat_id_refusal_message(const std::string & name, enum ggml_type type, int64_t ne0,
-                                             size_t n_refused, size_t n_experts) {
+                                             size_t n_refused, size_t n_experts,
+                                             mul_mat_id_placement placement = mul_mat_id_placement::placeable) {
+    if (placement == mul_mat_id_placement::placeable) {
+        placement = mul_mat_id_placement_of(type, ne0);
+    }
     const char * rule = nullptr;
-    switch (mul_mat_id_placement_of(type, ne0)) {
+    switch (placement) {
         case mul_mat_id_placement::weight_type:
             rule = "no HRX MUL_MAT_ID matcher takes this weight type for routed experts (a type that needs a scale "
                    "tensor, ggml_needs_scale, is a 4-input node)";
@@ -143,8 +148,11 @@ inline std::string mul_mat_id_refusal_message(const std::string & name, enum ggm
         case mul_mat_id_placement::contraction:
             rule = "the contraction is not a width the HRX MUL_MAT_ID kernels take for this weight type "
                    "(range 256..32768: Q1_0/PQ2_0/PTQ1_0 %128, Q2_0 %64, Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL/MXFP4/"
-                   "Q8_0/Q8_1/F16/BF16/F32 %32, IQ2_S and every other type %256; NVFP4 needs a scale tensor and is "
-                   "refused by type)";
+                   "Q8_0/Q8_1/F16/BF16/F32 %32, IQ2_S and every other type %256; NVFP4 %64)";
+            break;
+        case mul_mat_id_placement::scaled_layout:
+            rule = "NVFP4 routed experts need the 128-expert layout and a per-expert [128] F32 scale tensor "
+                   "(the scaled HRX MUL_MAT_ID kernels bind exactly that scales vector)";
             break;
         case mul_mat_id_placement::placeable:
             return {};
@@ -171,6 +179,7 @@ inline std::string mul_mat_id_metadata_refusal(const struct gguf_context * meta)
     std::string first_name;
     enum ggml_type first_type = GGML_TYPE_COUNT;
     int64_t first_ne0 = 0;
+    mul_mat_id_placement first_placement = mul_mat_id_placement::placeable;
 
     for (int64_t i = 0; i < n; ++i) {
         const char * name = gguf_get_tensor_name(meta, i);
@@ -179,14 +188,41 @@ inline std::string mul_mat_id_metadata_refusal(const struct gguf_context * meta)
         }
         ++n_experts;
         const enum ggml_type type = gguf_get_tensor_type(meta, i);
-        const int64_t ne0 = gguf_get_tensor_ne(meta, i)[0];
-        if (mul_mat_id_placement_of(type, ne0) == mul_mat_id_placement::placeable) {
+        const int64_t * ne = gguf_get_tensor_ne(meta, i);
+        const int64_t ne0 = ne[0];
+        mul_mat_id_placement placement = mul_mat_id_placement_of(type, ne0);
+        if (placement == mul_mat_id_placement::placeable && type == GGML_TYPE_NVFP4) {
+            // The scaled MUL_MAT_ID kernels hard-code the per-expert scales vector as 128 f32 values
+            // and the model's scale tensor is `<tensor>.scale` beside `<tensor>.weight`.
+            const size_t name_len = std::strlen(name);
+            std::string  scale_name;
+            if (name_len >= 7 && std::strcmp(name + name_len - 7, ".weight") == 0 && ne[2] == 128) {
+                scale_name.assign(name, name_len - 7);
+                scale_name += ".scale";
+                const int64_t sid = gguf_find_tensor(meta, scale_name.c_str());
+                if (sid >= 0) {
+                    const int64_t * sne = gguf_get_tensor_ne(meta, sid);
+                    if (gguf_get_tensor_type(meta, sid) == GGML_TYPE_F32 && sne[0] == 128 && sne[1] == 1 &&
+                        sne[2] == 1 && sne[3] == 1) {
+                        placement = mul_mat_id_placement::placeable;
+                    } else {
+                        placement = mul_mat_id_placement::scaled_layout;
+                    }
+                } else {
+                    placement = mul_mat_id_placement::scaled_layout;
+                }
+            } else {
+                placement = mul_mat_id_placement::scaled_layout;
+            }
+        }
+        if (placement == mul_mat_id_placement::placeable) {
             continue;
         }
         if (n_refused == 0) {
-            first_name = name;
-            first_type = type;
-            first_ne0  = ne0;
+            first_name      = name;
+            first_type      = type;
+            first_ne0       = ne0;
+            first_placement = placement;
         }
         ++n_refused;
     }
@@ -194,7 +230,7 @@ inline std::string mul_mat_id_metadata_refusal(const struct gguf_context * meta)
     if (n_refused == 0) {
         return {};
     }
-    return mul_mat_id_refusal_message(first_name, first_type, first_ne0, n_refused, n_experts);
+    return mul_mat_id_refusal_message(first_name, first_type, first_ne0, n_refused, n_experts, first_placement);
 }
 
 }  // namespace ggml::hrx
