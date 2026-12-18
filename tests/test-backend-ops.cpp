@@ -1819,8 +1819,11 @@ struct test_case {
             return true;
         }
 
-        if (!ggml_backend_supports_op(backend, out)) {
-            // Create test result for unsupported performance test
+        if (!ggml_backend_supports_op(backend, out) || backend_lacks_case(backend)) {
+            // Create test result for unsupported performance test. A case the backend explicitly
+            // excludes (backend_lacks_case, e.g. HRX MUL_MAT_ID duplicate expert ids) must not be
+            // timed here either: it is declined by eval(), and running it in perf mode reported or
+            // ran a case the backend does not claim (BACKLOG 336 follow-up).
             test_result result(ggml_backend_name(backend), current_op_name, vars(), "perf", false, false,
                                "not supported");
 
@@ -1967,7 +1970,9 @@ struct test_case {
             return true;
         }
 
-        bool supported = ggml_backend_supports_op(backend, out);
+        // Honour backend_lacks_case here as eval() does: support mode must not answer "yes" for a
+        // case the backend's own hook declines (BACKLOG 336 follow-up).
+        bool supported = ggml_backend_supports_op(backend, out) && !backend_lacks_case(backend);
 
         std::string device_desc = ggml_backend_dev_description(ggml_backend_get_device(backend));
         std::string backend_reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
