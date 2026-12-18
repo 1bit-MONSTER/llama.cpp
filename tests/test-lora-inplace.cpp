@@ -229,25 +229,26 @@ static std::vector<float> eval(struct llama_context * ctx) {
     // the graph and the adapter set stay as they are
     llama_memory_clear(llama_get_memory(ctx), true);
 
-    llama_batch batch = llama_batch_init(n_tokens, 0, 1);
+    llama_batch_ext * batch = llama_batch_ext_init(ctx);
     for (int i = 0; i < n_tokens; ++i) {
-        batch.token[i] = tokens[i];
-        batch.pos[i] = i;
-        batch.n_seq_id[i] = 1;
-        batch.seq_id[i][0] = 0;
-        batch.logits[i] = true;
+        const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
+        const llama_pos pos = i;
+        if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos) ||
+            !llama_batch_ext_set_output_logits(batch, idx, true)) {
+            llama_batch_ext_free(batch);
+            GGML_ABORT("cannot build the batch");
+        }
     }
-    batch.n_tokens = n_tokens;
 
-    if (llama_decode(ctx, batch) != 0) {
-        llama_batch_free(batch);
-        GGML_ABORT("llama_decode failed");
+    if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+        llama_batch_ext_free(batch);
+        GGML_ABORT("llama_process failed");
     }
 
     std::vector<float> logits(n_vocab);
     memcpy(logits.data(), llama_get_logits_ith(ctx, n_tokens - 1), n_vocab*sizeof(float));
 
-    llama_batch_free(batch);
+    llama_batch_ext_free(batch);
     return logits;
 }
 

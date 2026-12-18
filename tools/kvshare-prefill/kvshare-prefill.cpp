@@ -180,23 +180,28 @@ int main(int argc, char ** argv) {
     const double load_ms   = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
 
     // prefill into it, in chunks of n_ubatch, exactly as a normal prompt prefill would
-    const int32_t n_batch_max = (int32_t) std::min<size_t>(cparams.n_batch, tokens.size());
-    llama_batch batch = llama_batch_init(n_batch_max, 0, 1);
+    llama_batch_ext * batch = llama_batch_ext_init(ctx);
     const auto t_pre0 = std::chrono::steady_clock::now();
+    int32_t last_n_tokens = 0;
     for (size_t done = 0; done < tokens.size();) {
         const size_t k = std::min<size_t>(cparams.n_ubatch, tokens.size() - done);
-        batch.n_tokens = (int32_t) k;
+        llama_batch_ext_clear(batch);
         for (size_t i = 0; i < k; ++i) {
-            batch.token[i]     = tokens[done + i];
-            batch.pos[i]       = (llama_pos) (done + i);
-            batch.n_seq_id[i]  = 1;
-            batch.seq_id[i][0] = 0;
-            batch.logits[i]    = (done + i == tokens.size() - 1) ? 1 : 0;
+            const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[done + i]);
+            const llama_pos pos = (llama_pos) (done + i);
+            if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos) ||
+                !llama_batch_ext_set_output_logits(batch, idx, done + i == tokens.size() - 1)) {
+                std::fprintf(stderr, "kvshare-prefill: cannot build the batch at token %zu\n", done);
+                llama_batch_ext_free(batch);
+                return 1;
+            }
         }
-        if (llama_decode(ctx, batch) != 0) {
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
             std::fprintf(stderr, "kvshare-prefill: decode failed at token %zu\n", done);
+            llama_batch_ext_free(batch);
             return 1;
         }
+        last_n_tokens = (int32_t) k;
         done += k;
     }
     llama_synchronize(ctx);
@@ -204,7 +209,7 @@ int main(int argc, char ** argv) {
 
     // the last token's argmax, so the engine can see that the provider and the decoder agree on the prefix
     int32_t argmax = -1;
-    if (const float * logits = llama_get_logits_ith(ctx, batch.n_tokens - 1)) {
+    if (const float * logits = llama_get_logits_ith(ctx, last_n_tokens - 1)) {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
         float best = logits[0];
         argmax = 0;
@@ -226,7 +231,7 @@ int main(int argc, char ** argv) {
             tokens.size(), prefill_ms, import_ms, load_ms, argmax);
     std::fflush(stdout);
 
-    llama_batch_free(batch);
+    llama_batch_ext_free(batch);
     llama_free(ctx);
     llama_model_free(model);
     return 0;

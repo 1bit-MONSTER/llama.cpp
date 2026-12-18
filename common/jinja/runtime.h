@@ -700,7 +700,7 @@ struct spread_expression : public expression {
         chk_type<expression>(this->argument);
     }
     std::string type() const override { return "SpreadExpression"; }
-    value execute_impl(context &) const override;
+    [[noreturn]] value execute_impl(context &) const override;
     void visit(context & ctx) const override {
         ctx.visitor(false, this, {
             {"argument", {argument.get()}}

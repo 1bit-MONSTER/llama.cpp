@@ -42,6 +42,7 @@ void llama_model_zamba2::load_arch_hparams(llama_model_loader & ml) {
 
 void llama_model_zamba2::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
+    GGML_UNUSED(ml);
 
     const int64_t d_conv     = hparams.ssm_d_conv;
     const int64_t d_inner    = hparams.ssm_d_inner;

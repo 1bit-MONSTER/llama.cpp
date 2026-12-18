@@ -19,9 +19,9 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
 
     // block_count may count executed blocks (physical + the repeated core) instead of weight sets:
     // when removing the repetitions lands on a real physical count, that is the convention in use
-    if (n_passes > 1 && core_end > core_start && n_phys > (n_passes - 1)*(core_end - core_start)) {
-        const uint32_t phys = n_phys - (n_passes - 1)*(core_end - core_start);
-        if (phys > core_end && phys < n_phys) {
+    if (n_passes > 1u && core_end > core_start && (uint32_t) n_phys > (n_passes - 1u)*(core_end - core_start)) {
+        const uint32_t phys = (uint32_t) n_phys - (n_passes - 1u)*(core_end - core_start);
+        if (phys > core_end && phys < (uint32_t) n_phys) {
             LLAMA_LOG_INFO("%s: block_count %u counts executed blocks, %u weight sets\n", __func__, n_phys, phys);
             n_phys = phys;
             hparams.n_layer_all = phys;
