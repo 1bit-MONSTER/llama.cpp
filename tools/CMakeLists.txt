@@ -30,8 +30,11 @@ else()
     add_subdirectory(tokenize)
     add_subdirectory(kvshare-prefill) # [1bit] target 1: reference provider for a shared KV region
     add_subdirectory(kvshare-tensor-map) # [1bit] target 1: the tensor table a provider writes into (engine#753)
-    add_subdirectory(kvshare-layout-roundtrip) # [1bit] target 1: the provider's import path with no GPU (engine#753)
-    add_subdirectory(kvshare-adopt-check) # [1bit] target 1: a decoder working from NPU-written K/V (engine#753)
+    # These two map dma-buf regions with memfd/udmabuf ioctls (linux/memfd.h, linux/udmabuf.h, /dev/udmabuf): Linux only.
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_subdirectory(kvshare-layout-roundtrip) # [1bit] target 1: the provider's import path with no GPU (engine#753)
+        add_subdirectory(kvshare-adopt-check) # [1bit] target 1: a decoder working from NPU-written K/V (engine#753)
+    endif()
     add_subdirectory(tts)
     add_subdirectory(mtmd)
     if (GGML_RPC)
