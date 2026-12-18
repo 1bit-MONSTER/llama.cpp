@@ -6651,7 +6651,8 @@ static void run_softmax_mask_sink_f16_cpu_reference_case(int64_t cols, int64_t q
     set_tensor_pair_bytes(cpu, c.input, hrx, h.input, input.data(), input.size() * sizeof(float));
     std::vector<ggml_fp16_t> mask(mask_count);
     for (size_t i = 0; i < mask_count; ++i) {
-        const float v = (i % 17 == 0) ? -1.0f : 0.01f * static_cast<float>((i % 13) - 6);
+        const int   m = static_cast<int>(i % 13) - 6;
+        const float v = (i % 17 == 0) ? -1.0f : 0.01f * static_cast<float>(m);
         mask[i] = ggml_fp32_to_fp16(v);
     }
     set_tensor_pair_bytes(cpu, c.mask, hrx, h.mask, mask.data(), mask.size() * sizeof(ggml_fp16_t));
