@@ -16882,6 +16882,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             true, 512, 10, true, false, true, false));
     }
 
+    // DeepSeek-V4-Flash routed gate/up at its real shape (engine#3849): IQ2_XXS, 4096 -> 2048, 256 experts, 6 routes, one
+    // token, on the routed kquant decode (GGML_HRX_KQUANT_MOE_DECODE=all, the default route for IQ2_XXS since #669).
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_XXS, GGML_GLU_OP_SWIGLU, 1, 2048, 4096,
+        true, 256, 6, true, false, true, false));
+
     // The fused gate_up form of the same routed pair (one ffn_gate_up_exps tensor, two views, SwiGLU). HRX runs one
     // token of it on the routed kquant decode: by default for IQ3_XXS, with GGML_HRX_KQUANT_MOE_DECODE=all for the rest.
     for (ggml_type t : {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_K, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4}) {
@@ -17235,6 +17240,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // DeepSeek-V4-Flash routed IQ2_XXS gate/up + SwiGLU, one token (engine#3849)
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_XXS, GGML_GLU_OP_SWIGLU, 1, 2048, 4096,
+        true, 256, 6, true, false, true, false));
 
     // DeepSeek-V4-Flash one-token Q8_0 projections {m, k, groups}: attn_q_a, attn_q_b, attn_kv, attn_output_a (8 groups),
     // attn_output_b, ffn_gate/up_shexp, ffn_down_shexp
