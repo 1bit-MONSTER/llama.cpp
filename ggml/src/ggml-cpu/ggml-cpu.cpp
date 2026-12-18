@@ -436,6 +436,8 @@ static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_b
 // std::map teardown (backtrace: malloc_printerr <- _int_free_merge_chunk <-
 // ggml_backend_cpu_dmabuf_unmap_all), while every request in the run had been answered correctly. The kernel
 // reclaims the mapping at exit, so the handler bought nothing and cost a teardown crash (2026-10-31).
+// dma-buf regions are a Linux interface; the Windows build has no mmap/sysconf (fork CI, windows jobs)
+#if !defined(_WIN32)
 static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_dmabuf(ggml_backend_dev_t dev, int fd, size_t offset, size_t size) {
     const long ps = sysconf(_SC_PAGESIZE);
     const size_t page = ps > 0 ? (size_t) ps : 4096;
@@ -484,6 +486,7 @@ static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_dmabuf(ggml_bac
     GGML_UNUSED(dev);
     return ggml_backend_cpu_buffer_from_ptr(ptr, size);
 }
+#endif
 
 static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     const struct ggml_tensor * src0 = op->src[0];
@@ -823,9 +826,11 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
 
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     // [1bit] zero-copy KV sharing: this backend can map a region another context exported (llama-kv-share.cpp)
+#if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_dev_buffer_from_dmabuf") == 0) {
         return (void *) ggml_backend_cpu_device_buffer_from_dmabuf;
     }
+#endif
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
         return (void *)fct;
