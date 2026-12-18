@@ -250,7 +250,7 @@ int32_t common_sampler_fast_greedy_argmax_scalar(const float * logits, int32_t n
     return best;
 }
 
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
 // The same contract with 8-wide max and NaN lanes (engine C4-STREAMS: the scalar scan of a 248,320-entry vocab was
 // 0.37 ms per slot in-server, 89 us -> 23.5 us offline with this body). Pass 1 takes the maximum over all logits; pass 2
 // returns the first unmasked index holding it, which is the scalar answer whenever that maximum is reachable. When every
@@ -295,7 +295,7 @@ __attribute__((target("avx2"))) static int32_t fast_greedy_argmax_avx2(const flo
 #endif
 
 int32_t common_sampler_fast_greedy_argmax(const float * logits, int32_t n_vocab, const char * mask) {
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
     static const bool avx2 = __builtin_cpu_supports("avx2");
     if (avx2) {
         return fast_greedy_argmax_avx2(logits, n_vocab, mask);
