@@ -1280,11 +1280,16 @@ static bool op_filter_entry_matches(std::string_view entry, std::string_view op_
 }
 
 // TODO: [TAG_MUL_MAT_ID_SKIP] see https://github.com/ggml-org/llama.cpp/pull/26631
-static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) {
+static bool backend_lacks_skipped_ids(ggml_backend_t backend) {
     const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
     // HRX: MUL_MAT_ID/ADD_ID with -1 = skipped (upstream 701fd25) is not implemented on this line either; no graph
     // builder here emits -1 ids, so it is a declared gap like CUDA's, not a wrong answer a model can reach.
-    if (strcmp(name, "CUDA") != 0 && strcmp(name, "ROCm") != 0 && strcmp(name, "MUSA") != 0 && strcmp(name, "HRX") != 0) {
+    return strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0 || strcmp(name, "MUSA") == 0 || strcmp(name, "HRX") == 0;
+}
+
+// Actual -1 scan of the initialized ids tensors; only eval() allocates and initializes the graph.
+static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) {
+    if (!backend_lacks_skipped_ids(backend)) {
         return false;
     }
     for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
@@ -1422,6 +1427,9 @@ struct test_case {
     virtual bool waive_node(const char * backend, ggml_tensor * t) { GGML_UNUSED(backend); GGML_UNUSED(t); return false; }
     // true: the backend declares this case unsupported although supports_op accepts its ops; it is reported as not supported
     virtual bool backend_lacks_case(ggml_backend_t backend) { GGML_UNUSED(backend); return false; }
+    // true: initialize_tensors() masks some expert ids with -1, which backend_lacks_skipped_ids() declines on
+    // CUDA/ROCm/MUSA/HRX. support/perf evaluate before graph initialization, so the case names it here.
+    virtual bool has_skipped_ids() { return false; }
     // the output must be the same in each run on the same backend
     virtual bool deterministic(ggml_backend_t backend) {
         GGML_UNUSED(backend);
@@ -1819,11 +1827,12 @@ struct test_case {
             return true;
         }
 
-        if (!ggml_backend_supports_op(backend, out) || backend_lacks_case(backend)) {
+        if (!ggml_backend_supports_op(backend, out) || backend_lacks_case(backend) ||
+                (has_skipped_ids() && backend_lacks_skipped_ids(backend))) {
             // Create test result for unsupported performance test. A case the backend explicitly
-            // excludes (backend_lacks_case, e.g. HRX MUL_MAT_ID duplicate expert ids) must not be
-            // timed here either: it is declined by eval(), and running it in perf mode reported or
-            // ran a case the backend does not claim (BACKLOG 336 follow-up).
+            // excludes (backend_lacks_case, e.g. HRX MUL_MAT_ID duplicate expert ids) or a case
+            // that emits -1 skipped ids on a backend that lacks them (backend_lacks_skipped_ids,
+            // TODO [TAG_MUL_MAT_ID_SKIP]) must not be timed here either: it is declined by eval().
             test_result result(ggml_backend_name(backend), current_op_name, vars(), "perf", false, false,
                                "not supported");
 
@@ -1970,9 +1979,11 @@ struct test_case {
             return true;
         }
 
-        // Honour backend_lacks_case here as eval() does: support mode must not answer "yes" for a
-        // case the backend's own hook declines (BACKLOG 336 follow-up).
-        bool supported = ggml_backend_supports_op(backend, out) && !backend_lacks_case(backend);
+        // Honour backend_lacks_case and backend_lacks_skipped_ids here as eval() does: support
+        // mode must not answer "yes" for a case the backend declines (BACKLOG 336 follow-up;
+        // skipped ids TODO [TAG_MUL_MAT_ID_SKIP]).
+        bool supported = ggml_backend_supports_op(backend, out) && !backend_lacks_case(backend) &&
+                !(has_skipped_ids() && backend_lacks_skipped_ids(backend));
 
         std::string device_desc = ggml_backend_dev_description(ggml_backend_get_device(backend));
         std::string backend_reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
@@ -4073,6 +4084,8 @@ struct test_add_id : public test_case {
         ggml_set_name(out, "out");
         return out;
     }
+
+    bool has_skipped_ids() override { return skip; }
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
@@ -7389,6 +7402,8 @@ struct test_mul_mat_id : public test_case {
         return out;
     }
 
+    bool has_skipped_ids() override { return skip; }
+
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_tensors(ctx, n_mats, skip, activation_scale);
         if (ggml_tensor * storage = ggml_get_tensor(ctx, "scale_storage")) {
@@ -7833,6 +7848,8 @@ struct test_mul_mat_id_fusion : public test_case {
 
         return out;
     }
+
+    bool has_skipped_ids() override { return skip; }
 
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_tensors(ctx, n_mats, skip);
@@ -10313,6 +10330,8 @@ struct test_mul_mat_fusion : public test_case {
             return out;
         }
     }
+
+    bool has_skipped_ids() override { return use_id && skip; }
 
     void initialize_tensors(ggml_context * ctx) override {
         if (!use_id) {
