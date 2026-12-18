@@ -37,7 +37,11 @@ ggml_tensor * llm_build_lfm_base::build_lfm_shortconv(const llama_memory_recurre
 
     // read conv state
     auto * conv_state = mctx_recr->get_r_l(il);
-    auto * conv_rs    = build_rs(inp_recr, conv_state, hparams.n_embd_r(), n_seqs);
+    // [1bit] gather the state rows into a transient copy (never the cache view): the LFM dconv3 fused kernel
+    // (dispatch-ssm-conv.cpp, llm.ssm_conv.lfm_dconv3) reads its state and writes the cache in one dispatch, so its
+    // matcher requires state and cache in distinct storage. On the v1.1.1 builder build_rs() defaults to a from-cache
+    // view, which aliases the cache; gathered=true restores the pre-v1.1.1 distinct-storage read (as b148's tree had).
+    auto * conv_rs    = build_rs(inp_recr, conv_state, hparams.n_embd_r(), n_seqs, nullptr, true);
     auto * conv       = ggml_reshape_3d(ctx0, conv_rs, d_conv, n_embd, n_seqs);
 
     // causal prepends the state, non-causal pads symmetrically for a centered window
