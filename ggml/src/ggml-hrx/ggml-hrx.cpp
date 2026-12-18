@@ -1409,6 +1409,9 @@ static bool eager_capability_declared(enum ggml_op op) {
         case GGML_OP_CPY:
         case GGML_OP_DIV:
         case GGML_OP_FILL:   // common.fill_f32; the registry decides each node
+        case GGML_OP_DSV4_HC_POST:   // common.dsv4_hc_post_f32 (fork: fused HC post on HRX)
+        case GGML_OP_DSV4_HC_PRE:    // common.dsv4_hc_pre_f32 (fork: fused HC pre on HRX)
+        case GGML_OP_DSV4_HC_COMB:   // common.dsv4_hc_comb_f32 (fork: fused HC comb on HRX)
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_GET_ROWS:
@@ -2158,7 +2161,16 @@ static bool supported_full_max_pool_1d_f32_tensor(const ggml_tensor * op) {
     const bool bounded_rows = ggml_nelements(op) > 0 && ggml_nelements(op) <= 1048576;
     const bool bounded_input = ggml_nelements(input) <= 134217728;
     const bool bounded = bounded_width && bounded_rows && bounded_input;
-    return f32_values && contiguous_values && full_row && matching_rows && max_pool && exact_window && bounded;
+    // The only dispatch that runs a POOL_1D is the amax-scale fusion, and its chain starts with the ABS that feeds
+    // this pool (dispatch-amax-scale.cpp). A full-row max pool of anything else was claimed and then had no dispatch
+    // ("unsupported HRX node ... POOL_1D", test-llama-archs raon1, engine #4625).
+    const ggml_tensor * producer = input;
+    while (producer->view_src != nullptr) {
+        producer = producer->view_src;
+    }
+    const bool abs_producer = producer->op == GGML_OP_UNARY && ggml_get_unary_op(producer) == GGML_UNARY_OP_ABS;
+    return f32_values && contiguous_values && full_row && matching_rows && max_pool && exact_window && bounded &&
+           abs_producer;
 }
 
 static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op);
@@ -2243,6 +2255,11 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
     // The replay form of GATED_DELTA_NET (src[6..9], upstream #31669) has no HRX dispatch: every matcher takes the
     // 6-source form. llama_context asks this to keep the snapshot rollback for qwen35 / qwen35moe on HRX.
     if (op->op == GGML_OP_GATED_DELTA_NET && op->src[6] != nullptr) {
+        return false;
+    }
+    // FLASH_ATTN_EXT with an attention bias (src[6], indexed by src[7]: ggml_flash_attn_ext_set_bias, v1.1.1) has no
+    // HRX dispatch either: every matcher reads q, k, v and the mask and would drop the bias.
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && (op->src[6] != nullptr || op->src[7] != nullptr)) {
         return false;
     }
     // GET_ROWS: one predicate, two callers (engine#2704). #408 settled WHICH requirement to state -- source contiguity,

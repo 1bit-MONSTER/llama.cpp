@@ -3348,14 +3348,19 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         // a backend that claims host buffer types wins the scheduler's pass-3 tie-break for a compute-only
         // node even when the layer is on the CPU, and resolve_fused_ops then reads the mismatch as "this
         // device cannot do flash attention" and disables it for the whole context
-        cb(cur, "fattn", il);
-        res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
-
+        //
+        // The node is completed BEFORE it is named: the callback asks the layer's backend whether it supports the
+        // op and pins it there, so it has to see the bias, the sinks and n_kv_max. Named first, a backend approved
+        // the bare q/k/v/mask node and was then handed one with an attention bias it has no kernel for
+        // ("unsupported HRX node ... FLASH_ATTN_EXT", test-llama-archs inkling2 / inkling2_loop, engine #4625).
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+
+        cb(cur, "fattn", il);
+        res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
         if (v_mla) {
 #if 0

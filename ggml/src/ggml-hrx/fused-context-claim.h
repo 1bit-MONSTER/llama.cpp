@@ -137,7 +137,14 @@ inline bool fused_context_claim(const ggml_tensor * op) {
         // the HIP add-on ran L2_NORM alone (gpu-kernels #12) "fed by an op" claimed those graphs, which have no
         // dispatch, and 31 cases failed with "unsupported HRX node". So the claim also wants v and the
         // L2_NORM inputs produced by ops.
+        // The gate and beta are one value per head and token: every GATED_DELTA_NET kernel reads them that way
+        // (is_shape(gate, 1, heads, tokens, seqs) in the matchers). ggml also allows a gate of the full head width
+        // (kimi-linear, kimi-k3, kimi-k31, bailingmoe3, glm5-next); claimed, that node had no dispatch and the graph
+        // failed ("unsupported HRX node ... GATED_DELTA_NET", test-llama-archs, engine #4625).
         case GGML_OP_GATED_DELTA_NET:
+            if (op->src[3] == nullptr || op->src[4] == nullptr || op->src[3]->ne[0] != 1 || op->src[4]->ne[0] != 1) {
+                return false;
+            }
             return op->src[0] != nullptr && op->src[1] != nullptr && op->src[2] != nullptr &&
                    op->src[0]->ne[2] <= kUbatchMaxTokens && fused_context_producer_op(op->src[2]) != GGML_OP_NONE &&
                    fused_context_gdn_qk_from_op(op->src[0]) && fused_context_gdn_qk_from_op(op->src[1]);
