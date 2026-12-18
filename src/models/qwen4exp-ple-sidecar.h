@@ -1,5 +1,7 @@
 #pragma once
 
+#include "llama.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -41,25 +43,25 @@ public:
 
     // dir holds ple.manifest.json, ple.payload.bin and ple.scale.bf16.
     // cache_pages bounds the page cache; 512 pages = 2 MiB.
-    static std::unique_ptr<qwen4exp_ple_sidecar> open(const std::string & dir, size_t cache_pages = 512);
+    LLAMA_API static std::unique_ptr<qwen4exp_ple_sidecar> open(const std::string & dir, size_t cache_pages = 512);
 
-    ~qwen4exp_ple_sidecar();
+    LLAMA_API ~qwen4exp_ple_sidecar();
 
     qwen4exp_ple_sidecar(const qwen4exp_ple_sidecar &) = delete;
     qwen4exp_ple_sidecar & operator=(const qwen4exp_ple_sidecar &) = delete;
 
-    const qwen4exp_ple_geometry & geometry() const;
-    float scale() const;
-    std::string describe() const;
+    LLAMA_API const qwen4exp_ple_geometry & geometry() const;
+    LLAMA_API float scale() const;
+    LLAMA_API std::string describe() const;
 
     // Decodes count rows (global row ids, as the PLE index builder produces them) into out, which
     // holds count * row_dim floats. Throws on a malformed page, a checksum mismatch or a bad id.
-    void gather_rows(const int32_t * row_ids, size_t count, float * out) const;
+    LLAMA_API void gather_rows(const int32_t * row_ids, size_t count, float * out) const;
 
     // Reads and checks every page. Slow (the payload is tens of GB); for a --verify run, not for a load.
-    void verify_all() const;
+    LLAMA_API void verify_all() const;
 
-    stats get_stats() const;
+    LLAMA_API stats get_stats() const;
 
 private:
     struct impl;
