@@ -38,9 +38,11 @@ static bool try_match_registration(const Graph &              graph,
                                    const DispatchTarget &     target,
                                    ValueId                    next_plan_value,
                                    DispatchMatch &            match,
-                                   DispatchMatchDiagnostics * diagnostics) {
+                                   DispatchMatchDiagnostics * diagnostics,
+                                   const std::vector<std::pair<size_t, size_t>> * alias_order_edges = nullptr) {
     const DispatchMatchContext context = {
         graph, node, node_index, covered_nodes, plan, next_plan_value, nullptr, target.row64_weight_policy,
+        alias_order_edges,
     };
     return registry.match(context, match, diagnostics);
 }
@@ -331,9 +333,48 @@ bool DispatchScheduler::schedule_graph(Graph & graph, const DispatchTarget & tar
     return this->schedule_graph(graph, target, nullptr);
 }
 
+// A root that no registration can take yet because its match would run ahead of an alias pair
+// (DispatchMatch::alias_blocked) is not a failure: it has to be matched later. The pass below is run again with the
+// root ordered after the node it waits for. If that order cannot exist (the node depends on the root) or does not
+// help, the root is exempted from the alias check, which is what every root did before the check existed.
 bool DispatchScheduler::schedule_graph(Graph &                       graph,
                                        const DispatchTarget &        target,
                                        DispatchScheduleDiagnostics * diagnostics) {
+    std::vector<std::pair<size_t, size_t>> also_ordered;
+    std::vector<bool>                      alias_exempt(graph.nodes().size(), false);
+    const size_t                           max_passes = 2 * graph.nodes().size() + 2;
+    std::unique_ptr<Graph>                 pristine;   // a pass edits the graph (value aliases), so a rerun starts over
+    for (size_t pass = 0; pass < max_passes; ++pass) {
+        AliasBlockedRoot blocked;
+        if (pass > 0 && pristine != nullptr) {
+            graph = *pristine;
+        }
+        const bool ok = schedule_graph_pass(graph, target, diagnostics, also_ordered, alias_exempt, blocked,
+                                            pass == 0 ? &pristine : nullptr);
+        if (ok || !blocked.blocked) {
+            return ok;
+        }
+        const std::pair<size_t, size_t> wanted(blocked.earlier, blocked.root);
+        const bool tried = std::find(also_ordered.begin(), also_ordered.end(), wanted) != also_ordered.end();
+        if (tried || blocked.order_stalled || pristine == nullptr) {
+            also_ordered.erase(std::remove(also_ordered.begin(), also_ordered.end(), wanted), also_ordered.end());
+            if (blocked.root < alias_exempt.size()) {
+                alias_exempt[blocked.root] = true;
+            }
+        } else {
+            also_ordered.push_back(wanted);
+        }
+    }
+    return false;
+}
+
+bool DispatchScheduler::schedule_graph_pass(Graph &                                        graph,
+                                            const DispatchTarget &                         target,
+                                            DispatchScheduleDiagnostics *                  diagnostics,
+                                            const std::vector<std::pair<size_t, size_t>> & also_ordered,
+                                            const std::vector<bool> &                      alias_exempt,
+                                            AliasBlockedRoot &                             blocked,
+                                            std::unique_ptr<Graph> *                       pristine) {
     plan_ = {};
     if (diagnostics != nullptr) {
         *diagnostics = {};
@@ -353,7 +394,19 @@ bool DispatchScheduler::schedule_graph(Graph &                       graph,
         covered_nodes[i] = !nodes[i].compute;
     }
     Status                    pending_diagnostics;
-    const GraphTraversalOrder traversal = GraphTraversalOrder::build(graph);
+    const GraphTraversalOrder traversal = GraphTraversalOrder::build(graph, also_ordered);
+    if (pristine != nullptr && !traversal.alias_order_edges().empty()) {
+        *pristine = std::make_unique<Graph>(graph);   // only a graph with alias pairs can need a second pass
+    }
+    if (!also_ordered.empty() && traversal.stalled_count() != 0) {
+        // the last pair asked for makes a cycle: the node the root waits for depends on the root
+        blocked.blocked       = true;
+        blocked.order_stalled = true;
+        blocked.earlier       = also_ordered.back().first;
+        blocked.root          = also_ordered.back().second;
+        clear_plan_results(plan_);
+        return false;
+    }
     if (traversal.stalled_count() != 0) {
         // Said only if the graph is then refused (pending_diagnostics is printed with the refusal): the nodes below
         // were matched in index order, so "not scheduled yet" or an uncovered pattern root further down can be a
@@ -393,7 +446,16 @@ bool DispatchScheduler::schedule_graph(Graph &                       graph,
                                                                       plan_.completion_counter_requests.size()));
         DispatchMatchDiagnostics match_diagnostics;
         if (!try_match_registration(graph, node, i, covered_nodes, plan_, *registry, target, next_plan_value, match,
-                                    &match_diagnostics)) {
+                                    &match_diagnostics,
+                                    i < alias_exempt.size() && alias_exempt[i] ? nullptr :
+                                                                                 &traversal.alias_order_edges())) {
+            if (match.alias_blocked) {
+                blocked.blocked = true;
+                blocked.root    = i;
+                blocked.earlier = match.alias_blocked_by;
+                clear_plan_results(plan_);
+                return false;
+            }
             if (can_elide_node(graph, *node, covered_nodes)) {
                 pending_diagnostics.append(match.status);
                 covered_nodes[i] = true;

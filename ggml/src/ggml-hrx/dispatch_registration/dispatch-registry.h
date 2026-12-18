@@ -53,6 +53,12 @@ struct DispatchMatchContext {
     const DispatchRegistry *  registry = nullptr;
     // R1 (#181, b148): carried from DispatchTarget; false preserves the existing matchers and their row64 routes.
     bool                      row64_weight_policy = false;
+    // Node pairs (earlier, later): the later node writes bytes the earlier one reads or writes although they share no
+    // value, because ggml-alloc reused the slot (graph/graph-traversal.h). The traversal makes the later node wait,
+    // but only for nodes it hands out as roots: a match that also covers a later node would run it now. The registry
+    // therefore declines a match that covers the later end of a pair whose earlier end has not been scheduled, and a
+    // narrower registration takes the root. Null: nothing is known (a capability probe).
+    const std::vector<std::pair<size_t, size_t>> * alias_order_edges = nullptr;
 };
 
 // Non-native weight bindings require bytes that remain available after graph import.
@@ -114,6 +120,11 @@ struct DispatchMatch {
     std::vector<DispatchValueAliasRequest>           value_aliases;
     CommandPlanMetadata                              metadata;
     Status                                           status;
+    // Set by DispatchRegistry::match when it returns false and at least one candidate was declined only because it
+    // would run ahead of an alias pair: the earlier node of that pair. No registration could take the root as it
+    // stands, but it can be matched once this node has been scheduled (DispatchScheduler orders the root after it).
+    bool   alias_blocked    = false;
+    size_t alias_blocked_by = 0;
 };
 
 using DispatchMatcher = bool (*)(const DispatchMatchContext & context, DispatchMatch & match);
