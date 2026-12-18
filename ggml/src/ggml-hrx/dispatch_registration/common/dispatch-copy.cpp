@@ -12,6 +12,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "graph/graph.h"
 
 namespace ggml::hrx {
 namespace {
@@ -144,6 +145,28 @@ static bool make_copy_f32_dispatch(const Value & source, const Value & output, D
     dispatch.bindings.push_back({ source.storage_root, source.storage_offset, source_span });
     dispatch.bindings.push_back({ output.id, 0, output.byte_count });
     return true;
+}
+
+// A copy binds its source through Value::storage_root. When the source is a view chain over an in-place op
+// (SET_ROWS returns a view of its destination), the root's producer is the op that allocated the buffer, not the
+// in-place writer; binding the root reads the bytes before the writer ran. minimax-m3's MSA block mask is
+// repeat -> set-rows(I32 indices, CPU) -> permute -> cont: the F16 cont took the root (the repeat output, all -inf)
+// instead of the post-set_rows buffer. Declining the copy keeps it on the CPU where the view chain sees the write.
+static bool copy_source_root_is_data_producer(const Graph & graph, const Value & source) {
+    ValueId id = source.id;
+    for (int depth = 0; depth < 16; ++depth) {
+        const GraphNode * producer = graph.index().producer(id);
+        if (producer == nullptr) {
+            return true;
+        }
+        if (is_layout_alias_node(graph, *producer) && producer->inputs.size() == 1) {
+            id = producer->inputs[0];
+            continue;
+        }
+        const Value * output = graph.values().find(producer->output);
+        return output != nullptr && output->storage_root == output->id;
+    }
+    return false;
 }
 
 // Inkling-2-Mini's dynamic convolution builds `CONT f16[256,128,8,1]` over a transposed F16 view whose innermost
@@ -315,6 +338,10 @@ static bool match_cont_or_dup_f32_dispatch(const DispatchMatchContext & context,
     const Value * source = graph_value(context.graph, node->inputs[0]);
     const Value * output = graph_value(context.graph, node->output);
     if (source == nullptr || output == nullptr) {
+        return false;
+    }
+
+    if (!copy_source_root_is_data_producer(context.graph, *source)) {
         return false;
     }
 
