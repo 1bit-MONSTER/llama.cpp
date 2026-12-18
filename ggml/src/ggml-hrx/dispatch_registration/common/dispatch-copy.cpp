@@ -23,6 +23,8 @@ static constexpr KernelCatalogRef kCopyStridedDestF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_dest_f32");
 static constexpr KernelCatalogRef kCopyStridedSourceF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_source_f32");
+static constexpr KernelCatalogRef kCopyStridedSourceF16Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_source_f16");
 // a multi-plane concat is two copies per plane; llama.cpp's k_all has one plane per stream
 static constexpr int64_t kMaximumConcatPlanes = 64;
 
@@ -144,6 +146,78 @@ static bool make_copy_f32_dispatch(const Value & source, const Value & output, D
     return true;
 }
 
+// Inkling-2-Mini's dynamic convolution builds `CONT f16[256,128,8,1]` over a transposed F16 view whose innermost
+// stride is not the element size (src/models/inkling2.cpp: `ggml_cont(ggml_transpose(window))`). An F16 tensor is
+// copied element by element as F16; the two-byte words are not addressable as F32 pairs when dim0 is strided.
+static bool packed_f16_layout(const Value & value) {
+    size_t expected_stride = sizeof(ggml_fp16_t);
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (value.ne[i] > 1 && value.nb[i] != expected_stride) {
+            return false;
+        }
+        expected_stride *= static_cast<size_t>(value.ne[i]);
+    }
+    return true;
+}
+
+static bool copy_source_span_f16(const Value & value, size_t & byte_count) {
+    if (value.type != GGML_TYPE_F16) {
+        return false;
+    }
+    size_t max_offset = 0;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (value.ne[i] <= 0 || value.nb[i] == 0 || value.nb[i] % sizeof(ggml_fp16_t) != 0) {
+            return false;
+        }
+        const size_t extent = static_cast<size_t>(value.ne[i] - 1);
+        if (extent != 0 && value.nb[i] > std::numeric_limits<size_t>::max() / extent) {
+            return false;
+        }
+        const size_t dim_offset = extent * value.nb[i];
+        if (max_offset > std::numeric_limits<size_t>::max() - dim_offset) {
+            return false;
+        }
+        max_offset += dim_offset;
+    }
+    if (max_offset > std::numeric_limits<size_t>::max() - sizeof(ggml_fp16_t)) {
+        return false;
+    }
+    byte_count = max_offset + sizeof(ggml_fp16_t);
+    if (value.storage_offset > std::numeric_limits<size_t>::max() - byte_count) {
+        return false;
+    }
+    return value.storage_offset + byte_count <= value.storage_byte_count;
+}
+
+static bool make_copy_f16_dispatch(const Value & source, const Value & output, Dispatch & dispatch) {
+    if (source.type != GGML_TYPE_F16 || output.type != GGML_TYPE_F16 || !output.contiguous ||
+        !packed_f16_layout(output) || source.element_count <= 0 || source.element_count != output.element_count ||
+        static_cast<uint64_t>(source.element_count) > kMaximumCopyElements || source.storage == output.storage) {
+        return false;
+    }
+    size_t source_span = 0;
+    if (!copy_source_span_f16(source, source_span)) {
+        return false;
+    }
+    const size_t source_span_elements = source_span / sizeof(ggml_fp16_t);
+    if (source_span_elements > kMaximumCopyElements) {
+        return false;
+    }
+    dispatch.kernel = make_kernel_specialization(kCopyStridedSourceF16Kernel);
+    dispatch.kernel.integer_parameters.emplace("element_count", source.element_count);
+    dispatch.kernel.integer_parameters.emplace("source_span", source_span_elements);
+    dispatch.kernel.compile_parameters.emplace("ggml.copy_strided_source_f16.ne0", std::to_string(source.ne[0]));
+    dispatch.kernel.compile_parameters.emplace("ggml.copy_strided_source_f16.ne1", std::to_string(source.ne[1]));
+    dispatch.kernel.compile_parameters.emplace("ggml.copy_strided_source_f16.ne2", std::to_string(source.ne[2]));
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        dispatch.kernel.compile_parameters.emplace("ggml.copy_strided_source_f16.stride" + std::to_string(i),
+                                                   std::to_string(source.nb[i] / sizeof(ggml_fp16_t)));
+    }
+    dispatch.bindings.push_back({ source.storage_root, source.storage_offset, source_span });
+    dispatch.bindings.push_back({ output.id, 0, output.byte_count });
+    return true;
+}
+
 }  // namespace
 
 // Exported for matchers that need a packed activation: everything a copy needs is in the anonymous namespace above, so this
@@ -244,18 +318,24 @@ static bool match_cont_or_dup_f32_dispatch(const DispatchMatchContext & context,
         return false;
     }
 
-    // An I32 tensor is a word image of F32: both are 4-byte elements with the same strides and a byte count of
-    // element_count * 4, and the copy moves words without interpreting them. DeepSeek-V4's csa mask index row
-    // (CONT i32 [256]) was 21 nodes off HRX for want of this.
-    Value source_words;
-    Value output_words;
-    if (!copy_word_image(*source, source_words) || !copy_word_image(*output, output_words)) {
-        return false;
-    }
-
     Dispatch dispatch;
-    if (!make_copy_f32_dispatch(source_words, output_words, dispatch)) {
-        return false;
+    if (source->type == GGML_TYPE_F16 || output->type == GGML_TYPE_F16) {
+        // Inkling-2-Mini's F16 CONT over a transposed window: both ends must be F16 and the source may have any
+        // whole-element strides; the F16 copy kernel walks its axes element by element.
+        if (source->type != GGML_TYPE_F16 || output->type != GGML_TYPE_F16 ||
+            !make_copy_f16_dispatch(*source, *output, dispatch)) {
+            return false;
+        }
+    } else {
+        // An I32 tensor is a word image of F32: both are 4-byte elements with the same strides and a byte count of
+        // element_count * 4, and the copy moves words without interpreting them. DeepSeek-V4's csa mask index row
+        // (CONT i32 [256]) was 21 nodes off HRX for want of this.
+        Value source_words;
+        Value output_words;
+        if (!copy_word_image(*source, source_words) || !copy_word_image(*output, output_words) ||
+            !make_copy_f32_dispatch(source_words, output_words, dispatch)) {
+            return false;
+        }
     }
 
     match.covered_nodes.push_back(context.root_index);

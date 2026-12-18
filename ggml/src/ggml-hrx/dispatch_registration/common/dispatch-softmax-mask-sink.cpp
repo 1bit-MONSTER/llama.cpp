@@ -24,10 +24,11 @@
 #include <string>
 #include <utility>
 
-// engine#3709: GGML_OP_SOFT_MAX with an f32 mask AND one sink logit per head, which is how Inkling-2-Mini's
-// non-flash attention scores its 24 query heads. common.softmax_mask_rows_f32 (engine#3549) takes exactly two
-// inputs and sends a third to the CPU by design, so it never competes with this one. The arithmetic is
-// ggml-cpu's: max = max(max(w), sink[head]), sum = sum(exp(w - max)) + exp(sink[head] - max).
+// engine#3709: GGML_OP_SOFT_MAX with a mask AND one sink logit per head, which is how Inkling-2-Mini's
+// non-flash attention scores its 24 query heads. The graph's mask is f16 (the earlier matcher took only f32);
+// both mask precisions are handled here, with separate kernels so the f32 path stays unchanged. common.softmax_mask_rows_f32
+// (engine#3549) takes exactly two inputs and sends a third to the CPU by design, so it never competes with this one.
+// The arithmetic is ggml-cpu's: max = max(max(w), sink[head]), sum = sum(exp(w - max)) + exp(sink[head] - max).
 // Note: in Inkling-2-Mini's graph the sink input is a zero fill (src/models/inkling2.cpp, ggml_fill(..., 0.0f)), so
 // there the sink term only ever contributes exp(0 - max); the sink arithmetic is not otherwise load-bearing for Inkling.
 namespace ggml::hrx {
@@ -36,6 +37,8 @@ namespace {
 
 static constexpr KernelCatalogRef kSoftmaxMaskSinkRowsF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_softmax_mask_rows_sink_f32");
+static constexpr KernelCatalogRef kSoftmaxMaskSinkRowsF16MaskF32Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_softmax_mask_rows_sink_f16mask_f32");
 
 // The row count past which one lane per row loses to the CPU (see the measurement in the matcher).
 static constexpr int64_t kSoftmaxMaskSinkDecodeRows = 8;
@@ -54,11 +57,13 @@ bool match_softmax_mask_sink_rows_f32(const DispatchMatchContext & context, Disp
     const Value * sinks  = context.graph.values().find(node->inputs[2]);
     const Value * output = context.graph.values().find(node->output);
     if (input == nullptr || mask == nullptr || sinks == nullptr || output == nullptr ||
-        input->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F32 || sinks->type != GGML_TYPE_F32 ||
-        output->type != GGML_TYPE_F32 || !input->contiguous || !output->contiguous || !sinks->contiguous ||
-        input->ne != output->ne) {
+        input->type != GGML_TYPE_F32 || (mask->type != GGML_TYPE_F32 && mask->type != GGML_TYPE_F16) ||
+        sinks->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 || !input->contiguous ||
+        !output->contiguous || !sinks->contiguous || input->ne != output->ne) {
         return false;
     }
+    const bool   mask_f16          = mask->type == GGML_TYPE_F16;
+    const size_t mask_element_size = mask_f16 ? sizeof(ggml_fp16_t) : sizeof(float);
     const int64_t cols    = input->ne[0];
     const int64_t q_rows  = input->ne[1];
     const int64_t heads   = input->ne[2] * input->ne[3];
@@ -78,18 +83,19 @@ bool match_softmax_mask_sink_rows_f32(const DispatchMatchContext & context, Disp
         sinks->ne[1] * sinks->ne[2] * sinks->ne[3] != 1) {
         return false;
     }
-    if (mask->nb[0] != sizeof(float) || mask->ne[0] < cols || mask->ne[1] < q_rows || mask->ne[2] != 1 ||
-        mask->ne[3] != 1 || mask->nb[1] % sizeof(float) != 0) {
+    if (mask->nb[0] != mask_element_size || mask->ne[0] < cols || mask->ne[1] < q_rows || mask->ne[2] != 1 ||
+        mask->ne[3] != 1 || mask->nb[1] % mask_element_size != 0) {
         return false;
     }
-    const int64_t mask_stride = static_cast<int64_t>(mask->nb[1] / sizeof(float));
+    const int64_t mask_stride = static_cast<int64_t>(mask->nb[1] / mask_element_size);
     const int64_t mask_span   = (q_rows - 1) * mask_stride + cols;
     if (mask_stride < cols || mask_span > (int64_t{ 1 } << 30)) {
         return false;
     }
 
     Dispatch dispatch;
-    dispatch.kernel                         = make_kernel_specialization(kSoftmaxMaskSinkRowsF32Kernel);
+    dispatch.kernel                         = make_kernel_specialization(mask_f16 ? kSoftmaxMaskSinkRowsF16MaskF32Kernel
+                                                                                   : kSoftmaxMaskSinkRowsF32Kernel);
     dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
     dispatch.kernel.compile_parameters.emplace("ggml.softmax_mask_rows_sink_f32.scale",
                                                common_to_config_value(params->scale));
@@ -99,7 +105,8 @@ bool match_softmax_mask_sink_rows_f32(const DispatchMatchContext & context, Disp
     dispatch.kernel.integer_parameters.emplace("mask_stride", mask_stride);
     dispatch.kernel.integer_parameters.emplace("mask_span", mask_span);
     dispatch.bindings.push_back({ input->storage_root, input->storage_offset, input->byte_count });
-    dispatch.bindings.push_back({ mask->storage_root, mask->storage_offset, static_cast<size_t>(mask_span) * sizeof(float) });
+    dispatch.bindings.push_back({ mask->storage_root, mask->storage_offset,
+                                  static_cast<size_t>(mask_span) * mask_element_size });
     dispatch.bindings.push_back({ sinks->id, 0, sinks->byte_count });
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });
     dispatch_match.covered_nodes.push_back(context.root_index);

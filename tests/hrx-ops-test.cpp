@@ -6559,6 +6559,117 @@ static void require_ssm_scan_route(ggml_cgraph * graph, const char * expected) {
     require_kernel_subsequence(sequence, { expected });
 }
 
+// Inkling-2-Mini: F16 CONT over the transposed convolution window (source has a non-unit innermost stride) and
+// sink-softmax with an F16 mask. Both compare bit/close against the CPU backend.
+static void run_cont_f16_cpu_reference_case() {
+    ggml_backend_t cpu = init_cpu_backend();
+    ggml_backend_t hrx = ggml_backend_hrx_init(0);
+    REQUIRE(hrx != nullptr);
+    struct fixture {
+        ggml_context * ctx = nullptr;
+        ggml_cgraph *  graph = nullptr;
+        ggml_tensor *  raw = nullptr;
+        ggml_tensor *  out = nullptr;
+        ggml_backend_buffer_t buffer = nullptr;
+    };
+    const auto build = [&](ggml_backend_t backend) {
+        fixture f{};
+        f.ctx = ggml_init({ 2 * 1024 * 1024, nullptr, true });
+        REQUIRE(f.ctx != nullptr);
+        f.raw = ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, 131, 256, 8, 1);
+        ggml_tensor * window = ggml_view_3d(f.ctx, f.raw, 128, 256, 8, f.raw->nb[1], f.raw->nb[2], 0);
+        f.out = ggml_cont(f.ctx, ggml_transpose(f.ctx, window));
+        REQUIRE(f.out != nullptr);
+        f.graph = ggml_new_graph(f.ctx);
+        ggml_build_forward_expand(f.graph, f.out);
+        f.buffer = ggml_backend_alloc_ctx_tensors(f.ctx, backend);
+        REQUIRE(f.buffer != nullptr);
+        return f;
+    };
+    fixture c = build(cpu);
+    fixture h = build(hrx);
+    require_kernel_subsequence(scheduled_kernel_sequence(h.graph), { "loom_libs:ggml_copy_strided_source_f16" });
+    const size_t raw_count = static_cast<size_t>(ggml_nelements(c.raw));
+    std::vector<ggml_fp16_t> raw(raw_count);
+    for (size_t i = 0; i < raw_count; ++i) {
+        raw[i] = ggml_fp32_to_fp16(0.001f * static_cast<float>((i * 37) % 1001) - 0.5f);
+    }
+    set_tensor_pair_bytes(cpu, c.raw, hrx, h.raw, raw.data(), raw.size() * sizeof(ggml_fp16_t));
+    REQUIRE(ggml_backend_graph_compute(cpu, c.graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx, h.graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu);
+    ggml_backend_synchronize(hrx);
+    const size_t out_bytes = static_cast<size_t>(ggml_nbytes(c.out));
+    REQUIRE(out_bytes == static_cast<size_t>(ggml_nbytes(h.out)));
+    std::vector<uint8_t> expected(out_bytes), actual(out_bytes);
+    ggml_backend_tensor_get(c.out, expected.data(), 0, out_bytes);
+    ggml_backend_tensor_get(h.out, actual.data(), 0, out_bytes);
+    REQUIRE(actual == expected);
+    for (auto * f : { &c, &h }) {
+        ggml_backend_buffer_free(f->buffer);
+        ggml_free(f->ctx);
+    }
+    ggml_backend_free(cpu);
+    ggml_backend_free(hrx);
+}
+
+static void run_softmax_mask_sink_f16_cpu_reference_case(int64_t cols, int64_t q_rows, int64_t heads, float scale) {
+    ggml_backend_t cpu = init_cpu_backend();
+    ggml_backend_t hrx = ggml_backend_hrx_init(0);
+    REQUIRE(hrx != nullptr);
+    struct fixture {
+        ggml_context * ctx = nullptr;
+        ggml_cgraph *  graph = nullptr;
+        ggml_tensor *  input = nullptr;
+        ggml_tensor *  mask = nullptr;
+        ggml_tensor *  sinks = nullptr;
+        ggml_tensor *  out = nullptr;
+        ggml_backend_buffer_t buffer = nullptr;
+    };
+    const auto build = [&](ggml_backend_t backend) {
+        fixture f{};
+        f.ctx = ggml_init({ 2 * 1024 * 1024, nullptr, true });
+        REQUIRE(f.ctx != nullptr);
+        f.input = ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, cols, q_rows, heads, 1);
+        f.mask  = ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, cols, q_rows, 1, 1);
+        f.sinks = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, heads);
+        f.out   = ggml_soft_max_ext(f.ctx, f.input, f.mask, scale, 0.0f);
+        ggml_soft_max_add_sinks(f.out, f.sinks);
+        f.graph = ggml_new_graph(f.ctx);
+        ggml_build_forward_expand(f.graph, f.out);
+        f.buffer = ggml_backend_alloc_ctx_tensors(f.ctx, backend);
+        REQUIRE(f.buffer != nullptr);
+        return f;
+    };
+    fixture c = build(cpu);
+    fixture h = build(hrx);
+    require_kernel_subsequence(scheduled_kernel_sequence(h.graph),
+                               { "loom_libs:ggml_softmax_mask_rows_sink_f16mask_f32" });
+    const size_t in_count = static_cast<size_t>(ggml_nelements(c.input));
+    const size_t mask_count = static_cast<size_t>(ggml_nelements(c.mask));
+    const std::vector<float> input = make_pattern_f32(in_count, 83, 0.02f);
+    set_tensor_pair_bytes(cpu, c.input, hrx, h.input, input.data(), input.size() * sizeof(float));
+    std::vector<ggml_fp16_t> mask(mask_count);
+    for (size_t i = 0; i < mask_count; ++i) {
+        const float v = (i % 17 == 0) ? -1.0f : 0.01f * static_cast<float>((i % 13) - 6);
+        mask[i] = ggml_fp32_to_fp16(v);
+    }
+    set_tensor_pair_bytes(cpu, c.mask, hrx, h.mask, mask.data(), mask.size() * sizeof(ggml_fp16_t));
+    const std::vector<float> sinks = make_pattern_f32(static_cast<size_t>(heads), 89, 0.1f);
+    set_tensor_pair_bytes(cpu, c.sinks, hrx, h.sinks, sinks.data(), sinks.size() * sizeof(float));
+    REQUIRE(ggml_backend_graph_compute(cpu, c.graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx, h.graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu);
+    ggml_backend_synchronize(hrx);
+    require_close(get_f32_tensor(hrx, h.out), get_f32_tensor(cpu, c.out), 1.0e-5f, 1.0e-4f);
+    for (auto * f : { &c, &h }) {
+        ggml_backend_buffer_free(f->buffer);
+        ggml_free(f->ctx);
+    }
+    ggml_backend_free(cpu);
+    ggml_backend_free(hrx);
+}
+
 static void run_cast_f32_i32_cpu_reference_case() {
     ggml_backend_t cpu = init_cpu_backend();
     ggml_backend_t hrx = ggml_backend_hrx_init(0);
@@ -10985,6 +11096,13 @@ static void register_basic_ops_cases(Suite & suite) {
         run_ssm_scan_cpu_reference_case(32, 4, 2, 1, 4, 1, 1, 2, true, true, expected_ssm_scan_route(1, true));
     });
     suite.device_case("dynamic_generic_ops.cpu_reference", [] { run_dynamic_generic_ops_cpu_reference_case(); });
+    suite.device_case("cont_f16.transposed_view.cpu_reference", [] { run_cont_f16_cpu_reference_case(); });
+    suite.device_case("softmax_mask_sink_f16.inkling_shape.cpu_reference", [] {
+        run_softmax_mask_sink_f16_cpu_reference_case(256, 1, 24, 0.0883883f);
+    });
+    suite.device_case("softmax_mask_sink_f16.rows4.cpu_reference", [] {
+        run_softmax_mask_sink_f16_cpu_reference_case(128, 4, 8, 0.1f);
+    });
     // the model's own gate chain (softplus(alpha + dt) * A, sigmoid(beta), L2-normalised q/k): a direct GATED_DELTA_NET
     // with plain gate/beta inputs reaches no HRX matcher, so it has no form to test here
     suite.device_case("gdn_decode.state_in_place", [] { run_gdn_decode_state_in_place_case(true); });
