@@ -2226,6 +2226,11 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
     if (op->op == GGML_OP_GATED_DELTA_NET && op->src[6] != nullptr) {
         return false;
     }
+    // FLASH_ATTN_EXT with an attention bias (src[6], indexed by src[7]: ggml_flash_attn_ext_set_bias, v1.1.1) has no
+    // HRX dispatch either: every matcher reads q, k, v and the mask and would drop the bias.
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && (op->src[6] != nullptr || op->src[7] != nullptr)) {
+        return false;
+    }
     // GET_ROWS: one predicate, two callers (engine#2704). #408 settled WHICH requirement to state -- source contiguity,
     // derived from each matcher's predicate rather than from the file -- and why the clause must not be extended to the
     // ids or the output as a conjunction: match_get_rows_scalar_3d_f32 admits strided ids on purpose (route_stride is
