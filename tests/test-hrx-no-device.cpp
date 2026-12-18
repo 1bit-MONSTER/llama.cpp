@@ -41,6 +41,23 @@
 #include <unistd.h>
 #endif
 
+// setenv/unsetenv are POSIX; the Windows CRT spells them _putenv_s (an empty value removes the variable).
+static void set_env(const char * name, const char * value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+static void unset_env(const char * name) {
+#if defined(_WIN32)
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
 static int failures = 0;
 
 static void check(const char * what, bool ok) {
@@ -85,7 +102,7 @@ static std::vector<std::string> gpu_fds() {
 
 int main() {
     // 1. which command lines are "no GPU"
-    unsetenv("LLAMA_ARG_DEVICE");
+    unset_env("LLAMA_ARG_DEVICE");
     check("`--device none` is no GPU", no_gpu({ "--device", "none", "-m", "x.gguf" }));
     check("`-dev none` is no GPU", no_gpu({ "-dev", "none" }));
     check("`--device=none` is no GPU", no_gpu({ "--device=none" }));
@@ -103,13 +120,13 @@ int main() {
           !no_gpu({ "-dev", "none", "-ot", "blk.*=HRX0" }));
     check("--device none with --list-devices is NOT no GPU (it wants to see them)",
           !no_gpu({ "-dev", "none", "--list-devices" }));
-    setenv("LLAMA_ARG_DEVICE", "none", 1);
+    set_env("LLAMA_ARG_DEVICE", "none");
     check("LLAMA_ARG_DEVICE=none with no --device IS no GPU", no_gpu({ "-m", "x.gguf" }));
     check("an explicit --device beats LLAMA_ARG_DEVICE=none", !no_gpu({ "--device", "HRX0" }));
-    unsetenv("LLAMA_ARG_DEVICE");
+    unset_env("LLAMA_ARG_DEVICE");
 
     // 2. this process: parse `--device none`, then build the registry; nothing may open the GPU driver
-    unsetenv("GGML_HRX_DISABLE");
+    unset_env("GGML_HRX_DISABLE");
     common_params params;
     std::vector<const char *> argv = { "test", "--device", "none", "-m", "unused.gguf" };   // parse only records -m
     const bool parsed = common_params_parse((int) argv.size(), const_cast<char **>(argv.data()), params,
