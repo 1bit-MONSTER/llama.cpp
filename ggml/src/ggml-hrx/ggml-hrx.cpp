@@ -1,6 +1,7 @@
 #include "dispatch_registration/common/dispatch-get-rows-support.h"
 #include "dispatch_registration/dispatch-registry.h"
 #include "dispatch_registration/llm/ssm-scan-support.h"
+#include "ssm-scan-state-copy-claim.h"
 #include "dispatch_registration/common/dispatch-small-rows.h"
 #include "dispatch_registration/common/moe-placement-guard.h"
 #include "ggml-hrx.h"
@@ -1887,7 +1888,14 @@ static bool supported_unary_f32_tensor(const ggml_tensor * op) {
 // 4-slot unified-KV route). Like the conv slot cast, the dispatch matcher requires the source view's
 // SSM_SCAN producer chain, which the standalone one-node oracle cannot see; claim it from the ggml
 // tensor chain here (and decline when either registration is disabled).
-static bool ssm_scan_state_copy_supported(const ggml_tensor * op) {
+}  // namespace
+
+namespace ggml::hrx {
+
+bool ssm_scan_state_copy_claim_supported(const ggml_tensor * op, bool scan_on_hrx) {
+    if (!scan_on_hrx) {
+        return false;
+    }
     if (ggml::hrx::dispatch_name_disabled("common.copy_strided_dest_f32") ||
         ggml::hrx::dispatch_name_disabled("llm.ssm_scan.f32")) {
         return false;
@@ -1980,6 +1988,10 @@ static bool ssm_scan_state_copy_supported(const ggml_tensor * op) {
     }
     return true;
 }
+
+}  // namespace ggml::hrx
+
+namespace {
 
 static bool conv_slot_order_cast_supported(const ggml_tensor * op) {
     // A supports_op claim for a node that one registration executes must decline when that registration is
@@ -2149,6 +2161,14 @@ static bool supported_full_max_pool_1d_f32_tensor(const ggml_tensor * op) {
     return f32_values && contiguous_values && full_row && matching_rows && max_pool && exact_window && bounded;
 }
 
+static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op);
+
+static bool ssm_scan_state_copy_supported(ggml_backend_dev_t device, const ggml_tensor * op) {
+    const ggml_tensor * scan = (op != nullptr && op->src[0] != nullptr) ? op->src[0]->view_src : nullptr;
+    const bool scan_on_hrx = scan != nullptr && scan->op == GGML_OP_SSM_SCAN && device_supports_op(device, scan);
+    return ggml::hrx::ssm_scan_state_copy_claim_supported(op, scan_on_hrx);
+}
+
 // HOW A NODE EARNS ITS PLACEMENT, and there are THREE mechanisms in this function with no marker between them
 // (engine#2639, which is engine#2146 arriving through a shape rather than a name):
 //
@@ -2178,7 +2198,7 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
     if (op->op == GGML_OP_CPY && conv_slot_order_cast_supported(op)) {
         return true;
     }
-    if (op->op == GGML_OP_CPY && ssm_scan_state_copy_supported(op)) {
+    if (op->op == GGML_OP_CPY && ssm_scan_state_copy_supported(device, op)) {
         return true;
     }
     if (op->op == GGML_OP_SSM_SCAN && !ssm_scan_tensor_supported(op)) {
