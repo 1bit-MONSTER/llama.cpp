@@ -39,6 +39,10 @@ static constexpr KernelCatalogRef kMulMatF32F32NarrowSplitK4Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_f32_f32_narrow_split_k4");
 static constexpr KernelCatalogRef kMulMatF32F32DecodeWave64Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_f32_f32_decode_wave64");
+// F16-weight single-token decode matmul (ops/mul_mat_f16_decode.loom): plain f16 row reads, same f32 dot. Takes the
+// F16 weights (DSV4-Flash's 296 small dense matmuls per decode step) ahead of the format-generic decode kernel.
+static constexpr KernelCatalogRef kMulMatF16F32DecodeWave64Kernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_f16_f32_decode_wave64");
 // Decode matvec over batch planes in one dispatch: token_count is the plane count, workgroup.id<y> is the plane, and the
 // weight carries one contiguous matrix per plane (ops/mul_mat_f32_f32_decode.loom).
 static constexpr KernelCatalogRef kMulMatF32F32DecodePlanesWave64Kernel =
@@ -1976,6 +1980,50 @@ static bool match_mul_mat_unary_dispatch(const DispatchMatchContext & context, D
     return build_mul_mat_dispatch(context, match, dispatch_match);
 }
 
+
+// F16-weight single-token decode matmul: out[row] = sum_k weight[row, k] * input[k], weight F16 (ne0 = input_size,
+// ne1 = output_size), input F32 [input_size], output F32 [output_size]. One dispatch per MUL_MAT; the kernel is
+// registered above the format-generic decode kernel (priority 65 > 60) and below the hadamard matcher (400).
+static bool match_f16_decode_mul_mat_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
+        return false;
+    }
+    const MulMatParams * params = op_params_as<MulMatParams>(node->params);
+    if (params != nullptr && params->hint != 0) {
+        return false;   // GGML_HINT_SRC0_IS_HADAMARD and other hints keep their own matchers
+    }
+    const Value * weight = common_graph_value(context.graph, node->inputs[0]);
+    const Value * input  = common_graph_value(context.graph, node->inputs[1]);
+    const Value * output = common_graph_value(context.graph, node->output);
+    if (weight == nullptr || input == nullptr || output == nullptr || !weight->contiguous || !input->contiguous ||
+        !output->contiguous || weight->type != GGML_TYPE_F16 || input->type != GGML_TYPE_F32 ||
+        output->type != GGML_TYPE_F32 || output->alias_source.value >= 0) {
+        return false;
+    }
+    const int64_t input_size  = weight->ne[0];
+    const int64_t output_size = weight->ne[1];
+    const int64_t token_count = input->ne[1];
+    if (weight->ne[2] != 1 || weight->ne[3] != 1 || input->ne[0] != input_size || input->ne[2] != 1 ||
+        input->ne[3] != 1 || output->ne[0] != output_size || output->ne[1] != token_count || output->ne[2] != 1 ||
+        output->ne[3] != 1 || token_count != 1 || input_size < 8 || input_size > 32768 || input_size % 8 != 0 ||
+        output_size < 1 || output_size > 65536) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kMulMatF16F32DecodeWave64Kernel);
+    dispatch.kernel.integer_parameters.emplace("input_size", input_size);
+    dispatch.kernel.integer_parameters.emplace("output_size", output_size);
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f16_decode.input_size", std::to_string(input_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f16_decode.output_size", std::to_string(output_size));
+    dispatch.bindings.push_back({ input->id, 0, input->byte_count });
+    dispatch.bindings.push_back({ weight->id, 0, weight->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 static bool match_decode_mul_mat_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     CommonMulMatMatch match =
         common_match_mul_mat_any_format(context.graph, context.root_node, kMulMatF32F32DecodeWave64Kernel, true, true);
@@ -2261,6 +2309,14 @@ registry.add({
         70,
         DispatchSource::Common,
         match_decode_mul_mat_add_dispatch,
+    });
+    registry.add({
+        "common.mul_mat.f16_f32_decode",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        65,
+        DispatchSource::Common,
+        match_f16_decode_mul_mat_dispatch,
     });
     registry.add({
         "common.mul_mat.f32_f32_decode",

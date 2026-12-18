@@ -1,0 +1,110 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// F16-weight single-token decode matmul: out[row] = sum_k weight[row, k] * input[k].
+// weight is F16 with ne0 = input_size, ne1 = output_size; input is F32 [input_size]; output F32 [output_size].
+//
+// One 64-workitem workgroup per output row. Lane i reads 8 contiguous F16 values of the row (16 B; the 64 lanes
+// cover 512 values = 1024 B per iteration, coalesced) and the matching 8 F32 activation values, dots them with an
+// fma chain, and the wave reduce sums the row.
+//
+// Why: a DSV4-Flash decode step has 296 F16-weight matmuls (64 KB - 16.8 MB each, latency-bound). In the
+// format-generic decode kernel (ops/mul_mat_f32_f32_decode.loom) they walk 256-value quant blocks with per-lane
+// block/group index math and a per-format dequant switch; this is the same f32 dot without that machinery.
+
+amdgpu.target<gfx11-generic> @ggml_mul_mat_f16_decode_gfx11_wave64 {subgroup_size = 64}
+
+config.decl @ggml.mul_mat_f16_decode.input_size : %value: index where [range(%value, 8, 32768), multiple_of(%value, 8)]
+config.decl @ggml.mul_mat_f16_decode.output_size : %value: index where [range(%value, 1, 65536)]
+
+func.def inline @ggml_mul_mat_f16_decode_dot8_f32(%lhs: vector<8xf32>, %rhs: vector<8xf32>) -> (f32) {
+  %c0 = scalar.constant 0.0 : f32
+  %lhs0 = vector.extract %lhs[0] : vector<8xf32> -> f32
+  %lhs1 = vector.extract %lhs[1] : vector<8xf32> -> f32
+  %lhs2 = vector.extract %lhs[2] : vector<8xf32> -> f32
+  %lhs3 = vector.extract %lhs[3] : vector<8xf32> -> f32
+  %lhs4 = vector.extract %lhs[4] : vector<8xf32> -> f32
+  %lhs5 = vector.extract %lhs[5] : vector<8xf32> -> f32
+  %lhs6 = vector.extract %lhs[6] : vector<8xf32> -> f32
+  %lhs7 = vector.extract %lhs[7] : vector<8xf32> -> f32
+  %rhs0 = vector.extract %rhs[0] : vector<8xf32> -> f32
+  %rhs1 = vector.extract %rhs[1] : vector<8xf32> -> f32
+  %rhs2 = vector.extract %rhs[2] : vector<8xf32> -> f32
+  %rhs3 = vector.extract %rhs[3] : vector<8xf32> -> f32
+  %rhs4 = vector.extract %rhs[4] : vector<8xf32> -> f32
+  %rhs5 = vector.extract %rhs[5] : vector<8xf32> -> f32
+  %rhs6 = vector.extract %rhs[6] : vector<8xf32> -> f32
+  %rhs7 = vector.extract %rhs[7] : vector<8xf32> -> f32
+  %sum0 = scalar.fmaf %lhs0, %rhs0, %c0 : f32
+  %sum1 = scalar.fmaf %lhs1, %rhs1, %sum0 : f32
+  %sum2 = scalar.fmaf %lhs2, %rhs2, %sum1 : f32
+  %sum3 = scalar.fmaf %lhs3, %rhs3, %sum2 : f32
+  %sum4 = scalar.fmaf %lhs4, %rhs4, %sum3 : f32
+  %sum5 = scalar.fmaf %lhs5, %rhs5, %sum4 : f32
+  %sum6 = scalar.fmaf %lhs6, %rhs6, %sum5 : f32
+  %sum7 = scalar.fmaf %lhs7, %rhs7, %sum6 : f32
+  func.return %sum7 : f32
+}
+
+kernel.def target(@ggml_mul_mat_f16_decode_gfx11_wave64) export("ggml_mul_mat_f16_f32_decode_wave64") @ggml_mul_mat_f16_f32_decode_wave64(%input_size: index, %output_size: index) {
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %rows = index.assume %output_size [range(%output_size, 1, 65536)] : index
+  kernel.launch.config workgroups(%rows, %c1, %c1) workgroup_size(%c64, %c1, %c1) : index
+} launch(%input_size: index, %output_size: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c511 = index.constant 511 : index
+  %c512 = index.constant 512 : index
+  %c0_offset = index.constant 0 : offset
+  %c0_f32 = scalar.constant 0.0 : f32
+  %rows = index.assume %output_size [range(%output_size, 1, 65536)] : index
+  %kdim = index.assume %input_size [range(%input_size, 8, 32768), multiple_of(%input_size, 8)] : index
+  %row = kernel.workgroup.id<x> : index
+  %lane0 = kernel.workitem.id<x> : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 63)] : index
+  %input_noalias, %weight_noalias, %output_noalias = buffer.assume.noalias %input, %weight, %output : buffer, buffer, buffer
+  %input_view = buffer.view %input_noalias[%c0_offset] : buffer -> view<[%kdim]xf32>
+  %weight_view = buffer.view %weight_noalias[%c0_offset] : buffer -> view<[%rows]x[%kdim]xf16>
+  %output_view = buffer.view %output_noalias[%c0_offset] : buffer -> view<[%rows]xf32>
+  %lane_k = index.mul %lane, %c8 : index
+  %padded_k = index.add %kdim, %c511 : index
+  %iters = index.div %padded_k, %c512 : index
+  %acc = scf.for %i = [%c0 to %iters step %c1](%sum = %c0_f32 : f32) -> (f32) {
+    %base = index.mul %i, %c512 : index
+    %k = index.add %base, %lane_k : index
+    %k_ok = index.cmp ult, %k, %kdim : index
+    %next = scf.if %k_ok -> (f32) {
+      %w16 = vector.load %weight_view[%row, %k] : view<[%rows]x[%kdim]xf16> -> vector<8xf16>
+      %w32 = vector.extf %w16 : vector<8xf16> to vector<8xf32>
+      %x = vector.load %input_view[%k] : view<[%kdim]xf32> -> vector<8xf32>
+      %d = func.call @ggml_mul_mat_f16_decode_dot8_f32(%x, %w32) : (vector<8xf32>, vector<8xf32>) -> (f32)
+      %s = scalar.addf<reassoc|nnan|ninf|nsz> %sum, %d : f32
+      scf.yield %s : f32
+    } else {
+      scf.yield %sum : f32
+    }
+    scf.yield %next : f32
+  }
+  %total = kernel.workgroup.reduce<addf> %acc : f32
+  %is_lane_zero = index.cmp eq, %lane, %c0 : index
+  %row_ok = index.cmp ult, %row, %rows : index
+  %publish = scalar.andi %is_lane_zero, %row_ok : i1
+  scf.if %publish {
+    view.store %total, %output_view[%row] : f32, view<[%rows]xf32>
+  }
+  kernel.return
+}

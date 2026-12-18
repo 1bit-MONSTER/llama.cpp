@@ -651,6 +651,9 @@
    "path": "ops/mul_mat_dual_q4_f32_decode.loom"
   },
   {
+   "path": "ops/mul_mat_f16_decode.loom"
+  },
+  {
    "path": "ops/mul_mat_f32_f32_decode.loom"
   },
   {
@@ -15982,6 +15985,51 @@
    "compile_dependencies": [
     "motifs/elementwise/binary_apply.loom"
    ]
+  },
+  {
+   "name": "ggml_mul_mat_f16_f32_decode_wave64",
+   "family": "loom_libs",
+   "symbol": "ggml_mul_mat_f16_f32_decode_wave64",
+   "source": "ops/mul_mat_f16_decode.loom",
+   "workload_parameters": [
+    {
+     "name": "input_size",
+     "type": "index"
+    },
+    {
+     "name": "output_size",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "input_size",
+     "type": "index"
+    },
+    {
+     "name": "output_size",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "input",
+    "weight",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/mul_mat_f16_decode.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
   }
  ],
  "link_modules": [
