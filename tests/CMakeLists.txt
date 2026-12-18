@@ -481,17 +481,23 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 endif()
 
-# Test context state handling across all architectures, using the generated dummy models
-llama_test(
-    test-llama-context
-    LABEL "main behavior backend"
-    ARGS --models "${MODEL_DIR}"
-)
-# abort on graph reallocations that the initial reserve should have covered
-set_tests_properties(test-llama-context PROPERTIES
-    FIXTURES_REQUIRED generate-models
-    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
-)
+# Test context state handling across all architectures, using the generated dummy models. The dummy models come
+# from test-generate-models (test-llama-archs), which is built only in the NOT WIN32 OR NOT BUILD_SHARED_LIBS block
+# above, and MODEL_DIR is set there too: on Windows shared builds this row registered with an empty --models
+# argument ("--models requires a directory argument"). The downloaded-model row test-llama-context-model still runs
+# on every platform.
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    llama_test(
+        test-llama-context
+        LABEL "main behavior backend"
+        ARGS --models "${MODEL_DIR}"
+    )
+    # abort on graph reallocations that the initial reserve should have covered
+    set_tests_properties(test-llama-context PROPERTIES
+        FIXTURES_REQUIRED generate-models
+        ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
+    )
+endif()
 
 llama_build(test-fusion.cpp)
 
