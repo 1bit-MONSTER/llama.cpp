@@ -677,7 +677,13 @@ kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_attention_stri
     %acc_new = scalar.fmaf %p, %vv, %acc_scaled : f32
     scf.yield %m_new, %l_new, %acc_new : f32, f32, f32
   }
-  %result = scalar.divf %acc_final, %l_final : f32
+  %l_zero = scalar.cmpf oeq, %l_final, %f0 : f32
+  %result = scf.if %l_zero -> (f32) {
+    scf.yield %f0 : f32
+  } else {
+    %normalized = scalar.divf %acc_final, %l_final : f32
+    scf.yield %normalized : f32
+  }
   %oh = index.mul %h, %dv : index
   %oq0 = index.mul %qi, %nh : index
   %oq = index.mul %oq0, %dv : index
@@ -1087,7 +1093,13 @@ kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_attention_rows
       %next = scalar.fmaf %p, %vv, %acc : f32
       scf.yield %next : f32
     }
-    %result = scalar.divf %acc_v, %row_sum : f32
+    %row_sum_zero = scalar.cmpf oeq, %row_sum, %f0 : f32
+    %result = scf.if %row_sum_zero -> (f32) {
+      scf.yield %f0 : f32
+    } else {
+      %normalized = scalar.divf %acc_v, %row_sum : f32
+      scf.yield %normalized : f32
+    }
     %oi0 = index.add %o_base, %c : index
     %oi = index.assume %oi0 [range(%oi0, 0, 268435455)] : index
     view.store %result, %o_view[%oi] : f32, view<[%out_count]xf32>
@@ -1213,9 +1225,12 @@ kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_attention_rows
     %old_shift = scalar.subf %run_max, %new_max : f32
     %old_rescale = scalar.expf<afn> %old_shift : f32
     %lane_sum = scf.for %slot = [%lane to %c2048 step %c64](%acc = %f0 : f32) -> (f32) {
+      %j0 = index.add %block_start, %slot : index
+      %in_range = index.cmp ult, %j0, %nkv : index
       %score = view.load %s_row[%slot] : view<2048xf32> -> f32
       %shifted = scalar.subf %score, %new_max : f32
-      %p = scalar.expf<afn> %shifted : f32
+      %p0 = scalar.expf<afn> %shifted : f32
+      %p = scf.select %in_range, %p0, %f0 : f32
       view.store %p, %s_row[%slot] : f32, view<2048xf32>
       %next = scalar.addf %acc, %p : f32
       scf.yield %next : f32
@@ -1249,7 +1264,13 @@ kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_attention_rows
   }
   %u3 = scf.for %c = [%lane to %dv step %c64](%carry3 = %f0 : f32) -> (f32) {
     %acc_o = view.load %o_row[%c] : view<256xf32> -> f32
-    %result = scalar.divf %acc_o, %final_sum : f32
+    %final_sum_zero = scalar.cmpf oeq, %final_sum, %f0 : f32
+    %result = scf.if %final_sum_zero -> (f32) {
+      scf.yield %f0 : f32
+    } else {
+      %normalized = scalar.divf %acc_o, %final_sum : f32
+      scf.yield %normalized : f32
+    }
     %oi0 = index.add %o_base, %c : index
     %oi = index.assume %oi0 [range(%oi0, 0, 268435455)] : index
     view.store %result, %o_view[%oi] : f32, view<[%out_count]xf32>
