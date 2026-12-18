@@ -489,15 +489,19 @@ static bool match_dsv4_hc_post(const DispatchMatchContext & context, DispatchMat
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[1];
     const int64_t n_hc     = residual->ne[1];
-    if (n_embd < 1 || n_hc < 1 || n_hc > 16 || n_tokens < 1 || residual->ne[0] != n_embd ||
-        residual->ne[2] != n_tokens || post->ne[0] != n_hc || post->ne[1] != n_tokens || comb->ne[0] != n_hc ||
-        comb->ne[1] != n_hc || comb->ne[2] != n_tokens || output->ne[0] != n_embd || output->ne[1] != n_hc ||
-        output->ne[2] != n_tokens) {
+    // Caps mirrored from the kernel's config.decl ranges (n_embd 1..131071, n_hc 1..15, n_tokens 1..65535).
+    if (n_embd < 1 || n_embd > 131071 || n_hc < 1 || n_hc > 15 || n_tokens < 1 || n_tokens > 65535 ||
+        residual->ne[0] != n_embd || residual->ne[2] != n_tokens || residual->ne[3] != 1 ||
+        post->ne[0] != n_hc || post->ne[1] != n_tokens || comb->ne[0] != n_hc ||
+        comb->ne[1] != n_hc || comb->ne[2] != n_tokens || comb->ne[3] != 1 ||
+        output->ne[0] != n_embd || output->ne[1] != n_hc || output->ne[2] != n_tokens || output->ne[3] != 1) {
         return false;
     }
     const int64_t count = output->element_count;
-    if (count < 1 || count > 536870911 || x->element_count != n_embd * n_tokens ||
-        post->element_count != n_hc * n_tokens || comb->element_count != n_hc * n_hc * n_tokens) {
+    // The kernel assumes comb_count = n_hc*n_hc*n_tokens < 2^31 (range(1, 2147483647)).
+    if (count < 1 || count > 536870911 || count != n_embd * n_hc * n_tokens ||
+        x->element_count != n_embd * n_tokens || post->element_count != n_hc * n_tokens ||
+        comb->element_count != n_hc * n_hc * n_tokens || n_hc * n_hc * n_tokens > 2147483646) {
         return false;
     }
     Dispatch dispatch;
@@ -537,15 +541,20 @@ static bool match_dsv4_hc_pre(const DispatchMatchContext & context, DispatchMatc
     const int64_t n_hc     = x->ne[1];
     const int64_t n_tokens = x->ne[2];
     const bool gated = params->gated != 0;
-    if (n_embd < 1 || n_hc < 1 || n_hc > 16 || n_tokens < 1 || output->ne[0] != n_embd || output->ne[1] != n_tokens) {
+    // Caps mirrored from the kernel's config.decl ranges (n_embd 1..131071, n_hc 1..15, n_tokens 1..65535).
+    if (n_embd < 1 || n_embd > 131071 || n_hc < 1 || n_hc > 15 || n_tokens < 1 || n_tokens > 65535 ||
+        x->ne[3] != 1 || output->ne[0] != n_embd || output->ne[1] != n_tokens || output->ne[2] != 1 ||
+        output->ne[3] != 1) {
         return false;
     }
-    if (gated ? (weights->ne[0] != n_embd || weights->ne[1] != n_hc || weights->ne[2] != n_tokens)
-              : (weights->ne[0] != n_hc || weights->ne[1] != n_tokens || weights->ne[2] != 1)) {
+    if (gated ? (weights->ne[0] != n_embd || weights->ne[1] != n_hc || weights->ne[2] != n_tokens || weights->ne[3] != 1)
+              : (weights->ne[0] != n_hc || weights->ne[1] != n_tokens || weights->ne[2] != 1 || weights->ne[3] != 1)) {
         return false;
     }
     const int64_t count = output->element_count;
-    if (count < 1 || count > 536870911 || count != n_embd * n_tokens) {
+    // The kernel assumes x_count (and gated w_count) = n_embd*n_hc*n_tokens < 2^31 (range(1, 2147483647)).
+    if (count < 1 || count > 536870911 || count != n_embd * n_tokens || x->element_count != n_embd * n_hc * n_tokens ||
+        n_embd * n_hc * n_tokens > 2147483646) {
         return false;
     }
     Dispatch dispatch;
@@ -588,9 +597,10 @@ static bool match_dsv4_hc_comb(const DispatchMatchContext & context, DispatchMat
         return false;
     }
     const int64_t n_tokens = mixes->ne[1];
-    if (mixes->ne[0] != 24 || n_tokens < 1 || n_tokens > 65535 || scale->ne[0] < 3 || scale->ne[1] != 1 ||
-        scale->ne[2] != 1 || scale->ne[3] != 1 || base->ne[0] != 24 || base->ne[1] != 1 || base->ne[2] != 1 ||
-        base->ne[3] != 1 || output->ne[0] != 4 || output->ne[1] != 4 || output->ne[2] != n_tokens) {
+    if (mixes->ne[0] != 24 || n_tokens < 1 || n_tokens > 65535 || mixes->ne[2] != 1 || mixes->ne[3] != 1 ||
+        scale->ne[0] < 3 || scale->ne[1] != 1 || scale->ne[2] != 1 || scale->ne[3] != 1 || base->ne[0] != 24 ||
+        base->ne[1] != 1 || base->ne[2] != 1 || base->ne[3] != 1 || output->ne[0] != 4 || output->ne[1] != 4 ||
+        output->ne[2] != n_tokens || output->ne[3] != 1 || output->element_count != 16 * n_tokens) {
         return false;
     }
     Dispatch dispatch;
