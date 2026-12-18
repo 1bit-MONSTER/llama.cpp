@@ -100,3 +100,27 @@ Either way, **an HRX-enabled build that finds no HRX device fails those rows rat
 Do not "fix" a red row back to `return 77`: on ctest 4.2.3 an exit code of the row's `SKIP_RETURN_CODE` wins over `FAIL_REGULAR_EXPRESSION` and the row is reported `***Skipped` with `100% tests passed` (measured; four shapes in engine#2526's discussion, llama.cpp#400). `77` is correct only for what a runner legitimately cannot judge, such as a row that needs `LLAMACPP_TEST_MODELFILE` and has none.
 
 That precedence is ctest's rule, not this repo's, so it is the side to re-check first if the behaviour ever changes: a `cmake_minimum_required` bump or a ctest upgrade could flip the order, and the failure mode would be silence again -- a green row over a skipped test. The `test-hrx-*` family does not depend on the order (it fails on the exit code alone); the `hrx-*-test` family does.
+
+## Review rows for a PR that adds or widens a route (engine#4641)
+
+A PR that makes HRX take a node it declined before (a new matcher, a wider claim, a new format or shape on an
+existing registration) changes every graph that contains such a node, on every model, not only the model it was
+written for. "It only adds routes, so no placed graph can move" is not an argument: outside strict mode a declined
+node runs on the CPU inside the same graph, so that graph was placed and correct before, and the new route replaces a
+known-good CPU node in it. Fork #706 took Inkling-2-Mini's F16 `CONT` and thereby also the selection-mask `CONT` of
+glm5-next, qwen4exp and minimax-m3, whose source a `SET_ROWS` writes in place: three architectures went from 1e-7 to
+NaN / NMSE ~1 while the identity rows on shipped models, and every op row, stayed green.
+
+Such a PR carries, besides its op rows and device rows:
+
+1. `test-llama-archs` on the device at the parent and at the head, whole (every architecture), on a FIXED seed list:
+   `-s 2388717600` (the seed of the CI run that caught #706), `-s 2449043917` and `-s 1`. The test draws a new seed on
+   each run when none is given, and the #706 failures of two architectures did not show on the second seed in an
+   add-on build: one seed, or one build flavour, is not a row.
+2. Both build flavours the engine ships and tests: with the HIP add-on, and without it (a build without the add-on:
+   masking `hip.` at run time leaves the add-on's claims in place and is a different configuration).
+3. The dispatch counts (`GGML_HRX_REPORT=1`) of parent and head for one architecture per changed registration, so the
+   review can see which nodes moved: a count that rises on an architecture the PR does not name is the thing to explain.
+
+The rows go on the PR; a red architecture at the head that is green at the parent blocks the merge, and the test row
+is not re-baselined to get a pin through.

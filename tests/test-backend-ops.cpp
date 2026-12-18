@@ -3104,6 +3104,31 @@ struct test_set_rows : public test_case {
     }
 };
 
+// engine#4641: ggml_cont of a strided view of a SET_ROWS result, F16 (the indexer selection mask of glm5-next /
+// qwen4exp: scatter zeros into a -inf mask of n_kv + n_sel cells, keep the first n_kv). A backend that copies from
+// the destination's storage must see what the scatter wrote. HRX declines the F16 form (the cases then report
+// "not supported" there) and runs the F32 one; the regression itself needed the model graph and is held by
+// test-llama-archs (glm5-next, qwen4exp, minimax-m3), these cases keep the shape in the op gate for the day the F16
+// route takes such a source again.
+struct test_set_rows_view_cont : public test_set_rows {
+    const int64_t keep;
+
+    test_set_rows_view_cont(ggml_type type, std::array<int64_t, 4> ne, int r, int64_t keep)
+        : test_set_rows(type, type, GGML_TYPE_I64, ne, {1, 1}, r), keep(keep) {}
+
+    std::string vars() override {
+        return test_set_rows::vars() + ",view_cont_keep=" + std::to_string(keep);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * scattered = test_set_rows::build_graph(ctx);
+        ggml_tensor * kept = ggml_view_2d(ctx, scattered, keep, scattered->ne[2], scattered->nb[2], 0);
+        ggml_tensor * out  = ggml_cont(ctx, kept);
+        ggml_set_name(out, "out_cont");
+        return out;
+    }
+};
+
 // GGML_OP_ROPE + GGML_OP_VIEW + GGML_OP_SET_ROWS
 struct test_rope_set_rows : public test_case {
     const ggml_type type;
@@ -13577,6 +13602,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // engine#4641: CONT of a view of an in-place SET_ROWS result, F16 and F32
+    test_cases.emplace_back(new test_set_rows_view_cont(GGML_TYPE_F16, {1, 515, 8, 1}, 64, 256));
+    test_cases.emplace_back(new test_set_rows_view_cont(GGML_TYPE_F16, {1, 96, 3, 1}, 17, 64));
+    test_cases.emplace_back(new test_set_rows_view_cont(GGML_TYPE_F32, {1, 515, 8, 1}, 64, 256));
+
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows_conv_store());
