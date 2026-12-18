@@ -19,6 +19,20 @@
 // the instance alive (release()) so a detached thread never touches a destroyed object. Without that, a broken
 // stop path ends the process in std::terminate with no rows printed at all.
 
+#if defined(_WIN32)
+#    define WIN32_LEAN_AND_MEAN
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <winsock2.h>
+#    include <ws2tcpip.h>
+#else
+#    include <arpa/inet.h>
+#    include <netinet/in.h>
+#    include <sys/socket.h>
+#    include <unistd.h>
+#endif
+
 #include "server-handle.h"
 
 #include "server-stream.h"
@@ -27,11 +41,6 @@
 
 #include "common.h"
 #include "llama.h"
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -43,6 +52,16 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+using test_socket_t = SOCKET;
+static constexpr test_socket_t kInvalidSocket = INVALID_SOCKET;
+static void close_test_socket(test_socket_t fd) { ::closesocket(fd); }
+#else
+using test_socket_t = int;
+static constexpr test_socket_t kInvalidSocket = -1;
+static void close_test_socket(test_socket_t fd) { ::close(fd); }
+#endif
 
 static int failures = 0;
 
@@ -57,38 +76,52 @@ static void check(const char * what, bool ok) {
 // A port the kernel handed out and that nobody holds any more. If another process grabs one in between, the
 // instance fails to bind and the caller retries with a fresh pair.
 static int free_port() {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
+    test_socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == kInvalidSocket) {
         return -1;
     }
     int one = 1;
+#if defined(_WIN32)
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&one), sizeof one);
+#else
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#endif
     sockaddr_in addr{};
     addr.sin_family      = AF_INET;
     addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
     addr.sin_port        = 0;
     int port = -1;
-    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0) {
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), (int) sizeof addr) == 0) {
+#if defined(_WIN32)
+        int len = (int) sizeof addr;
+#else
         socklen_t len = sizeof addr;
+#endif
         if (::getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len) == 0) {
             port = ::ntohs(addr.sin_port);
         }
     }
-    ::close(fd);
+    close_test_socket(fd);
     return port;
 }
 
 // A bare HTTP/1.0 GET: the test is about which instances are listening, not about an HTTP client library,
 // and this keeps the test free of a dependency the server's own headers do not already give us.
 static bool health_ok(int port) {
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
+    test_socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == kInvalidSocket) {
         return false;
     }
+#if defined(_WIN32)
+    DWORD timeout_ms = 200;                 // 200 ms, so "not listening" is answered quickly
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout_ms), sizeof timeout_ms);
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeout_ms), sizeof timeout_ms);
+#else
     timeval tv{};
     tv.tv_usec = 200000;                    // 200 ms, so "not listening" is answered quickly
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
 
     sockaddr_in addr{};
     addr.sin_family      = AF_INET;
@@ -96,16 +129,21 @@ static bool health_ok(int port) {
     addr.sin_port        = ::htons((uint16_t) port);
 
     bool ok = false;
-    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) == 0) {
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), (int) sizeof addr) == 0) {
         const char * req = "GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n";
-        if (::send(fd, req, strlen(req), 0) > 0) {
+        const int    req_len = (int) std::strlen(req);
+        if (::send(fd, req, req_len, 0) > 0) {
             char buf[64] = {0};
+#if defined(_WIN32)
+            const int n = ::recv(fd, buf, (int) sizeof buf - 1, 0);
+#else
             const ssize_t n = ::recv(fd, buf, sizeof buf - 1, 0);
+#endif
             // "HTTP/1.0 200 OK" / "HTTP/1.1 200 ..."
             ok = n > 12 && strncmp(buf, "HTTP/", 5) == 0 && strstr(buf, " 200") != nullptr;
         }
     }
-    ::close(fd);
+    close_test_socket(fd);
     return ok;
 }
 
@@ -342,6 +380,13 @@ static void test_concurrent_stop_race() {
 }
 
 int main(int /*argc*/, char ** /*argv*/) {
+#if defined(_WIN32)
+    WSADATA wsa{};
+    if (::WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stdout, "FAIL WSAStartup\n");
+        return 1;
+    }
+#endif
     common_init();
     llama_backend_init();
     server_stream_session_manager_start();
@@ -352,6 +397,9 @@ int main(int /*argc*/, char ** /*argv*/) {
 
     server_stream_session_manager_stop();
     llama_backend_free();
+#if defined(_WIN32)
+    ::WSACleanup();
+#endif
 
     fprintf(stdout, "%s (%d failure(s))\n", failures == 0 ? "PASS" : "FAIL", failures);
     return failures == 0 ? 0 : 1;
