@@ -60,6 +60,9 @@ struct kv_zero_test_context {
         buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
         ggml_backend_free(backend);
         REQUIRE(buf != nullptr);
+        // A fresh CPU buffer is whatever the allocator handed out (Windows HeapAlloc is not zero); clear it so
+        // "clean buffer" is a real starting state instead of a Linux-mmap-pages-are-zero assumption.
+        ggml_backend_buffer_clear(buf, 0);
     }
 
     ~kv_zero_test_context() {
