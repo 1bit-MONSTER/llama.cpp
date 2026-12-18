@@ -723,8 +723,9 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
             // check that tensor type is within defined range
             if (type < 0 || type >= GGML_TYPE_COUNT) {
-                GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
-                    __func__, info.t.name, type, GGML_TYPE_COUNT);
+                GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d (not in this build's type table: [0, %d), highest is %s=%d)\n",
+                    __func__, info.t.name, type, GGML_TYPE_COUNT,
+                    ggml_type_name((enum ggml_type)(GGML_TYPE_COUNT - 1)), GGML_TYPE_COUNT - 1);
                 ok = false;
                 break;
             }
