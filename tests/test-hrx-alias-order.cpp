@@ -113,9 +113,14 @@ static chunk_order run(layout how) {
 // The second form of the same hazard (test-llama-archs llama4 / granite_swa on HRX0): a fused match covers the later
 // node. q = ADD(MUL_MAT(wq, x), bq) is read by a SCALE; k = ADD(MUL_MAT(wk, x), bk) comes after it in ggml's order and
 // ggml-alloc has given k the bytes of q. The K MUL_MAT is a ready root and common.mul_mat_postops would cover the K
-// ADD with it, writing k over q before the SCALE has read q. Returns how many MUL_MAT + bias kernels the plan holds,
-// or -1 when the graph does not schedule.
-static int fused_bias_kernels(bool k_on_q) {
+// ADD with it, writing k over q before the SCALE has read q. Reports how many MUL_MAT + bias kernels the plan holds
+// (-1 when the graph does not schedule) and whether another dispatch, the reader, sits between the first and the last.
+struct fused_plan {
+    int  bias_kernels   = -1;
+    bool reader_between = false;
+};
+
+static fused_plan fused_bias_kernels(bool k_on_q) {
     ggml_init_params ip = {};
     ip.mem_size         = 32u * 1024u * 1024u;
     ip.no_alloc         = true;
@@ -152,29 +157,54 @@ static int fused_bias_kernels(bool k_on_q) {
     k_mm->data = reinterpret_cast<void *>(base + (k_on_q ? 7 : 9) * slot);
     k->data    = k_mm->data;
 
+    fused_plan                   result;
     int                          count    = -1;
     ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
     ggml::hrx::DispatchScheduler scheduler;
     if (imported.valid() && scheduler.schedule_graph(imported.graph, { "gfx1151" })) {
         count = 0;
+        size_t position = 0, first = 0, last = 0;
         for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
+            ++position;
             const ggml::hrx::KernelResolveResult resolved = ggml::hrx::resolve_kernel_definition(
                 ggml::hrx::get_qwen_kernel_corpus(), "gfx1151", dispatch.kernel.kernel_id);
             if (resolved.found() &&
                 ggml::hrx::kernel_definition_name(*resolved.definition) == "loom_libs:ggml_mul_mat_bias_f32_f32_wmma") {
                 ++count;
+                first = first == 0 ? position : first;
+                last  = position;
             }
         }
+        result.reader_between = count == 2 && last > first + 1;
     } else {
         for (const std::string & error : scheduler.plan().status.errors()) {
             std::fprintf(stderr, "schedule error: %s\n", error.c_str());
         }
     }
     ggml_free(ctx);
-    return count;
+    result.bias_kernels = count;
+    return result;
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    // Second ctest row, run with GGML_HRX_DISABLE_DISPATCH=common.mul_mat.,common.mul_mat_small,hip. (read once per process): the plain
+    // MUL_MAT registrations are off, so the K MUL_MAT is a root that ONLY a fused registration can take, like the
+    // L2_NORM / GATED_DELTA_NET / SSM_CONV / RESHAPE roots of the model patterns. Declining it must not fail the
+    // graph: the scheduler orders the root after the reader of q, and the fused kernel then runs after it.
+    if (argc > 1 && std::string(argv[1]) == "--fused-only-root") {
+        const fused_plan on_q = fused_bias_kernels(true);
+        std::printf("fused-only root, k on q: %d MUL_MAT + bias kernel(s), reader between them: %s\n", on_q.bias_kernels,
+                    on_q.reader_between ? "yes" : "no");
+        CHECK(on_q.bias_kernels == 2);
+        CHECK(on_q.reader_between);
+        if (g_failures != 0) {
+            std::fprintf(stderr, "test-hrx-alias-order --fused-only-root: %d check(s) failed\n", g_failures);
+            return 1;
+        }
+        std::printf("test-hrx-alias-order --fused-only-root: OK\n");
+        return 0;
+    }
+
     // apart: no shared bytes, so the root goes first as it always did. This arm is what makes the next one a test:
     // without it "DIV first" could simply be the index order.
     const chunk_order apart = run(layout::apart);
@@ -204,8 +234,8 @@ int main() {
 
     // a fused match must not cover the later node of a pair whose earlier node has not run: apart, both projections
     // take the fused MUL_MAT + bias kernel; with k on q's bytes only the Q projection may
-    const int fused_apart = fused_bias_kernels(false);
-    const int fused_on_q  = fused_bias_kernels(true);
+    const int fused_apart = fused_bias_kernels(false).bias_kernels;
+    const int fused_on_q  = fused_bias_kernels(true).bias_kernels;
     std::printf("fused MUL_MAT + bias kernels: apart %d, k on q %d\n", fused_apart, fused_on_q);
     CHECK(fused_apart == 2);
     CHECK(fused_on_q == 1);

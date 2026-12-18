@@ -120,6 +120,11 @@ struct DispatchMatch {
     std::vector<DispatchValueAliasRequest>           value_aliases;
     CommandPlanMetadata                              metadata;
     Status                                           status;
+    // Set by DispatchRegistry::match when it returns false and at least one candidate was declined only because it
+    // would run ahead of an alias pair: the earlier node of that pair. No registration could take the root as it
+    // stands, but it can be matched once this node has been scheduled (DispatchScheduler orders the root after it).
+    bool   alias_blocked    = false;
+    size_t alias_blocked_by = 0;
 };
 
 using DispatchMatcher = bool (*)(const DispatchMatchContext & context, DispatchMatch & match);

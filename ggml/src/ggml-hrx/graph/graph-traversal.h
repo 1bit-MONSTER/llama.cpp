@@ -27,6 +27,10 @@ class GraphTraversalOrder {
     GraphTraversalOrder() = default;
 
     static GraphTraversalOrder build(const Graph & graph);
+    // The same order with further (earlier, later) pairs to keep: the scheduler adds one when a root can only be
+    // matched after another node has run (DispatchMatch::alias_blocked). A pair that would make a cycle shows up as
+    // stalled_count() != 0.
+    static GraphTraversalOrder build(const Graph & graph, const std::vector<std::pair<size_t, size_t>> & also_ordered);
 
     const std::vector<const GraphNode *> & nodes() const { return nodes_; }
 
