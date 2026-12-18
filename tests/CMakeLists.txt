@@ -708,14 +708,17 @@ target_include_directories(test-hrx-load-failure-class PRIVATE ../ggml/src/ggml-
 # the publisher's own decoder on a real tensor slice embedded in tests/rocmfp4_fixture.h.
 # engine#3853 row G5: C1_G16 (ggml types 45/46) row decode against the publisher's arithmetic, on a
 # real tensor slice embedded in tests/c1_fixture.h.
-add_executable(test-c1 test-c1.cpp ../ggml/src/ggml-c1.c)
+# ggml-c1.c / ggml-rocmfp4.c are part of ggml-base already (the dequant functions are GGML_API), so the tests
+# link the library instead of compiling a second copy (Windows duplicate symbol) and need no separate libm (absent on
+# Windows; ggml-base links m itself).
+add_executable(test-c1 test-c1.cpp)
 target_include_directories(test-c1 PRIVATE ../ggml/include ../ggml/src)
-target_link_libraries(test-c1 PRIVATE ggml m)
+target_link_libraries(test-c1 PRIVATE ggml)
 add_test(NAME test-c1 COMMAND test-c1)
 
-add_executable(test-rocmfp4 test-rocmfp4.cpp ../ggml/src/ggml-rocmfp4.c)
+add_executable(test-rocmfp4 test-rocmfp4.cpp)
 target_include_directories(test-rocmfp4 PRIVATE ../ggml/include ../ggml/src)
-target_link_libraries(test-rocmfp4 PRIVATE ggml m)
+target_link_libraries(test-rocmfp4 PRIVATE ggml)
 add_test(NAME test-rocmfp4 COMMAND test-rocmfp4)
 # loader-level: --dequant-rocmfp4 f16 must reach the constructor (its refusal runs there) and must turn
 # mmap off for a converted tensor. Flag on/off x mmap on/off.
