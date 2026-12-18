@@ -465,10 +465,25 @@ static bool match_fill(const DispatchMatchContext & context, DispatchMatch & mat
     return true;
 }
 
+// Fork #684: the three fused DSV4 HC ops are OPT-IN. They change the f32 reduction order relative to the decomposed
+// chain (llama-perplexity -ub 1 at 3cc94ac70: mean KLD 0.0114, same-top-p 96.5 %, PPL -0.94 % vs base) and measured
+// no decode gain (11.547 vs 11.722 tok/s), so by default the matchers decline and resolve_fused_ops keeps the
+// decomposed graph the model ran before. GGML_HRX_DSV4_HC_FUSED=1 enables the matchers (kernels + tests unchanged).
+static bool dsv4_hc_fused_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_HRX_DSV4_HC_FUSED");
+        return env != nullptr && std::strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
 // DeepSeek-V4 fused HC post (GGML_OP_DSV4_HC_POST): out[i0,dst,tok] = x[i0,tok]*post[dst,tok] +
 // sum_src residual[i0,src,tok]*comb[dst,src,tok]. One binary op's worth of algebra per output element was ~70 glue
 // dispatches per layer when decomposed; one kernel per call replaces them. The comb-null (identity) form stays off.
 static bool match_dsv4_hc_post(const DispatchMatchContext & context, DispatchMatch & match) {
+    if (!dsv4_hc_fused_enabled()) {
+        return false;   // opt-in (#684): GGML_HRX_DSV4_HC_FUSED=1
+    }
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_DSV4_HC_POST || node->inputs.size() != 4) {
         return false;
@@ -522,6 +537,9 @@ static bool match_dsv4_hc_post(const DispatchMatchContext & context, DispatchMat
 // DeepSeek-V4 fused HC pre (GGML_OP_DSV4_HC_PRE): out[i0,it] = scale * sum_ih x[i0,ih,it] * w (w = weights[ih,it]
 // non-gated; sigmoid(weights[i0,ih,it]) gated). Replaces the 4-view/mul/add chain per call on HRX.
 static bool match_dsv4_hc_pre(const DispatchMatchContext & context, DispatchMatch & match) {
+    if (!dsv4_hc_fused_enabled()) {
+        return false;   // opt-in (#684): GGML_HRX_DSV4_HC_FUSED=1
+    }
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_DSV4_HC_PRE || node->inputs.size() != 2) {
         return false;
@@ -576,6 +594,9 @@ static bool match_dsv4_hc_pre(const DispatchMatchContext & context, DispatchMatc
 // softmax row + eps -> column/row normalisations, n_iter); one workitem per token. Replaces the decomposed chain
 // (softmax, fill, add, permute+cont, sum_rows, add, permute, div per iteration) with one dispatch.
 static bool match_dsv4_hc_comb(const DispatchMatchContext & context, DispatchMatch & match) {
+    if (!dsv4_hc_fused_enabled()) {
+        return false;   // opt-in (#684): GGML_HRX_DSV4_HC_FUSED=1
+    }
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_DSV4_HC_COMB || node->inputs.size() != 3) {
         return false;
