@@ -15589,6 +15589,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
 
+    // engine #3741 / Inkling-2-Mini: NVFP4 routed experts through the scaled MUL_MAT_ID matcher/kernels
+    // (128 experts, 8 routes, per-expert [128] F32 weight scale -> 4-input ggml_mul_mat_id_ext):
+    // gate_up input_size 2304 (broadcast input), down input_size 1152 (per-route input), output_size 2304,
+    // decode (1 token, skinny) and 8-token batch (tiled).
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, true, 2304, 1, 2304, 0, false, false, 1));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, true, 2304, 8, 2304, 0, false, false, 1));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, 1, 1152, 0, false, false, 1));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, 8, 1152, 0, false, false, 1));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_S, GGML_TYPE_F32, 16, 4, true, 72, 13, 512));
 
     // Ragged expert slices, strided routing IDs and broadcast activations.

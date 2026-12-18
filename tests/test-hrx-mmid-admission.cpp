@@ -163,17 +163,55 @@ int main() {
         check(contains(r640, "%256"), "the IQ2_S contraction refusal names the per-format width rule");
     }
 
-    // 2a. A scaled weight type (NVFP4: ggml_needs_scale) is refused in both builds: ggml_mul_mat_id_ext puts the scale
-    //     in src[3] -> a 4-input node -> no HRX MUL_MAT_ID matcher takes it (measured on device 12-17: type_a=nvfp4
-    //     at 640 is "not supported" by HRX0 in both builds), so the admission refuses the type rather than admitting a
-    //     width the matcher then declines.
+    // 2a. NVFP4 routed experts are executed by the scaled MUL_MAT_ID kernels, which bind a [128] f32
+    //     per-expert scale vector and 128 experts. Metadata that does not carry that layout (the 2-D
+    //     shape written by write_and_read has no expert dimension and no `<name>.scale` tensor) is
+    //     refused at load instead of reaching a graph matcher that would decline it. F8_E4M3, the
+    //     other ggml_needs_scale type, is still refused by type (no HRX matcher binds its scale).
     {
         gguf_context * gguf = write_and_read(path_b, { { "blk.1.ffn_down_exps.weight", GGML_TYPE_NVFP4, 640 } });
         const std::string refusal = ggml::hrx::mul_mat_id_metadata_refusal(gguf);
-        check(!refusal.empty(), "NVFP4 expert is refused in this build (scaled weight type)");
+        check(!refusal.empty(), "NVFP4 expert without the 128-expert [128] scale layout is refused");
         check(contains(refusal, "blk.1.ffn_down_exps.weight"), "the NVFP4 refusal names the tensor");
         check(contains(refusal, "nvfp4"), "the NVFP4 refusal names the type");
+        check(contains(refusal, "128-expert layout"), "the NVFP4 refusal names the layout rule");
         gguf_free(gguf);
+        gguf_context * gguf_f8 = write_and_read(path_b, { { "blk.1.ffn_down_exps.weight", GGML_TYPE_F8_E4M3, 640 } });
+        const std::string refusal_f8 = ggml::hrx::mul_mat_id_metadata_refusal(gguf_f8);
+        check(!refusal_f8.empty(), "F8_E4M3 expert is refused in this build (scaled weight type with no matcher)");
+        check(contains(refusal_f8, "blk.1.ffn_down_exps.weight"), "the F8_E4M3 refusal names the tensor");
+        check(contains(refusal_f8, "f8_e4m3"), "the F8_E4M3 refusal names the type");
+        gguf_free(gguf_f8);
+    }
+    // 2b. A metadata-only NVFP4 expert with 128 experts and a [128] F32 `<name>.scale` tensor is the shape
+    //     the scaled HRX MUL_MAT_ID kernels execute (Inkling-2-Mini). It passes admission.
+    {
+        const char * path_e = "test-hrx-mmid-admission-e.gguf";
+        ggml_init_params params = { 2 * 1024 * 1024, nullptr, true };
+        ggml_context * tmp = ggml_init(params);
+        struct gguf_context * w = gguf_init_empty();
+        gguf_set_val_str(w, "general.architecture", "llama");
+        ggml_tensor * weight = ggml_new_tensor_3d(tmp, GGML_TYPE_NVFP4, 256, 8, 128);
+        ggml_set_name(weight, "blk.0.ffn_down_exps.weight");
+        gguf_add_tensor(w, weight);
+        ggml_tensor * scale = ggml_new_tensor_1d(tmp, GGML_TYPE_F32, 128);
+        ggml_set_name(scale, "blk.0.ffn_down_exps.scale");
+        gguf_add_tensor(w, scale);
+        check(gguf_write_to_file(w, path_e, /*only_meta =*/ true), "wrote the NVFP4 128-expert metadata-only fixture");
+        gguf_free(w);
+        ggml_free(tmp);
+        gguf_init_params read_params = { /*.no_alloc =*/ true, /*.ctx      =*/ nullptr };
+        gguf_context * meta = gguf_init_from_file(path_e, read_params);
+        check(meta != nullptr, "the NVFP4 metadata-only fixture reads back");
+        if (meta != nullptr) {
+            const std::string refusal = ggml::hrx::mul_mat_id_metadata_refusal(meta);
+            check(refusal.empty(), "NVFP4 expert with 128 experts and a [128] F32 scale is admitted");
+            if (!refusal.empty()) {
+                std::printf("  line: %s\n", refusal.c_str());
+            }
+            gguf_free(meta);
+        }
+        std::remove(path_e);
     }
 
     // 2b. IQ4_NL is placeable in BOTH configurations: with the add-on its real code book runs on HIP, without the
