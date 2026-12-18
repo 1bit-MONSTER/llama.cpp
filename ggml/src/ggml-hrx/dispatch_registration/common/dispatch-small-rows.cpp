@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -40,6 +41,9 @@ static constexpr KernelCatalogRef kNormRowsKernel     = GGML_HRX_KERNEL_REF("loo
 static constexpr KernelCatalogRef kBinaryStridedKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_binary_strided_f32");
 static constexpr KernelCatalogRef kClampKernel         = GGML_HRX_KERNEL_REF("loom_libs", "ggml_clamp_f32");
 static constexpr KernelCatalogRef kFillF32Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_fill_f32");
+static constexpr KernelCatalogRef kDsv4HcPostF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_dsv4_hc_post_f32");
+static constexpr KernelCatalogRef kDsv4HcPreF32Kernel  = GGML_HRX_KERNEL_REF("loom_libs", "ggml_dsv4_hc_pre_f32");
+static constexpr KernelCatalogRef kDsv4HcCombF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_dsv4_hc_comb_f32");
 static constexpr KernelCatalogRef kFillF16Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_fill_f16");
 static constexpr KernelCatalogRef kClampInplaceKernel  = GGML_HRX_KERNEL_REF("loom_libs", "ggml_clamp_inplace_f32");
 static constexpr KernelCatalogRef kCopyF32F16Kernel    = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_f32_f16");
@@ -462,6 +466,178 @@ static bool match_fill(const DispatchMatchContext & context, DispatchMatch & mat
     return true;
 }
 
+// Fork #684: the three fused DSV4 HC ops are OPT-IN. They change the f32 reduction order relative to the decomposed
+// chain (llama-perplexity -ub 1 at 3cc94ac70: mean KLD 0.0114, same-top-p 96.5 %, PPL -0.94 % vs base) and measured
+// no decode gain (11.547 vs 11.722 tok/s), so by default the matchers decline and resolve_fused_ops keeps the
+// decomposed graph the model ran before. GGML_HRX_DSV4_HC_FUSED=1 enables the matchers (kernels + tests unchanged).
+static bool dsv4_hc_fused_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_HRX_DSV4_HC_FUSED");
+        return env != nullptr && std::strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
+// DeepSeek-V4 fused HC post (GGML_OP_DSV4_HC_POST): out[i0,dst,tok] = x[i0,tok]*post[dst,tok] +
+// sum_src residual[i0,src,tok]*comb[dst,src,tok]. One binary op's worth of algebra per output element was ~70 glue
+// dispatches per layer when decomposed; one kernel per call replaces them. The comb-null (identity) form stays off.
+static bool match_dsv4_hc_post(const DispatchMatchContext & context, DispatchMatch & match) {
+    if (!dsv4_hc_fused_enabled()) {
+        return false;   // opt-in (#684): GGML_HRX_DSV4_HC_FUSED=1
+    }
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_DSV4_HC_POST || node->inputs.size() != 4) {
+        return false;
+    }
+    const Value * x        = context.graph.values().find(node->inputs[0]);
+    const Value * residual = context.graph.values().find(node->inputs[1]);
+    const Value * post     = context.graph.values().find(node->inputs[2]);
+    const Value * comb     = context.graph.values().find(node->inputs[3]);
+    const Value * output   = context.graph.values().find(node->output);
+    if (x == nullptr || residual == nullptr || post == nullptr || comb == nullptr || output == nullptr) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+        comb->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 || output->alias_source.value >= 0 ||
+        !x->contiguous || !residual->contiguous || !post->contiguous || !comb->contiguous || !output->contiguous) {
+        return false;
+    }
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    const int64_t n_hc     = residual->ne[1];
+    // Caps mirrored from the kernel's config.decl ranges (n_embd 1..131071, n_hc 1..15, n_tokens 1..65535).
+    if (n_embd < 1 || n_embd > 131071 || n_hc < 1 || n_hc > 15 || n_tokens < 1 || n_tokens > 65535 ||
+        residual->ne[0] != n_embd || residual->ne[2] != n_tokens || residual->ne[3] != 1 ||
+        post->ne[0] != n_hc || post->ne[1] != n_tokens || comb->ne[0] != n_hc ||
+        comb->ne[1] != n_hc || comb->ne[2] != n_tokens || comb->ne[3] != 1 ||
+        output->ne[0] != n_embd || output->ne[1] != n_hc || output->ne[2] != n_tokens || output->ne[3] != 1) {
+        return false;
+    }
+    const int64_t count = output->element_count;
+    // The kernel assumes comb_count = n_hc*n_hc*n_tokens < 2^31 (range(1, 2147483647)).
+    if (count < 1 || count > 536870911 || count != n_embd * n_hc * n_tokens ||
+        x->element_count != n_embd * n_tokens || post->element_count != n_hc * n_tokens ||
+        comb->element_count != n_hc * n_hc * n_tokens || n_hc * n_hc * n_tokens > 2147483646) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kDsv4HcPostF32Kernel);
+    dispatch.kernel.integer_parameters.emplace("element_count", count);
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_post.n_embd", std::to_string(n_embd));
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_post.n_hc", std::to_string(n_hc));
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_post.n_tokens", std::to_string(n_tokens));
+    dispatch.bindings.push_back({ x->id, 0, x->byte_count });
+    dispatch.bindings.push_back({ residual->id, 0, residual->byte_count });
+    dispatch.bindings.push_back({ post->id, 0, post->byte_count });
+    dispatch.bindings.push_back({ comb->id, 0, comb->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    finish(context, match, std::move(dispatch));
+    return true;
+}
+
+// DeepSeek-V4 fused HC pre (GGML_OP_DSV4_HC_PRE): out[i0,it] = scale * sum_ih x[i0,ih,it] * w (w = weights[ih,it]
+// non-gated; sigmoid(weights[i0,ih,it]) gated). Replaces the 4-view/mul/add chain per call on HRX.
+static bool match_dsv4_hc_pre(const DispatchMatchContext & context, DispatchMatch & match) {
+    if (!dsv4_hc_fused_enabled()) {
+        return false;   // opt-in (#684): GGML_HRX_DSV4_HC_FUSED=1
+    }
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_DSV4_HC_PRE || node->inputs.size() != 2) {
+        return false;
+    }
+    const Dsv4HcPreParams * params = op_params_as<Dsv4HcPreParams>(node->params);
+    const Value * x       = context.graph.values().find(node->inputs[0]);
+    const Value * weights = context.graph.values().find(node->inputs[1]);
+    const Value * output  = context.graph.values().find(node->output);
+    if (params == nullptr || x == nullptr || weights == nullptr || output == nullptr) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 ||
+        output->alias_source.value >= 0 || !x->contiguous || !weights->contiguous || !output->contiguous) {
+        return false;
+    }
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_hc     = x->ne[1];
+    const int64_t n_tokens = x->ne[2];
+    const bool gated = params->gated != 0;
+    // Caps mirrored from the kernel's config.decl ranges (n_embd 1..131071, n_hc 1..15, n_tokens 1..65535).
+    if (n_embd < 1 || n_embd > 131071 || n_hc < 1 || n_hc > 15 || n_tokens < 1 || n_tokens > 65535 ||
+        x->ne[3] != 1 || output->ne[0] != n_embd || output->ne[1] != n_tokens || output->ne[2] != 1 ||
+        output->ne[3] != 1) {
+        return false;
+    }
+    if (gated ? (weights->ne[0] != n_embd || weights->ne[1] != n_hc || weights->ne[2] != n_tokens || weights->ne[3] != 1)
+              : (weights->ne[0] != n_hc || weights->ne[1] != n_tokens || weights->ne[2] != 1 || weights->ne[3] != 1)) {
+        return false;
+    }
+    const int64_t count = output->element_count;
+    // The kernel assumes x_count (and gated w_count) = n_embd*n_hc*n_tokens < 2^31 (range(1, 2147483647)).
+    if (count < 1 || count > 536870911 || count != n_embd * n_tokens || x->element_count != n_embd * n_hc * n_tokens ||
+        n_embd * n_hc * n_tokens > 2147483646) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kDsv4HcPreF32Kernel);
+    dispatch.kernel.integer_parameters.emplace("element_count", count);
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_pre.n_embd", std::to_string(n_embd));
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_pre.n_hc", std::to_string(n_hc));
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_pre.n_tokens", std::to_string(n_tokens));
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_pre.scale", f32_config(params->scale));
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_pre.gated", gated ? "1" : "0");
+    dispatch.bindings.push_back({ x->id, 0, x->byte_count });
+    dispatch.bindings.push_back({ weights->id, 0, weights->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    finish(context, match, std::move(dispatch));
+    return true;
+}
+
+// DeepSeek-V4 fused HC comb (GGML_OP_DSV4_HC_COMB): per token Sinkhorn over the 4x4 comb (mixes[24] affine ->
+// softmax row + eps -> column/row normalisations, n_iter); one workitem per token. Replaces the decomposed chain
+// (softmax, fill, add, permute+cont, sum_rows, add, permute, div per iteration) with one dispatch.
+static bool match_dsv4_hc_comb(const DispatchMatchContext & context, DispatchMatch & match) {
+    if (!dsv4_hc_fused_enabled()) {
+        return false;   // opt-in (#684): GGML_HRX_DSV4_HC_FUSED=1
+    }
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_DSV4_HC_COMB || node->inputs.size() != 3) {
+        return false;
+    }
+    const Dsv4HcCombParams * params = op_params_as<Dsv4HcCombParams>(node->params);
+    const Value * mixes  = context.graph.values().find(node->inputs[0]);
+    const Value * scale  = context.graph.values().find(node->inputs[1]);
+    const Value * base   = context.graph.values().find(node->inputs[2]);
+    const Value * output = context.graph.values().find(node->output);
+    if (params == nullptr || mixes == nullptr || scale == nullptr || base == nullptr || output == nullptr) {
+        return false;
+    }
+    if (params->n_iter < 1 || params->n_iter > 63) {
+        return false;
+    }
+    if (mixes->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || base->type != GGML_TYPE_F32 ||
+        output->type != GGML_TYPE_F32 || output->alias_source.value >= 0 || !mixes->contiguous ||
+        !scale->contiguous || !base->contiguous || !output->contiguous) {
+        return false;
+    }
+    const int64_t n_tokens = mixes->ne[1];
+    if (mixes->ne[0] != 24 || n_tokens < 1 || n_tokens > 65535 || mixes->ne[2] != 1 || mixes->ne[3] != 1 ||
+        scale->ne[0] < 3 || scale->ne[1] != 1 || scale->ne[2] != 1 || scale->ne[3] != 1 || base->ne[0] != 24 ||
+        base->ne[1] != 1 || base->ne[2] != 1 || base->ne[3] != 1 || output->ne[0] != 4 || output->ne[1] != 4 ||
+        output->ne[2] != n_tokens || output->ne[3] != 1 || output->element_count != 16 * n_tokens) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kDsv4HcCombF32Kernel);
+    dispatch.kernel.integer_parameters.emplace("token_count", n_tokens);
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_comb.eps", f32_config(params->eps));
+    dispatch.kernel.compile_parameters.emplace("ggml.dsv4_hc_comb.n_iter", std::to_string(params->n_iter));
+    dispatch.bindings.push_back({ mixes->id, 0, mixes->byte_count });
+    dispatch.bindings.push_back({ scale->id, 0, scale->byte_count });
+    dispatch.bindings.push_back({ base->id, 0, base->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    finish(context, match, std::move(dispatch));
+    return true;
+}
+
 // CLAMP of a packed F32 tensor on its own (fused router clamps match first, at their own priority)
 static bool match_clamp(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
@@ -879,6 +1055,12 @@ void register_small_rows_dispatches(DispatchRegistryBuilder & registry) {
                    match_clamp });
     registry.add({ "common.fill_f32", GGML_OP_FILL, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
                    match_fill });
+    registry.add({ "common.dsv4_hc_post_f32", GGML_OP_DSV4_HC_POST, DispatchMatchKind::SingleOp, 0,
+                   DispatchSource::Common, match_dsv4_hc_post });
+    registry.add({ "common.dsv4_hc_pre_f32", GGML_OP_DSV4_HC_PRE, DispatchMatchKind::SingleOp, 0,
+                   DispatchSource::Common, match_dsv4_hc_pre });
+    registry.add({ "common.dsv4_hc_comb_f32", GGML_OP_DSV4_HC_COMB, DispatchMatchKind::SingleOp, 0,
+                   DispatchSource::Common, match_dsv4_hc_comb });
     registry.add({ "common.norm_rows_f32", GGML_OP_NORM, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
                    match_norm_rows });
     registry.add({ "common.sum_rows_f32", GGML_OP_SUM_ROWS, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,

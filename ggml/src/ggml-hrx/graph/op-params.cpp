@@ -288,6 +288,10 @@ OpParams import_op_params(const ggml_tensor & tensor) {
             };
         case GGML_OP_FILL:
             return FillParams{ ggml_get_op_params_f32(&tensor, 0) };
+        case GGML_OP_DSV4_HC_PRE:
+            return Dsv4HcPreParams{ ggml_get_op_params_f32(&tensor, 0), ggml_get_op_params_i32(&tensor, 1) };
+        case GGML_OP_DSV4_HC_COMB:
+            return Dsv4HcCombParams{ ggml_get_op_params_f32(&tensor, 0), ggml_get_op_params_i32(&tensor, 1) };
         case GGML_OP_UPSCALE:
             return UpscaleParams{ ggml_get_op_params_i32(&tensor, 0) };
         case GGML_OP_SSM_SCAN:
@@ -408,6 +412,14 @@ bool op_params_equivalent(ggml_op op, const OpParams & lhs, const OpParams & rhs
         case GGML_OP_FILL:
             return std::holds_alternative<FillParams>(lhs) && std::holds_alternative<FillParams>(rhs) &&
                    std::memcmp(&std::get<FillParams>(lhs).value, &std::get<FillParams>(rhs).value, sizeof(float)) == 0;
+        case GGML_OP_DSV4_HC_PRE:
+            return std::holds_alternative<Dsv4HcPreParams>(lhs) && std::holds_alternative<Dsv4HcPreParams>(rhs) &&
+                   std::get<Dsv4HcPreParams>(lhs).scale == std::get<Dsv4HcPreParams>(rhs).scale &&
+                   std::get<Dsv4HcPreParams>(lhs).gated == std::get<Dsv4HcPreParams>(rhs).gated;
+        case GGML_OP_DSV4_HC_COMB:
+            return std::holds_alternative<Dsv4HcCombParams>(lhs) && std::holds_alternative<Dsv4HcCombParams>(rhs) &&
+                   std::get<Dsv4HcCombParams>(lhs).eps == std::get<Dsv4HcCombParams>(rhs).eps &&
+                   std::get<Dsv4HcCombParams>(lhs).n_iter == std::get<Dsv4HcCombParams>(rhs).n_iter;
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
             return rope_params_equivalent(lhs, rhs);

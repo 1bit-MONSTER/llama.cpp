@@ -1409,6 +1409,9 @@ static bool eager_capability_declared(enum ggml_op op) {
         case GGML_OP_CPY:
         case GGML_OP_DIV:
         case GGML_OP_FILL:   // common.fill_f32; the registry decides each node
+        case GGML_OP_DSV4_HC_POST:   // common.dsv4_hc_post_f32 (fork: fused HC post on HRX)
+        case GGML_OP_DSV4_HC_PRE:    // common.dsv4_hc_pre_f32 (fork: fused HC pre on HRX)
+        case GGML_OP_DSV4_HC_COMB:   // common.dsv4_hc_comb_f32 (fork: fused HC comb on HRX)
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_GET_ROWS:
