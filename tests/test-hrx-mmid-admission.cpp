@@ -33,9 +33,12 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
-#include <sys/stat.h>
-#include <unistd.h>
+#if !defined(_WIN32)
+#    include <sys/stat.h>
+#    include <unistd.h>
+#endif
 #include <vector>
 
 namespace {
@@ -235,9 +238,13 @@ int main() {
                 }
                 FILE * pad = std::fopen(path_d, "r+b");
                 if (pad != nullptr) {
-                    const int truncated = ftruncate(fileno(pad), (off_t) need + 4096);
                     std::fclose(pad);
-                    check(truncated == 0, "the file is padded to the size its metadata describes (sparse)");
+                    // pad the metadata-only file to the size its metadata describes; zero-extension is enough
+                    // (the check reads the size back and the loader sees the same metadata) and resize_file is
+                    // portable, unlike POSIX ftruncate(fileno(...))
+                    std::error_code ec;
+                    std::filesystem::resize_file(path_d, (uintmax_t) (need + 4096), ec);
+                    check(!ec, "the file is padded to the size its metadata describes");
 
                     FILE * file = std::fopen(path_d, "rb");
                     std::vector<std::string> splits;
