@@ -212,6 +212,13 @@ static bool match_flash_attention_streams_dispatch(const DispatchMatchContext & 
     if (!match_streams(context.graph, context.root_node, match)) {
         return false;
     }
+    // A five-input FLASH_ATTN_EXT carries attention sinks; they are folded into the kernel's row normalisation
+    // (apply_sink, denominator S + exp(sink - M)) instead of a separate attention_sink dispatch per stream.
+    const bool    has_sink = context.root_node->inputs.size() == 5;
+    const Value * sinks    = has_sink ? graph_value(context.graph, context.root_node->inputs[4]) : nullptr;
+    if (has_sink && sinks == nullptr) {
+        return false;
+    }
 
     const size_t q_bytes = static_cast<size_t>(match.query_token_count) * match.query->nb[1];
     const size_t k_bytes = static_cast<size_t>(match.key_value_token_count) * match.key->nb[1];
@@ -234,27 +241,27 @@ static bool match_flash_attention_streams_dispatch(const DispatchMatchContext & 
                    config_value(static_cast<int64_t>(match.value->nb[1] / sizeof(ggml_fp16_t))));
         cp.emplace("ggml.flash_attention.attention_scale", config_value(match.attention_scale));
         cp.emplace("ggml.flash_attention.apply_gate", "0");
+        cp.emplace("ggml.flash_attention.apply_sink", has_sink ? "1" : "0");
         cp.emplace("ggml.flash_attention.gate_stride_head", "1");
         cp.emplace("ggml.flash_attention.gate_stride_token", "1");
-        // binding order of the kernel: query, key, value, mask, gate (unused: the query again), output
+        // binding order of the kernel: query, key, value, mask, gate (unused: the query again), sinks, output.
+        // Sinks are per query head, shared by every stream (offset 0, the whole tensor).
         dispatch.bindings.push_back({ match.query->id, stream * match.query->nb[3], q_bytes });
         dispatch.bindings.push_back({ match.key->id, stream * match.key->nb[3], k_bytes });
         dispatch.bindings.push_back({ match.value->id, stream * match.value->nb[3], v_bytes });
         dispatch.bindings.push_back({ match.mask->id, stream * match.mask->nb[3], m_bytes });
         dispatch.bindings.push_back({ match.query->id, stream * match.query->nb[3], q_bytes });
+        dispatch.bindings.push_back(sinks != nullptr ? DispatchBinding{ sinks->id, 0, sinks->byte_count } :
+                                                       DispatchBinding{ match.query->id, 0, match.query->byte_count });
         dispatch.bindings.push_back({ match.output->id, stream * match.output->nb[3], o_bytes });
         if (!append_query_chunked_dispatches(dispatch, match.query_token_count, query_chunk_tokens(kMaxQueryTokens),
                                              { { 0, match.query->nb[1] },
                                                { 3, match.mask->nb[1] },
                                                { 4, match.query->nb[1] },
-                                               { 5, match.output->nb[2] } },
+                                               { 6, match.output->nb[2] } },
                                              "query_token_count", dispatch_match)) {
             return false;
         }
-    }
-    if (context.root_node->inputs.size() == 5 &&
-        !append_attention_sink_streams_dispatches(context.graph, *context.root_node, dispatch_match)) {
-        return false;
     }
 
     dispatch_match.covered_nodes.push_back(context.root_index);

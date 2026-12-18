@@ -7490,9 +7490,11 @@
     "value",
     "mask",
     "gate",
+    "sinks",
     "output"
    ],
    "binding_access": [
+    "read",
     "read",
     "read",
     "read",

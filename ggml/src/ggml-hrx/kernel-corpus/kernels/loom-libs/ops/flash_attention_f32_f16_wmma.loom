@@ -38,6 +38,8 @@ config.def @ggml.flash_attention.value_layout = 0 : index
 
 config.decl @ggml.flash_attention.apply_gate : %value: index where [range(%value, 0, 1)]
 
+config.decl @ggml.flash_attention.apply_sink : %value: index where [range(%value, 0, 1)]
+
 config.decl @ggml.flash_attention.gate_stride_head : %value: index where [range(%value, 1, 16777216)]
 
 config.decl @ggml.flash_attention.gate_stride_token : %value: index where [range(%value, 1, 16777216)]
@@ -47,9 +49,9 @@ config.decl @ggml.flash_attention.test.context_capacity : %value: index where [r
 
 template.decl @ggml.flash_attention.prefill.stage_query(%query_token_count: index, %query_origin: index, %query_head: index, %query_load_iteration_count: index, %query_stage_stride: index, %qk_head_size: index, %attention_scale: f32, %query: buffer, %query_stage: buffer)
 
-template.decl @ggml.flash_attention.prefill.publish_output(%query_token_count: index, %query_head_count: index, %value_head_size: index, %lane_has_output: i1, %query_valid0: i1, %query_valid1: i1, %query_valid2: i1, %query_valid3: i1, %query_token0: index, %query_token1: index, %query_token2: index, %query_token3: index, %query_head: index, %lane_output_channel: index, %final_sum: vector<4xf32>, %final_output0: vector<4xf32>, %final_output1: vector<4xf32>, %final_output2: vector<4xf32>, %final_output3: vector<4xf32>, %gate: buffer, %output: buffer)
+template.decl @ggml.flash_attention.prefill.publish_output(%query_token_count: index, %query_head_count: index, %value_head_size: index, %lane_has_output: i1, %query_valid0: i1, %query_valid1: i1, %query_valid2: i1, %query_valid3: i1, %query_token0: index, %query_token1: index, %query_token2: index, %query_token3: index, %query_head: index, %lane_output_channel: index, %final_sum: vector<4xf32>, %final_max: vector<4xf32>, %final_output0: vector<4xf32>, %final_output1: vector<4xf32>, %final_output2: vector<4xf32>, %final_output3: vector<4xf32>, %gate: buffer, %sinks: buffer, %output: buffer)
 
-template.decl @ggml.flash_attention.prefill.body(%query_token_count: index, %key_value_token_count: index, %query: buffer, %key: buffer, %value: buffer, %mask: buffer, %gate: buffer, %output: buffer)
+template.decl @ggml.flash_attention.prefill.body(%query_token_count: index, %key_value_token_count: index, %query: buffer, %key: buffer, %value: buffer, %mask: buffer, %gate: buffer, %sinks: buffer, %output: buffer)
 
 template.def<@ggml.flash_attention.prefill.stage_query> device @ggml_flash_attention_prefill_stage_query(%query_token_count: index, %query_origin: index, %query_head: index, %query_load_iteration_count: index, %query_stage_stride: index, %qk_head_size: index, %attention_scale: f32, %query: buffer, %query_stage: buffer) {
   %query_head_count = config.get @ggml.flash_attention.query_head_count : index
@@ -83,7 +85,7 @@ template.def<@ggml.flash_attention.prefill.stage_query> device @ggml_flash_atten
   template.return
 }
 
-template.def<@ggml.flash_attention.prefill.publish_output> device @ggml_flash_attention_prefill_publish_output(%query_token_count: index, %query_head_count: index, %value_head_size: index, %lane_has_output: i1, %query_valid0: i1, %query_valid1: i1, %query_valid2: i1, %query_valid3: i1, %query_token0: index, %query_token1: index, %query_token2: index, %query_token3: index, %query_head: index, %lane_output_channel: index, %final_sum: vector<4xf32>, %final_output0: vector<4xf32>, %final_output1: vector<4xf32>, %final_output2: vector<4xf32>, %final_output3: vector<4xf32>, %gate: buffer, %output: buffer) {
+template.def<@ggml.flash_attention.prefill.publish_output> device @ggml_flash_attention_prefill_publish_output(%query_token_count: index, %query_head_count: index, %value_head_size: index, %lane_has_output: i1, %query_valid0: i1, %query_valid1: i1, %query_valid2: i1, %query_valid3: i1, %query_token0: index, %query_token1: index, %query_token2: index, %query_token3: index, %query_head: index, %lane_output_channel: index, %final_sum: vector<4xf32>, %final_max: vector<4xf32>, %final_output0: vector<4xf32>, %final_output1: vector<4xf32>, %final_output2: vector<4xf32>, %final_output3: vector<4xf32>, %gate: buffer, %sinks: buffer, %output: buffer) {
   %c0_offset = index.constant 0 : offset
   %c1 = index.constant 1 : index
   %c1_f32 = scalar.constant 1.0 : f32
@@ -92,6 +94,10 @@ template.def<@ggml.flash_attention.prefill.publish_output> device @ggml_flash_at
   %gate_stride_head = config.get @ggml.flash_attention.gate_stride_head : index
   %gate_stride_token = config.get @ggml.flash_attention.gate_stride_token : index
   %apply_gate = index.cmp eq, %apply_gate_index, %c1 : index
+  %apply_sink_index = config.get @ggml.flash_attention.apply_sink : index
+  %apply_sink = index.cmp eq, %apply_sink_index, %c1 : index
+  %sinks_aligned = buffer.assume.alignment %sinks {minimum_alignment = 16} : buffer
+  %sink_view = buffer.view %sinks_aligned[%c0_offset] : buffer -> view<[%query_head_count]xf32>
   %gate_aligned = buffer.assume.alignment %gate {minimum_alignment = 16} : buffer
   %gate_view = buffer.view %gate_aligned[%c0_offset] : buffer -> view<268435456xf32>
   %output_view = buffer.view %output[%c0_offset] : buffer -> view<[%query_token_count]x[%query_head_count]x[%value_head_size]xf32>
@@ -106,10 +112,53 @@ template.def<@ggml.flash_attention.prefill.publish_output> device @ggml_flash_at
     %inverse_sum1_f32 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %sum1_scalar : f32
     %inverse_sum2_f32 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %sum2_scalar : f32
     %inverse_sum3_f32 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %sum3_scalar : f32
-    %inverse_sum0 = vector.splat %inverse_sum0_f32 : vector<4xf32>
-    %inverse_sum1 = vector.splat %inverse_sum1_f32 : vector<4xf32>
-    %inverse_sum2 = vector.splat %inverse_sum2_f32 : vector<4xf32>
-    %inverse_sum3 = vector.splat %inverse_sum3_f32 : vector<4xf32>
+    // Attention sinks: a sink adds one logit per head to the softmax denominator and nothing to the numerator, so
+    // the row denominator becomes S + exp(sink - M) instead of S (same formula as ops/attention_sink_f32.loom).
+    %sink_scalar = view.load %sink_view[%query_head] : view<[%query_head_count]xf32> -> f32
+    %max0_scalar = vector.extract %final_max[0] : vector<4xf32> -> f32
+    %max1_scalar = vector.extract %final_max[1] : vector<4xf32> -> f32
+    %max2_scalar = vector.extract %final_max[2] : vector<4xf32> -> f32
+    %max3_scalar = vector.extract %final_max[3] : vector<4xf32> -> f32
+    %sink_shift0 = scalar.subf %sink_scalar, %max0_scalar : f32
+    %sink_shift1 = scalar.subf %sink_scalar, %max1_scalar : f32
+    %sink_shift2 = scalar.subf %sink_scalar, %max2_scalar : f32
+    %sink_shift3 = scalar.subf %sink_scalar, %max3_scalar : f32
+    %sink_exp0 = scalar.expf<afn> %sink_shift0 : f32
+    %sink_exp1 = scalar.expf<afn> %sink_shift1 : f32
+    %sink_exp2 = scalar.expf<afn> %sink_shift2 : f32
+    %sink_exp3 = scalar.expf<afn> %sink_shift3 : f32
+    %sum_sink0 = scalar.addf %sum0_scalar, %sink_exp0 : f32
+    %sum_sink1 = scalar.addf %sum1_scalar, %sink_exp1 : f32
+    %sum_sink2 = scalar.addf %sum2_scalar, %sink_exp2 : f32
+    %sum_sink3 = scalar.addf %sum3_scalar, %sink_exp3 : f32
+    %inverse_sink0 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %sum_sink0 : f32
+    %inverse_sink1 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %sum_sink1 : f32
+    %inverse_sink2 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %sum_sink2 : f32
+    %inverse_sink3 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %sum_sink3 : f32
+    %inverse_sum0_f32_s = scf.if %apply_sink -> (f32) {
+      scf.yield %inverse_sink0 : f32
+    } else {
+      scf.yield %inverse_sum0_f32 : f32
+    }
+    %inverse_sum1_f32_s = scf.if %apply_sink -> (f32) {
+      scf.yield %inverse_sink1 : f32
+    } else {
+      scf.yield %inverse_sum1_f32 : f32
+    }
+    %inverse_sum2_f32_s = scf.if %apply_sink -> (f32) {
+      scf.yield %inverse_sink2 : f32
+    } else {
+      scf.yield %inverse_sum2_f32 : f32
+    }
+    %inverse_sum3_f32_s = scf.if %apply_sink -> (f32) {
+      scf.yield %inverse_sink3 : f32
+    } else {
+      scf.yield %inverse_sum3_f32 : f32
+    }
+    %inverse_sum0 = vector.splat %inverse_sum0_f32_s : vector<4xf32>
+    %inverse_sum1 = vector.splat %inverse_sum1_f32_s : vector<4xf32>
+    %inverse_sum2 = vector.splat %inverse_sum2_f32_s : vector<4xf32>
+    %inverse_sum3 = vector.splat %inverse_sum3_f32_s : vector<4xf32>
     %normalized0 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %final_output0, %inverse_sum0 : vector<4xf32>
     %normalized1 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %final_output1, %inverse_sum1 : vector<4xf32>
     %normalized2 = vector.mulf<reassoc|nnan|ninf|nsz|contract> %final_output2, %inverse_sum2 : vector<4xf32>
@@ -194,7 +243,7 @@ template.def<@ggml.flash_attention.prefill.publish_output> device @ggml_flash_at
   template.return
 }
 
-template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_prefill_body(%query_token_count: index, %key_value_token_count: index, %query: buffer, %key: buffer, %value: buffer, %mask: buffer, %gate: buffer, %output: buffer) {
+template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_prefill_body(%query_token_count: index, %key_value_token_count: index, %query: buffer, %key: buffer, %value: buffer, %mask: buffer, %gate: buffer, %sinks: buffer, %output: buffer) {
   %bounded_key_value_token_count = index.assume %key_value_token_count [range(%key_value_token_count, 1, 262144)] : index
   %query_head_count = config.get @ggml.flash_attention.query_head_count : index
   %key_value_head_count = config.get @ggml.flash_attention.key_value_head_count : index
@@ -800,7 +849,7 @@ template.def<@ggml.flash_attention.prefill.body> device @ggml_flash_attention_pr
     }
     scf.yield %next_max, %next_sum, %next_output0, %next_output1, %next_output2, %next_output3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
   }
-  template.apply<@ggml.flash_attention.prefill.publish_output>(%query_token_count, %query_head_count, %value_head_size, %lane_has_output, %query_valid0, %query_valid1, %query_valid2, %query_valid3, %query_token0, %query_token1, %query_token2, %query_token3, %query_head, %lane_output_channel, %final_sum, %final_output0, %final_output1, %final_output2, %final_output3, %gate, %output_aligned) : (index, index, index, i1, i1, i1, i1, i1, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, buffer, buffer)
+  template.apply<@ggml.flash_attention.prefill.publish_output>(%query_token_count, %query_head_count, %value_head_size, %lane_has_output, %query_valid0, %query_valid1, %query_valid2, %query_valid3, %query_token0, %query_token1, %query_token2, %query_token3, %query_head, %lane_output_channel, %final_sum, %final_max, %final_output0, %final_output1, %final_output2, %final_output3, %gate, %sinks, %output_aligned) : (index, index, index, i1, i1, i1, i1, i1, index, index, index, index, index, index, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, buffer, buffer, buffer)
   template.return
 }
 
@@ -821,8 +870,8 @@ kernel.def target(@ggml_flash_attention_gfx11_wave64) @ggml_flash_attention_f32_
   %padded_output_tile_count = index.add %output_tile_count, %c3 : index
   %output_group_count = index.div %padded_output_tile_count, %c4 : index
   kernel.launch.config workgroups(%query_tile_count, %query_head_count, %output_group_count) workgroup_size(%c256, %c1, %c1) : index
-} launch(%query_token_count: index, %key_value_token_count: index, %query: buffer, %key: buffer, %value: buffer, %mask: buffer, %gate: buffer, %output: buffer) where [range(%query_token_count, 1, 2048)] {
-  template.apply<@ggml.flash_attention.prefill.body>(%query_token_count, %key_value_token_count, %query, %key, %value, %mask, %gate, %output) : (index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+} launch(%query_token_count: index, %key_value_token_count: index, %query: buffer, %key: buffer, %value: buffer, %mask: buffer, %gate: buffer, %sinks: buffer, %output: buffer) where [range(%query_token_count, 1, 2048)] {
+  template.apply<@ggml.flash_attention.prefill.body>(%query_token_count, %key_value_token_count, %query, %key, %value, %mask, %gate, %sinks, %output) : (index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
