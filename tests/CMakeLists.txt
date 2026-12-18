@@ -967,6 +967,12 @@ if (TARGET ggml-hrx AND NOT GGML_BACKEND_DL)
     target_link_libraries(test-hrx-alias-order PRIVATE ggml-hrx ggml hrx::hrx loomc::loomc)
     target_include_directories(test-hrx-alias-order PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
     add_test(NAME test-hrx-alias-order COMMAND test-hrx-alias-order)
+    # host-only: the copy registrations are typed, so a CPY pinned in HRX device memory is claimed by the registry
+    # question and not the bare eager capability (fork #690 review); the pinned-buffer arm is in hrx-backend-test
+    add_executable(test-hrx-copy-device-claim test-hrx-copy-device-claim.cpp)
+    target_link_libraries(test-hrx-copy-device-claim PRIVATE ggml-hrx ggml hrx::hrx loomc::loomc)
+    target_include_directories(test-hrx-copy-device-claim PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
+    add_test(NAME test-hrx-copy-device-claim COMMAND test-hrx-copy-device-claim)
     # the same hazard at a root only a fused registration can take (the knob is read once per process)
     add_test(NAME test-hrx-alias-order-fused-only-root COMMAND test-hrx-alias-order --fused-only-root)
     set_tests_properties(test-hrx-alias-order-fused-only-root PROPERTIES

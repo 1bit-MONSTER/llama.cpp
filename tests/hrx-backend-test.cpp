@@ -10878,6 +10878,55 @@ static void run_hip_tensor_claim_checks() {
     ggml_backend_free(backend);
 }
 
+// fork #690 review: the "already placed in HRX device memory" rule in device_supports_op claimed ANY CPY on the bare
+// eager capability, while the strided-destination registration only takes F32. A non-F32 strided destination pinned in
+// device memory was therefore claimed, matched nothing and failed the graph as "unsupported HRX node". A CPY now
+// falls to the registry question; these are the two answers on a real device buffer.
+static void run_copy_device_memory_claim_checks() {
+    ggml_backend_t backend = ggml_backend_hrx_init(0);
+    REQUIRE(backend != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size         = 512 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+
+    ggml_tensor * source      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 4);
+    ggml_tensor * f16_backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 16, 4);
+    ggml_tensor * f16_strided = ggml_view_2d(ctx, f16_backing, 8, 4, 16 * sizeof(ggml_fp16_t), 0);
+    ggml_tensor * f32_backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 4);
+    ggml_tensor * f32_strided = ggml_view_2d(ctx, f32_backing, 8, 4, 16 * sizeof(float), 0);
+    ggml_tensor * f32_packed  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 4);
+    REQUIRE(source != nullptr && f16_backing != nullptr && f16_strided != nullptr && f32_backing != nullptr &&
+            f32_strided != nullptr && f32_packed != nullptr);
+
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    REQUIRE(buffer != nullptr);
+    // the destination views really are pinned in HRX device memory, which is the branch under test
+    REQUIRE(f16_strided->view_src != nullptr && f16_strided->buffer == buffer &&
+            ggml_backend_buffer_get_type(f16_strided->buffer) == ggml_backend_dev_buffer_type(ggml_backend_get_device(backend)));
+    REQUIRE(f32_strided->view_src != nullptr && f32_strided->buffer == buffer);
+    REQUIRE(f32_packed->buffer == buffer);
+
+    ggml_tensor * cpy_strided_f16 = ggml_cpy(ctx, source, f16_strided);
+    ggml_tensor * cpy_strided_f32 = ggml_cpy(ctx, source, f32_strided);
+    ggml_tensor * cpy_packed_f32  = ggml_cpy(ctx, source, f32_packed);
+    REQUIRE(cpy_strided_f16 != nullptr && cpy_strided_f32 != nullptr && cpy_packed_f32 != nullptr);
+
+    // the #690 review shape: before the fix this was claimed on the bare capability and failed the graph
+    REQUIRE(!ggml_backend_supports_op(backend, cpy_strided_f16));
+    // the strided F32 destination #690 added common.copy_strided_dest_device_f32 for (glm5-next pending-cache
+    // store) is still claimed -- the registry question answers yes for it on the pinned buffer
+    REQUIRE(ggml_backend_supports_op(backend, cpy_strided_f32));
+    // the ordinary pinned F32 destination keeps its common.copy_f32 route
+    REQUIRE(ggml_backend_supports_op(backend, cpy_packed_f32));
+
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
 static void run_zero_output_device_support_checks() {
     ggml_backend_t backend = ggml_backend_hrx_init(0);
     REQUIRE(backend != nullptr);
@@ -16662,6 +16711,7 @@ int main(int argc, char ** argv) {
     const std::vector<Case> device_cases = {
         { "zero_output_device_support", [] { run_zero_output_device_support_checks(); } },
         { "hip_tensor_claim", [] { run_hip_tensor_claim_checks(); } },
+        { "copy_device_memory_claim", [] { run_copy_device_memory_claim_checks(); } },
         { "scale_f32_device_support", [] { run_scale_f32_device_support_checks(); } },
         { "qwen_expert_table_partition_prefill_512_execution", [] { run_qwen_expert_table_partition_prefill_512_execution(false); } },
         { "qwen_expert_table_partition_prefill_512_skewed_execution", [] { run_qwen_expert_table_partition_prefill_512_execution(true); } },
