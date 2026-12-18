@@ -1361,6 +1361,12 @@ struct test_case {
         return false;
     }
 
+    // If true, a comparison whose two tensors are entirely NaN is expected: both backends must
+    // return NaN at every element. Any mixed NaN/finite result still fails the normal NaN check.
+    virtual bool allows_nan() {
+        return false;
+    }
+
     virtual float grad_eps() {
         return 1e-1f;
     }
@@ -1670,6 +1676,19 @@ struct test_case {
 
             std::vector<float> f1 = tensor_to_float(t1);
             std::vector<float> f2 = tensor_to_float(t2);
+
+            if (ud->tc->allows_nan()) {
+                bool all_nan = true;
+                for (size_t i = 0; i < f1.size(); i++) {
+                    if (!(std::isnan(f1[i]) && std::isnan(f2[i]))) {
+                        all_nan = false;
+                        break;
+                    }
+                }
+                if (all_nan) {
+                    return true;
+                }
+            }
 
             for (size_t i = 0; i < f1.size(); i++) {
                 // check for nans
@@ -11264,6 +11283,56 @@ struct test_flash_attn_ext_pad_nan : public test_flash_attn_ext {
     }
 };
 
+// Fully masked rows: every key has mask -INFINITY, so the softmax denominator is exactly zero.
+// The CPU reference writes zeros (S == 0 ? 0 : 1/S); each small-rows attention kernel must do the
+// same instead of dividing 0/0 -> NaN. The permuted view layout is the one that reaches
+// common.attention_strided_f32_f16; shapes pick the strided (d > 256), rows (kv <= 2048) and
+// rows_blocked (kv > 2048) kernel bodies.
+struct test_flash_attn_ext_fully_masked : public test_flash_attn_ext {
+    test_flash_attn_ext_fully_masked(int64_t hsk, int64_t hsv, int64_t nh, std::array<int64_t, 2> nr23,
+                                     int64_t kv, int64_t nb)
+        : test_flash_attn_ext(hsk, hsv, nh, nr23, kv, nb, /*mask =*/ true, /*sinks =*/ false, 0.0f, 0.0f,
+                              GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",fully_masked=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m), ggml_fp32_to_fp16(-INFINITY));
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
+// A NaN in Q with all keys visible must stay NaN on both backends (a NaN denominator is not the
+// zero denominator of a fully masked row; the guarded normalization must divide in the else case).
+struct test_flash_attn_ext_nan_q : public test_flash_attn_ext {
+    test_flash_attn_ext_nan_q(int64_t hsk, int64_t hsv, int64_t nh, std::array<int64_t, 2> nr23,
+                              int64_t kv, int64_t nb)
+        : test_flash_attn_ext(hsk, hsv, nh, nr23, kv, nb, /*mask =*/ true, /*sinks =*/ false, 0.0f, 0.0f,
+                              GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",nan_q=1";
+    }
+
+    bool allows_nan() override {
+        return true;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> mask_data(ggml_nelements(m), ggml_fp32_to_fp16(0.0f));
+        ggml_backend_tensor_set(m, mask_data.data(), 0, mask_data.size()*sizeof(ggml_fp16_t));
+        ggml_tensor * q = ggml_get_tensor(ctx, "q");
+        std::vector<float> q_data(ggml_nelements(q), NAN);
+        ggml_backend_tensor_set(q, q_data.data(), 0, q_data.size()*sizeof(float));
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -16400,6 +16469,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                                                             {0, 2, 1, 3}, false));
         }
     }
+
+    // Fully masked rows on each small-rows attention kernel body (strided d=320>256, rows kv=512<=2048,
+    // rows_blocked kv=2560>2048) and a NaN-in-Q case with all keys visible that must stay NaN on both
+    // backends. All use the permuted kv_view layout so the fast matchers decline and
+    // common.attention_strided_f32_f16 takes them.
+    test_cases.emplace_back(new test_flash_attn_ext_fully_masked(320, 256, 2, {1, 1}, 64, 2));
+    test_cases.emplace_back(new test_flash_attn_ext_fully_masked(128, 128, 2, {1, 1}, 512, 2));
+    test_cases.emplace_back(new test_flash_attn_ext_fully_masked(128, 128, 2, {1, 1}, 2560, 1));
+    test_cases.emplace_back(new test_flash_attn_ext_nan_q(128, 128, 2, {1, 1}, 512, 2));
 
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
