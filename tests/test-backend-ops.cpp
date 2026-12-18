@@ -7387,6 +7387,56 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// MUL_MAT_ID with expert weights beyond the f16 range (|w| up to 1e5), which a BF16 weight can hold
+// (upstream v1.2.0 test_mul_mat_id_wide_range; HRX narrows dense BF16/F32 weights for f16 WMMA staging)
+struct test_mul_mat_id_wide_range : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",wide_range=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "as"), -1e5f, 1e5f);
+    }
+};
+
+// MUL_MAT_ID with small expert weights: the f16 staging prescale for dense BF16/F32 weights keeps
+// the rounding below the 5e-4 NMSE bar for values far below the f16 normal range.
+struct test_mul_mat_id_small_weights : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",small_weights=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "as"), -1e-3f, 1e-3f);
+    }
+};
+
+// MUL_MAT_ID with mixed-scale expert weights: alternating experts at +-1e-3 and +-1e5, so the same
+// graph carries both the sub-small and the wide-range magnitudes.
+struct test_mul_mat_id_mixed_weights : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",mixed_weights=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        ggml_tensor * as = ggml_get_tensor(ctx, "as");
+        const size_t per_expert = (size_t) as->ne[0] * (size_t) as->ne[1];
+        std::vector<float> data(per_expert * (size_t) as->ne[2]);
+        std::mt19937 gen(0x5A17);
+        for (int64_t e = 0; e < as->ne[2]; ++e) {
+            const float scale = (e % 2 == 0) ? 1e-3f : 1e5f;
+            std::uniform_real_distribution<float> dist(-scale, scale);
+            for (size_t i = 0; i < per_expert; ++i) {
+                data[(size_t) e * per_expert + i] = dist(gen);
+            }
+        }
+        if (as->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(as, data.data(), 0, data.size() * sizeof(float));
+        } else {
+            std::vector<uint8_t> dataq(ggml_row_size(as->type, data.size()));
+            ggml_quantize_chunk(as->type, data.data(), dataq.data(), 0, data.size(), ggml_blck_size(as->type), nullptr);
+            ggml_backend_tensor_set(as, dataq.data(), 0, dataq.size());
+        }
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -15119,6 +15169,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16,     GGML_TYPE_BF16, 8, 2, false, 256,  1, 1024));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16,     GGML_TYPE_BF16, 8, 2, false, 256,  4, 1024));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16,      GGML_TYPE_BF16, 8, 2, false, 256, 32, 1024));
+    // BF16 weights beyond the f16 range keep it in the grouped paths
+    for (int n : {8, 64, 256}) {
+        test_cases.emplace_back(new test_mul_mat_id_wide_range(GGML_TYPE_BF16, GGML_TYPE_F32, 8, 2, false, 256, n, 1024));
+    }
+    // prescale precision for small and mixed-magnitude dense float experts (bf16 and f32)
+    for (ggml_type type_a : {GGML_TYPE_BF16, GGML_TYPE_F32}) {
+        for (int n : {8, 64, 256}) {
+            test_cases.emplace_back(new test_mul_mat_id_small_weights(type_a, GGML_TYPE_F32, 8, 2, false, 256, n, 1024));
+            test_cases.emplace_back(new test_mul_mat_id_mixed_weights(type_a, GGML_TYPE_F32, 8, 2, false, 256, n, 1024));
+        }
+    }
 
     // token-tile boundary coverage. With n_used == n_mats every token routes to every expert, so
     // each expert receives exactly n rows, with no dependence on the random draw. mul_mm_id is used
