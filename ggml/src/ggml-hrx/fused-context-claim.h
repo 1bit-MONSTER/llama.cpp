@@ -179,7 +179,8 @@ inline bool fused_context_claim(const ggml_tensor * op) {
             }
             const OpParams     imported = import_op_params(*op);
             const RopeParams * params   = op_params_as<RopeParams>(imported);
-            return params != nullptr && rope_params_supported_by_any_fusion(*params, op->ne[0]);
+            return params != nullptr && rope_head_count_supported(op->ne[1]) &&
+                   rope_params_supported_by_any_fusion(*params, op->ne[0]);
         }
         default:
             return false;

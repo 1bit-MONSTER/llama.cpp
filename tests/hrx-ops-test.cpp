@@ -9043,6 +9043,33 @@ static void run_lfm_head_rope_availability_checks() {
     }
 }
 
+// engine #3741: GLM-4.5-Air (glm4moe) rotates 96 query heads at head size 128, partial NEOX 64 dims,
+// freq_base 1e6. The matcher capped ne[1] at 64, so the graph was claimed (fused-context-claim.h only
+// checked params) and then failed at dispatch build ("unsupported HRX node 7: ROPE"). Host-tier: plans
+// the graph and reads the specialization; no device.
+static void run_rope_many_heads_schedule_checks() {
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+
+    ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 96, 2);
+    ggml_tensor * pos   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+    ggml_tensor * out   = ggml_rope_ext(ctx, input, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 0, 1000000.0f,
+                                       1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    REQUIRE(out != nullptr);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    REQUIRE(graph != nullptr);
+    ggml_build_forward_expand(graph, out);
+
+    require_kernel_subsequence(scheduled_kernel_sequence(graph), { "loom_libs:ggml_rope_f32" });
+    const ggml::hrx::KernelSpecialization specialization =
+        scheduled_kernel_specialization(graph, "loom_libs:ggml_rope_f32");
+    REQUIRE(specialization.compile_parameters.at("ggml.rope_f32.head_count") == "96");
+    ggml_free(ctx);
+}
+
 static void run_rope_set_rows_cpu_reference_case() {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
@@ -9207,6 +9234,8 @@ static void run_rope_set_rows_cpu_reference_case() {
     // MiniCPM3 rotates only the trailing 32 channels of each 96-channel query head.
     run_partial_rope_case(64, GGML_ROPE_TYPE_NEOX, 1, 96, 32, 40);
     run_partial_rope_case(64, GGML_ROPE_TYPE_NEOX, 512, 96, 32, 40);
+    // engine #3741: GLM-4.5-Air rotates 96 query heads at head size 128, partial NEOX 64 dims.
+    run_partial_rope_case(0, GGML_ROPE_TYPE_NEOX, 2, 128, 64, 96);
 
     auto run_view_set_rows_case = [&](int64_t view_token_count) {
         ggml_init_params params = {};
@@ -11767,6 +11796,7 @@ static void register_rmsnorm_and_scheduling_cases(Suite & suite) {
     suite.device_case("scheduled.rmsnorm_view_scale", [] { run_scheduled_hrx_rmsnorm_view_scale_case(); });
     suite.device_case("external_view_input_rmsnorm", [] { run_external_view_input_rmsnorm_case(); });
     suite.device_case("split_local_view_alias_import", [] { run_split_local_view_alias_import_case(); });
+    suite.host_case("rope.head96.glm4moe.schedule", [] { run_rope_many_heads_schedule_checks(); });
     suite.device_case("rope_set_rows.cpu_reference", [] { run_rope_set_rows_cpu_reference_case(); });
     for (const int64_t head_count : { 8, 32 }) {
         for (const int64_t token_count : { 1, 64 }) {

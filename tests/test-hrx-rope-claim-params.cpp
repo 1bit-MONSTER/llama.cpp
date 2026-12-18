@@ -70,20 +70,20 @@ RopeParams vision_rotation() {
 // (so the head-row and fed-by-an-op rules both hold) over a 64-wide head. Pre-fix the claim accepted the
 // vision rotation on shape alone and the node was then refused at dispatch build, which failed the whole
 // CLIP graph instead of running that node on the CPU.
-static void check_claim_for(bool vision, bool want_claimed) {
+static void check_claim_for(bool vision, bool want_claimed, int64_t head_count = 16, int64_t token_count = 784) {
     ggml_init_params params = { /*mem_size*/ 24 * 1024 * 1024, /*mem_buffer*/ nullptr, /*no_alloc*/ false };
     ggml_context *  ctx     = ggml_init(params);
     REQUIRE(ctx != nullptr);
 
     // 3-D, as the claim's fused_context_is_3d requires - the real node in #1467 is [64, 16, 784, 1], i.e. ne[3] == 1.
-    ggml_tensor * base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 16, 784);
+    ggml_tensor * base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, head_count, token_count);
     // fed-by-an-op is resolved through the view chain to its ROOT (fused_context_producer_op), so the view has
     // to sit on top of a tensor an op produced - a view of a leaf is GGML_OP_NONE and would make the claim false
     // for the wrong reason, which is what an earlier version of this test did.
-    ggml_tensor * ones = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 16, 784);
+    ggml_tensor * ones = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, head_count, token_count);
     ggml_tensor * mul  = ggml_mul(ctx, base, ones);
-    ggml_tensor * view = ggml_view_3d(ctx, mul, 64, 16, 784, mul->nb[1], mul->nb[2], 0);
-    ggml_tensor * pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, vision ? 3136 : 784);
+    ggml_tensor * view = ggml_view_3d(ctx, mul, 64, head_count, token_count, mul->nb[1], mul->nb[2], 0);
+    ggml_tensor * pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, vision ? token_count * 4 : token_count);
     ggml_tensor * rope = ggml_rope_ext(ctx, view, pos, nullptr, vision ? 32 : 64,
                                        vision ? GGML_ROPE_TYPE_VISION : GGML_ROPE_TYPE_NORMAL, 0, 1000000.0f, 1.0f,
                                        0.0f, 1.0f, 0.0f, 0.0f);
@@ -219,9 +219,27 @@ int main() {
         REQUIRE(!rope_params_supported_by_rope_set_rows(params, 128));
     }
 
+    // ROPE head-count bound shared by rope-claim-params.h, the matchers and the kernel configs:
+    // engine #3741: GLM-4.5-Air (glm4moe) rotates 96 query heads at head size 128; the old cap was 64.
+    {
+        REQUIRE(!rope_head_count_supported(-1));
+        REQUIRE(!rope_head_count_supported(0));
+        REQUIRE(rope_head_count_supported(1));
+        REQUIRE(rope_head_count_supported(8));
+        REQUIRE(rope_head_count_supported(64));   // the old cap stays inside the raised range
+        REQUIRE(rope_head_count_supported(65));   // pre-fix the first refused count
+        REQUIRE(rope_head_count_supported(96));   // GLM-4.5-Air query heads
+        REQUIRE(rope_head_count_supported(256));  // declared range upper bound
+        REQUIRE(!rope_head_count_supported(257)); // one past the declared range: JIT would refuse
+    }
+
     // The regression proper: the claim must refuse the vision rotation and keep the text one.
     check_claim_for(/*vision*/ true, /*want_claimed*/ false);
     check_claim_for(/*vision*/ false, /*want_claimed*/ true);
+    // engine #3741: the claim must take the 96-head GLM-4.5-Air query rotation and refuse a head count
+    // the raised kernel range cannot execute (falling back to the CPU instead of failing graph compute).
+    check_claim_for(/*vision*/ false, /*want_claimed*/ true, 96, 2);
+    check_claim_for(/*vision*/ false, /*want_claimed*/ false, 257, 2);
 
     std::printf("test-hrx-rope-claim-params: all requirements met\n");
     return 0;
