@@ -16,9 +16,6 @@
 #include <unordered_map>
 #include <vector>
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <nlohmann/json.hpp>
 
 namespace fs = std::filesystem;
@@ -127,7 +124,9 @@ struct qwen4exp_ple_sidecar::impl {
     fs::path dir;
     qwen4exp_ple_geometry g;
     float scale = 1.0f;
-    int fd = -1;
+    // payload read through a portable stream: ::open/pread/::close are POSIX (no <unistd.h> on Windows, fork CI
+    // windows jobs). All readers hold mutex or run on the single-threaded verify_all path.
+    mutable std::ifstream payload;
 
     mutable std::mutex mutex;
     mutable std::list<uint64_t> lru;   // front = most recent
@@ -139,31 +138,20 @@ struct qwen4exp_ple_sidecar::impl {
     size_t capacity = 512;
     mutable stats st;
 
-    ~impl() {
-        if (fd >= 0) {
-            ::close(fd);
-        }
-    }
-
     void read_page(uint64_t page_index, std::vector<unsigned char> & page) const {
         if (page_index >= g.page_count) {
             fail("page index " + std::to_string(page_index) + " is past page_count");
         }
         page.resize(g.page_bytes);
         const uint64_t off = page_index * g.page_bytes;
-        size_t got = 0;
-        while (got < g.page_bytes) {
-            const ssize_t r = ::pread(fd, page.data() + got, (size_t) (g.page_bytes - got), (off_t) (off + got));
-            if (r < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                fail("payload read failed at page " + std::to_string(page_index) + ": " + std::strerror(errno));
-            }
-            if (r == 0) {
-                fail("short payload read at page " + std::to_string(page_index));
-            }
-            got += (size_t) r;
+        payload.clear();
+        payload.seekg((std::streamoff) off, std::ios::beg);
+        if (!payload) {
+            fail("payload seek failed at page " + std::to_string(page_index));
+        }
+        payload.read((char *) page.data(), (std::streamsize) g.page_bytes);
+        if (payload.gcount() != (std::streamsize) g.page_bytes) {
+            fail("short payload read at page " + std::to_string(page_index));
         }
         ++st.pages_read;
         validate_page(page, page_index);
@@ -387,9 +375,9 @@ std::unique_ptr<qwen4exp_ple_sidecar> qwen4exp_ple_sidecar::open(const std::stri
     }
     im->scale = bf16_to_f32(load_le16(sb));
 
-    im->fd = ::open(ppath.c_str(), O_RDONLY | O_CLOEXEC);
-    if (im->fd < 0) {
-        fail("cannot open " + ppath.string() + ": " + std::strerror(errno));
+    im->payload.open(ppath, std::ios::binary);
+    if (!im->payload.is_open()) {
+        fail("cannot open " + ppath.string());
     }
 
     return std::unique_ptr<qwen4exp_ple_sidecar>(new qwen4exp_ple_sidecar(std::move(im)));
