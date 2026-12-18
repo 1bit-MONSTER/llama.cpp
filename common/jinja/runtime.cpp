@@ -1034,7 +1034,7 @@ value member_expression::execute_impl(context & ctx) const {
     return val;
 }
 
-value spread_expression::execute_impl(context &) const {
+[[noreturn]] value spread_expression::execute_impl(context &) const {
     throw std::runtime_error("Spread arguments must be handled by the call expression");
 }
 

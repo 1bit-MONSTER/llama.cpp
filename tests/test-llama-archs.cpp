@@ -1836,7 +1836,6 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 }
                 bool test_executed = false;
                 bool test_ok = true;
-                bool registry_skip = false;
                 if (!skip) {
                     for (ggml_backend_dev_t dev : dc.devs) {
                         if (std::find(unserved_devs.begin(), unserved_devs.end(), dev) == unserved_devs.end()) {
@@ -1845,7 +1844,6 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         // the device cannot run this arch at all, so the config is a skip with a reason rather than a
                         // failure - printed and counted per arch so a device-wide hole stays visible (engine#4083)
                         skip = true;
-                        registry_skip = true;
                         n_skipped_registry++;
                         skipped_registry_per_arch[llama_arch_name(arch)]++;
                         LOG("\n%s: skipped, no HRX dispatch registry for target %s (device-wide, first seen on %s; config %s)\n",
@@ -1970,7 +1968,6 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     // (engine#4083). Nothing else was checked for this row, so it must not count as executed.
                     test_executed = false;
                     test_ok = true;
-                    registry_skip = true;
                     unserved_target     = ud.no_registry;
                     if (unserved_first_arch.empty()) {
                         unserved_first_arch = llama_arch_name(arch);

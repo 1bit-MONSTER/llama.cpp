@@ -132,8 +132,9 @@ static bool wait_down(int port, int seconds) {
 }
 
 // router mode builds the command line for the instances it spawns from argv, so the test passes a real one
-static std::vector<char *> g_argv = { (char *) "test-server-instances" };
-static int                 g_argc = 1;
+static char                g_prog[] = "test-server-instances";
+static std::vector<char *> g_argv   = { g_prog };
+static int                 g_argc   = 1;
 
 struct instance {
     common_params        params;

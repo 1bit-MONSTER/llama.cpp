@@ -15,6 +15,7 @@
 
 #include "server-prefill.h"
 
+#include "../../src/llama-batch.h"
 #include "../../src/llama-ext.h"
 #include "log.h"
 
@@ -94,7 +95,10 @@ int32_t server_prefill_device::prefill(llama_context * ctx_tgt, const llama_batc
     llama_batch prefix = view;
     prefix.n_tokens    = k;
     const auto t_pre0 = std::chrono::steady_clock::now();
-    if (llama_decode(ctx.get(), prefix) != 0) {
+    // the legacy batch is imported exactly as llama_context::decode(const llama_batch &) does, then decoded through
+    // llama_process (llama_decode is deprecated in the batch_ext API)
+    llama_batch_compat compat(ctx.get(), prefix);
+    if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, compat.batch_ext) != 0) {
         LOG_WRN("prefill device decode failed (n = %d), using the main device\n", k);
         return 0;
     }

@@ -109,7 +109,7 @@ static void handle_clear(llama_server_handle * handle) {
 // declared here because signal_handler() below calls it
 void llama_server_terminate();
 
-static inline void signal_handler(int signal) {
+static inline void signal_handler(int) {
     if (is_terminating.test_and_set()) {
         // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
         // this is for better developer experience, we can remove when the server is stable enough

@@ -126,7 +126,8 @@ void llama_zha_dump_hook(ggml_tensor * t, const char * name, int il) {
         constexpr size_t       k_prefix_len      = sizeof("zha-readback.") - 1;
         if (strncmp(t->name, k_readback_prefix, k_prefix_len) != 0) {
             char renamed[GGML_MAX_NAME];
-            snprintf(renamed, sizeof(renamed), "%s%s", k_readback_prefix, t->name);
+            snprintf(renamed, sizeof(renamed), "%s%.*s", k_readback_prefix,
+                     (int) (sizeof(renamed) - k_prefix_len - 1), t->name);
             ggml_set_name(t, renamed);
         }
     }

@@ -180,19 +180,17 @@ int main(int argc, char ** argv) {
     check("the decoder adopts the cells the NPU filled", llama_kv_cells_adopt(ctx, uint32_t(P), 0));
 
     // the same question the NPU route answered: given `probe` at position P, which token comes next?
-    llama_batch b = llama_batch_init(1, 0, 1);
-    b.n_tokens = 1;
-    b.token[0] = probe;
-    b.pos[0] = llama_pos(P);
-    b.n_seq_id[0] = 1;
-    b.seq_id[0][0] = 0;
-    b.logits[0] = 1;
+    llama_batch_ext * b = llama_batch_ext_init(ctx);
+    const int32_t b_idx = llama_batch_ext_add_token(b, 0, probe);
+    llama_pos b_pos = llama_pos(P);
     int32_t got = -1;
-    if (llama_decode(ctx, b) == 0) {
+    if (b_idx >= 0 && llama_batch_ext_set_pos(b, b_idx, &b_pos) &&
+        llama_batch_ext_set_output_logits(b, b_idx, true) &&
+        llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0) {
         const float * lg = llama_get_logits_ith(ctx, 0);
         got = int32_t(std::max_element(lg, lg + llama_vocab_n_tokens(llama_model_get_vocab(model))) - lg);
     }
-    llama_batch_free(b);
+    llama_batch_ext_free(b);
     check("a decoder on the NPU's K/V reproduces the NPU's own next token", got >= 0 && got == want,
           "decoder=" + std::to_string(got) + " npu=" + std::to_string(want));
 

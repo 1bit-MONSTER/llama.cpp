@@ -79,9 +79,8 @@ struct Udmabuf {
 int main(int argc, char ** argv) {
     std::string model_path;
     uint32_t n_ctx = 512;
-    bool have_m = false;
     for (int i = 1; i < argc; i++) {
-        if (!std::strcmp(argv[i], "-m") && i + 1 < argc) { model_path = argv[++i]; have_m = true; }
+        if (!std::strcmp(argv[i], "-m") && i + 1 < argc) { model_path = argv[++i]; }
         else if (!std::strcmp(argv[i], "--ctx") && i + 1 < argc) n_ctx = uint32_t(std::atoi(argv[++i]));
     }
     // The ctest runs this with no arguments and reads KVSHARE_TEST_GGUF at RUN time -- `$ENV{}` in a CMake command is

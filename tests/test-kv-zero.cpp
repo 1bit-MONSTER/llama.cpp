@@ -134,7 +134,8 @@ static void test_chunked_repair() {
     REQUIRE(!c.all_zero());
     REQUIRE(llama_kv_zero_fill(c.buf, c.ctx, "test"));
     REQUIRE(c.all_zero());
-    std::printf("chunked repair over %zu MiB\n", (2 * 3 * 1024 * 1024) / 1024 / 1024);
+    const size_t mib = (size_t) (2 * 3 * 1024 * 1024) / 1024 / 1024;
+    std::printf("chunked repair over %zu MiB\n", mib);
 }
 
 int main() {

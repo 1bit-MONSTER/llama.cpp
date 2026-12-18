@@ -565,6 +565,8 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .fast_greedy = */ false,
+        /* .fast_greedy_mask = */ {},
     };
 
     {
@@ -677,6 +679,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .fast_greedy = */ gsmpl->fast_greedy,
+        /* .fast_greedy_mask = */ gsmpl->fast_greedy_mask,
     };
 }
 
