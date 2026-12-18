@@ -48,6 +48,22 @@ static ggml_backend_buffer_type_t repack_buft() {
     return nullptr;
 }
 
+// The repack buffer type exists in every GGML_USE_CPU_REPACK build, but its tensor traits are only populated for
+// CPUs with the kernels (x86 needs AVX2, see ggml_repack_get_optimal_repack_type): without one init_tensor leaves
+// tensor->extra null and set_tensor would call through it (Windows x64 baseline, GGML_NATIVE=OFF: SEGFAULT).
+static bool repack_traits_available(ggml_backend_buffer_type_t repack, ggml_type type) {
+    ggml_init_params ip = { 4 * 1024 * 1024, nullptr, true };
+    ggml_context * c = ggml_init(ip);
+    ggml_tensor * t = ggml_new_tensor_2d(c, type, 64, 256);
+    ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors_from_buft(c, repack);
+    const bool ok = b != nullptr && t->extra != nullptr;
+    if (b != nullptr) {
+        ggml_backend_buffer_free(b);
+    }
+    ggml_free(c);
+    return ok;
+}
+
 // max |a - b| / max |b| over the output
 static int run_case(ggml_backend_t cpu, ggml_backend_buffer_type_t repack, ggml_type type, int64_t k, int64_t n,
                     int64_t m, int64_t row_pad) {
@@ -117,6 +133,10 @@ int main() {
     ggml_backend_buffer_type_t repack = repack_buft();
     if (repack == nullptr) {
         std::printf("SKIP no CPU repack buffer type in this build\n");
+        return 0;
+    }
+    if (!repack_traits_available(repack, GGML_TYPE_Q4_0) || !repack_traits_available(repack, GGML_TYPE_IQ4_NL)) {
+        std::printf("SKIP no CPU repack tensor traits for Q4_0/IQ4_NL on this CPU\n");
         return 0;
     }
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
