@@ -103,7 +103,7 @@ static void log_set_rows_reject(Status *      status,
 }
 
 static bool is_rope_shape(const Value & value) {
-    return value.ne[0] >= 4 && value.ne[0] <= 1024 && value.ne[0] % 4 == 0 && value.ne[1] >= 1 && value.ne[1] <= 64 &&
+    return value.ne[0] >= 4 && value.ne[0] <= 1024 && value.ne[0] % 4 == 0 && rope_head_count_supported(value.ne[1]) &&
            value.ne[2] >= 1 && value.ne[2] <= kUbatchMaxTokens && value.ne[3] == 1;
 }
 

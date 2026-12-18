@@ -43,6 +43,19 @@
 
 namespace ggml::hrx {
 
+// The standalone ROPE matchers and kernels share this head-count bound. The kernels declare
+// `config.decl @ggml.rope_f32.head_count ... range(1, 256)` (and the rope_set_rows / rope_concat
+// equivalents); the matcher must not accept a count the JIT would refuse, and the claim must not
+// keep a node on HRX that neither matcher takes. engine #3741: GLM-4.5-Air (glm4moe) has 96 query
+// heads, so the old 64 cap (mirroring the kernels' previous range) left its query ROPE unclaimed by
+// the standalone matcher while the claim still took it, and the first decode graph failed with
+// "unsupported HRX node 7: ROPE" instead of placing the node.
+inline constexpr int64_t kRopeMaxHeadCount = 256;
+
+inline bool rope_head_count_supported(int64_t head_count) {
+    return head_count >= 1 && head_count <= kRopeMaxHeadCount;
+}
+
 // llm/dispatch-attention-qkv.cpp: the per-head rotation consumed by the attention fusions.
 inline bool rope_params_supported_by_attention_fusion(const RopeParams & params, int64_t head_size) {
     // AMD's rebase added the n_offs guard to the matcher's inlined copy; it belongs HERE, in the predicate the

@@ -13598,6 +13598,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I32, { 128, 32, 8, 1 }, GGML_ROPE_TYPE_IMROPE));
+    // engine #3741: GLM-4.5-Air query head count (96) on the fused ROPE+SET_ROWS path, partial NEOX 64 dims.
+    test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F16, GGML_TYPE_I64, { 128, 96, 8, 1 }, GGML_ROPE_TYPE_NEOX, 64));
     // M-RoPE whose sections leave every pair on p_t (Qwen3.8-27B DFlash2: {64,0,0,0} at n_dims 128, 32 q / 8 kv heads)
     for (int64_t ne1 : {32, 8}) {
         for (int64_t ne2 : {2, 512}) {
@@ -16074,6 +16076,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rope(type, {256, 16, 512, 1},  64, GGML_ROPE_TYPE_IMROPE, 512, 1.0f, 0.0f, 1.0f, false, 0, true)); // qwen3.5 4B
         test_cases.emplace_back(new test_rope(type, {256,  8, 512, 1}, 256, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, false, 0, true)); // gemma4 E2B sliding
         test_cases.emplace_back(new test_rope(type, {512,  8, 512, 1}, 128, GGML_ROPE_TYPE_NEOX,   512, 1.0f, 0.0f, 1.0f, true,  0, true)); // gemma4 E4B global
+    }
+    // engine #3741: GLM-4.5-Air (glm4moe) rotates 96 query heads at head size 128, partial NEOX 64 dims,
+    // freq_base 1e6. The matcher and rope_f32 kernel capped head_count at 64, so this shape was claimed and
+    // then failed graph compute ("unsupported HRX node: ROPE"). Decode (2 tokens) and prefill (512 tokens).
+    for (int64_t ne2 : {2, 512}) {
+        test_cases.emplace_back(new test_rope(GGML_TYPE_F32, {128, 96, ne2, 1}, 64, GGML_ROPE_TYPE_NEOX, 512,
+                                              1.0f, 0.0f, 1.0f, false, 0, true, false, 0, 0, 1000000.0f));
     }
 
     for (int v : { 0, 1, 2, 3, 16 }) {
