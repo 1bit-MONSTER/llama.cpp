@@ -392,6 +392,13 @@ static bool match_mul_mat_id_scaled_dispatch(const DispatchMatchContext & contex
     if (route_stride < 8 || route_stride > 512) {
         return false;
     }
+    // The kernel binds route_ids with byte_count and reads route_count entries on every token row through route_stride;
+    // require the exact span (as the 3-input expert-scale matcher does) rather than a view whose byte_count is shorter.
+    const size_t expected_id_bytes = (static_cast<size_t>(root.token_count) - 1) * root.route_ids->nb[1] +
+                                      static_cast<size_t>(root.route_count) * sizeof(int32_t);
+    if (root.route_ids->byte_count != expected_id_bytes) {
+        return false;
+    }
 
     CommandPlanMoeRoutingBundle routing_bundle;
     if (!common_mul_mat_id_ensure_moe_routing_bundle(context, root, dispatch_match, routing_bundle)) {
