@@ -1,5 +1,7 @@
 #pragma once
 
+#include "llama.h"
+
 #include <string>
 
 struct llama_model_loader;
@@ -14,6 +16,6 @@ struct llama_model_loader;
 // place (or "" when every one of them can). It never reads tensor data: the facts come from the loader's metadata map.
 // Reason it exists: BACKLOG, pi-catalog 12-13 14:00 / CORRECTED 14:37 -- a Q2_0 expert pack loaded 63 GB, said
 // `model loaded`, and died with `ggml_abort` in `ggml_backend_sched_alloc_graph` on the first decode.
-bool llama_hrx_strict_requested();
+LLAMA_API bool llama_hrx_strict_requested();
 
-std::string llama_hrx_expert_admission_refusal(const llama_model_loader & ml);
+LLAMA_API std::string llama_hrx_expert_admission_refusal(const llama_model_loader & ml);
