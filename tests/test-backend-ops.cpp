@@ -15249,6 +15249,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_mixed_weights(type_a, GGML_TYPE_F32, 8, 2, false, 256, n, 1024));
         }
     }
+    // decode token counts (n < 8; the decode kernel takes n <= 4, the rest reach the wmma path)
+    for (ggml_type type_a : {GGML_TYPE_BF16, GGML_TYPE_F32}) {
+        for (int n : {1, 2, 4}) {
+            test_cases.emplace_back(new test_mul_mat_id_wide_range(type_a, GGML_TYPE_F32, 8, 2, false, 256, n, 1024));
+        }
+        for (int n : {1, 4}) {
+            test_cases.emplace_back(new test_mul_mat_id_small_weights(type_a, GGML_TYPE_F32, 8, 2, false, 256, n, 1024));
+            test_cases.emplace_back(new test_mul_mat_id_mixed_weights(type_a, GGML_TYPE_F32, 8, 2, false, 256, n, 1024));
+        }
+    }
 
     // token-tile boundary coverage. With n_used == n_mats every token routes to every expert, so
     // each expert receives exactly n rows, with no dependence on the random draw. mul_mm_id is used
