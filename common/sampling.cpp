@@ -796,7 +796,12 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     // element". With GGML_HRX_NAN_CONTINUE set, substitute -inf and carry on: -inf makes those
     // vocab entries unsampleable while leaving the rest of the distribution intact, so a long
     // run survives. Off by default, so the guard's own default remains a hard abort.
-    {
+    //
+    // The scan reads the host logits buffer and belongs to the CPU sampling path. When a backend sampler has already
+    // selected this row's token, the logits stay on the backend (the host row is not filled) and the branch below
+    // returns that token without running the CPU chain; scanning the unfilled row aborted on NaN bits (hosted Server
+    // ubuntu run 50229374509, test_slot_restore_draft_state, 1 NaN of 512 at index 1). Skip it for those rows.
+    if (llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
         float * logits = llama_get_logits_ith(ctx, idx);
         if (logits != nullptr) {
             const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
