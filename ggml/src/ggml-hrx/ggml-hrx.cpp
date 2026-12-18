@@ -1,4 +1,7 @@
 #include "dispatch_registration/common/dispatch-get-rows-support.h"
+#include "dispatch_registration/dispatch-registry.h"
+#include "dispatch_registration/llm/ssm-scan-support.h"
+#include "ssm-scan-state-copy-claim.h"
 #include "dispatch_registration/common/dispatch-small-rows.h"
 #include "dispatch_registration/common/moe-placement-guard.h"
 #include "ggml-hrx.h"
@@ -1396,6 +1399,7 @@ static bool eager_capability_declared(enum ggml_op op) {
         // graph, which is what made every qwen35 prompt batch above 512 tokens return -3 (engine #389).
         case GGML_OP_NONE:
         case GGML_OP_ADD:
+        case GGML_OP_ARANGE:
         case GGML_OP_ADD_ID:
         case GGML_OP_ARGSORT:
         case GGML_OP_CLAMP:
@@ -1425,6 +1429,7 @@ static bool eager_capability_declared(enum ggml_op op) {
         case GGML_OP_SET_ROWS:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_SSM_CONV:
+        case GGML_OP_SSM_SCAN:
         case GGML_OP_SUM_ROWS:
         case GGML_OP_TRANSPOSE:
         case GGML_OP_UNARY:
@@ -1874,6 +1879,261 @@ static bool supported_unary_f32_tensor(const ggml_tensor * op) {
     return ggml::hrx::unary_kind_supported(unary_kind);
 }
 
+// The rollback-snapshot conv state store's slot-order cast (llama-graph.cpp build_conv_state_store):
+//   arange(0,K,1) -> scale_bias(-1,K-1) -> cast(I32)
+// The dispatch matcher requires that producer chain, so the standalone one-node oracle inside this
+// function cannot see it; claim the node here from the ggml tensor chain (device_supports_op), and let
+// the real matcher execute it in the full graph. Every other F32->I32 cast stays on the CPU.
+// The SSM_SCAN state-store copy into a gap-strided recurrent cache view (mem_size > n_seqs, e.g. the
+// 4-slot unified-KV route). Like the conv slot cast, the dispatch matcher requires the source view's
+// SSM_SCAN producer chain, which the standalone one-node oracle cannot see; claim it from the ggml
+// tensor chain here (and decline when either registration is disabled).
+}  // namespace
+
+namespace ggml::hrx {
+
+bool ssm_scan_state_copy_claim_supported(const ggml_tensor * op, bool scan_on_hrx) {
+    if (!scan_on_hrx) {
+        return false;
+    }
+    if (ggml::hrx::dispatch_name_disabled("common.copy_strided_dest_f32") ||
+        ggml::hrx::dispatch_name_disabled("llm.ssm_scan.f32")) {
+        return false;
+    }
+    if (op == nullptr || op->op != GGML_OP_CPY || op->type != GGML_TYPE_F32 || op->src[0] == nullptr ||
+        op->src[1] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * source = op->src[0];
+    const ggml_tensor * target = op->src[1];
+    if (source->type != GGML_TYPE_F32 || target->type != GGML_TYPE_F32 || !ggml_is_contiguous(source) ||
+        source->ne[3] != 1 || target->ne[3] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (source->ne[i] != target->ne[i] || target->ne[i] != op->ne[i]) {
+            return false;
+        }
+    }
+    if (target->nb[0] != sizeof(float) || target->nb[1] != static_cast<size_t>(target->ne[0]) * sizeof(float) ||
+        target->nb[1] % sizeof(float) != 0 || target->nb[2] % sizeof(float) != 0 || target->nb[2] == 0 ||
+        !ggml_are_same_shape(target, op)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (op->nb[i] != target->nb[i]) {
+            return false;
+        }
+    }
+    // A packed destination belongs to the existing copy_f32 matcher.
+    if (ggml_is_contiguous(target)) {
+        return false;
+    }
+    // Mirror the matcher's producer chain exactly: one VIEW step directly on the SSM_SCAN output.
+    if (source->view_src == nullptr || source->view_src->op != GGML_OP_SSM_SCAN) {
+        return false;
+    }
+    // Distinct storage: the source tail view and the destination cache view do not share a storage root.
+    const ggml_tensor * target_root = target;
+    while (target_root->view_src != nullptr) {
+        target_root = target_root->view_src;
+    }
+    if (target_root == source || target_root == source->view_src) {
+        return false;
+    }
+    if (target->ne[0] <= 0 || target->ne[1] <= 0 || target->ne[2] <= 0 ||
+        (target->ne[2] > 1 && source->nb[2] != source->nb[1] * static_cast<size_t>(source->ne[1]))) {
+        return false;
+    }
+    const int64_t max_elems_i = static_cast<int64_t>(ggml::hrx::kSsmScanMaxElements) - 1;
+    const uint64_t max_elems  = static_cast<uint64_t>(max_elems_i);
+    uint64_t element_count    = 1;
+    const auto stride_elements = [max_elems](uint64_t bytes, uint64_t & out) {
+        if (bytes % sizeof(float) != 0) {
+            return false;
+        }
+        out = bytes / sizeof(float);
+        return out <= max_elems;
+    };
+    uint64_t s_nb1 = 0, s_nb2 = 0, d_nb1 = 0, d_nb2 = 0;
+    if (!stride_elements(source->nb[1], s_nb1) || !stride_elements(source->nb[2], s_nb2) ||
+        !stride_elements(target->nb[1], d_nb1) || !stride_elements(target->nb[2], d_nb2)) {
+        return false;
+    }
+    for (const int64_t factor : { target->ne[0], target->ne[1], target->ne[2] }) {
+        const uint64_t f = static_cast<uint64_t>(factor);
+        if (factor <= 0 || static_cast<uint64_t>(factor) > max_elems || element_count > max_elems / f) {
+            return false;
+        }
+        element_count *= f;
+    }
+    if (ggml_nelements(source) <= 0 || ggml_nelements(source) > max_elems_i ||
+        ggml_nelements(source) != ggml_nelements(target) ||
+        ggml_nelements(source) != static_cast<int64_t>(element_count)) {
+        return false;
+    }
+    const uint64_t max_src = (static_cast<uint64_t>(target->ne[0]) - 1) +
+                             (static_cast<uint64_t>(target->ne[1]) - 1) * s_nb1 +
+                             (static_cast<uint64_t>(target->ne[2]) - 1) * s_nb2;
+    const uint64_t max_dst = (static_cast<uint64_t>(target->ne[0]) - 1) +
+                             (static_cast<uint64_t>(target->ne[1]) - 1) * d_nb1 +
+                             (static_cast<uint64_t>(target->ne[2]) - 1) * d_nb2;
+    if (max_src > max_elems || max_dst > max_elems) {
+        return false;
+    }
+    const size_t max_bytes = max_elems * sizeof(float);
+    if (ggml_nbytes(source) == 0 || ggml_nbytes(source) > max_bytes || ggml_nbytes(op) == 0 ||
+        ggml_nbytes(op) > max_bytes) {
+        return false;
+    }
+    return true;
+}
+
+}  // namespace ggml::hrx
+
+namespace {
+
+static bool conv_slot_order_cast_supported(const ggml_tensor * op) {
+    // A supports_op claim for a node that one registration executes must decline when that registration is
+    // disabled, or the node stays on HRX with no dispatch ("unsupported HRX node", engine #2146/#2639). The
+    // cast depends on the arange and scale_bias matchers staying on HRX too: if either falls back to the CPU,
+    // the producer chain is outside the HRX graph and the cast matcher declines.
+    if (ggml::hrx::dispatch_name_disabled("common.cast_f32_i32") ||
+        ggml::hrx::dispatch_name_disabled("common.arange_f32") ||
+        ggml::hrx::dispatch_name_disabled("common.scale_f32")) {
+        return false;
+    }
+    if (op == nullptr || op->op != GGML_OP_CPY || op->type != GGML_TYPE_I32 || !ggml_is_contiguous(op) ||
+        op->ne[1] != 1 || op->ne[2] != 1 || op->ne[3] != 1 || op->src[0] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * scale = op->src[0];
+    if (scale->op != GGML_OP_SCALE || scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) ||
+        scale->ne[1] != 1 || scale->ne[2] != 1 || scale->ne[3] != 1 || scale->src[0] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * arange = scale->src[0];
+    if (arange->op != GGML_OP_ARANGE || arange->type != GGML_TYPE_F32 || arange->ne[1] != 1 || arange->ne[2] != 1 ||
+        arange->ne[3] != 1 || op->ne[0] != scale->ne[0] || scale->ne[0] != arange->ne[0]) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(arange, 0) != 0.0f || ggml_get_op_params_f32(arange, 1) != static_cast<float>(arange->ne[0]) ||
+        ggml_get_op_params_f32(arange, 2) != 1.0f) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(scale, 0) != -1.0f ||
+        ggml_get_op_params_f32(scale, 1) != static_cast<float>(scale->ne[0] - 1)) {
+        return false;
+    }
+    return ggml_nbytes(op) == static_cast<size_t>(scale->ne[0]) * sizeof(int32_t) &&
+           ggml_nbytes(scale) == static_cast<size_t>(scale->ne[0]) * sizeof(float);
+}
+
+static bool ssm_scan_tensor_supported(const ggml_tensor * op) {
+    if (op == nullptr || op->op != GGML_OP_SSM_SCAN) {
+        return false;
+    }
+    const ggml_tensor * s   = op->src[0];
+    const ggml_tensor * x   = op->src[1];
+    const ggml_tensor * dt  = op->src[2];
+    const ggml_tensor * A   = op->src[3];
+    const ggml_tensor * B   = op->src[4];
+    const ggml_tensor * C   = op->src[5];
+    const ggml_tensor * ids = op->src[6];
+    if (s == nullptr || x == nullptr || dt == nullptr || A == nullptr || B == nullptr || C == nullptr ||
+        ids == nullptr) {
+        return false;
+    }
+    ggml::hrx::ssm_scan_facts f;
+    f.k_planes = ggml_get_op_params_i32(op, 0);
+    f.all_f32 = s->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32 &&
+                A->type == GGML_TYPE_F32 && B->type == GGML_TYPE_F32 && C->type == GGML_TYPE_F32 &&
+                op->type == GGML_TYPE_F32;
+    f.s_contiguous  = ggml_is_contiguous(s);
+    f.dt_contiguous = ggml_is_contiguous(dt);
+    f.a_contiguous  = ggml_is_contiguous(A);
+    f.x_inner_ok    = x->nb[0] == sizeof(float) && x->nb[1] == static_cast<size_t>(x->ne[0]) * sizeof(float);
+    f.b_inner_ok    = B->nb[0] == sizeof(float) && B->nb[1] == static_cast<size_t>(B->ne[0]) * sizeof(float);
+    f.c_inner_ok    = C->nb[0] == sizeof(float) && C->nb[1] == static_cast<size_t>(C->ne[0]) * sizeof(float);
+    bool bc_same = true;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        bc_same = bc_same && B->ne[i] == C->ne[i];
+    }
+    f.b_c_same_shape = bc_same;
+    auto stride_elements = [](const ggml_tensor * tensor, int axis, uint64_t & out) {
+        if (tensor->nb[axis] % sizeof(float) != 0) {
+            return false;
+        }
+        const uint64_t elements = tensor->nb[axis] / sizeof(float);
+        if (elements > static_cast<uint64_t>(ggml::hrx::kSsmScanMaxElements)) {
+            return false;
+        }
+        out = elements;
+        return true;
+    };
+    f.xbc_strides_ok = stride_elements(x, 2, f.x_tok) && stride_elements(x, 3, f.x_seq) &&
+                       stride_elements(B, 2, f.b_tok) && stride_elements(B, 3, f.b_seq) &&
+                       stride_elements(C, 2, f.c_tok) && stride_elements(C, 3, f.c_seq);
+    f.ids_ok = ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ggml_is_contiguous(ids) &&
+               ids->ne[1] == 1 && ids->ne[2] == 1 && ids->ne[3] == 1;
+
+    f.d_state     = s->ne[0];
+    f.head_dim    = s->ne[1];
+    f.n_head      = s->ne[2];
+    f.state_slots = s->ne[3];
+    f.n_tok       = x->ne[2];
+    f.n_seqs      = x->ne[3];
+    f.n_group     = B->ne[1];
+    f.a_ne0       = A->ne[0];
+    f.shapes_ok   = s->ne[0] > 0 && s->ne[1] > 0 && s->ne[2] > 0 && s->ne[3] > 0 &&
+                    x->ne[0] == f.head_dim && x->ne[1] == f.n_head && B->ne[0] == f.d_state &&
+                    B->ne[1] == f.n_group && B->ne[2] == f.n_tok && B->ne[3] == f.n_seqs &&
+                    C->ne[0] == f.d_state && C->ne[1] == f.n_group && C->ne[2] == f.n_tok &&
+                    C->ne[3] == f.n_seqs && dt->ne[0] == f.n_head && dt->ne[1] == f.n_tok &&
+                    dt->ne[2] == f.n_seqs && dt->ne[3] == 1 && A->ne[1] == f.n_head &&
+                    (A->ne[0] == 1 || A->ne[0] == f.d_state) && A->ne[2] == 1 && A->ne[3] == 1 &&
+                    ids->ne[0] == f.n_seqs && op->ne[1] == 1 && op->ne[2] == 1 && op->ne[3] == 1 &&
+                    ggml_is_contiguous(op);
+    f.output_ok = f.shapes_ok;
+    if (f.output_ok) {
+        const uint64_t max_elems = static_cast<uint64_t>(ggml::hrx::kSsmScanMaxElements);
+        auto product = [max_elems](std::initializer_list<int64_t> factors, uint64_t & result) {
+            uint64_t acc = 1;
+            for (const int64_t factor : factors) {
+                if (factor <= 0 || static_cast<uint64_t>(factor) > max_elems ||
+                    acc > max_elems / static_cast<uint64_t>(factor)) {
+                    return false;
+                }
+                acc *= static_cast<uint64_t>(factor);
+            }
+            result = acc;
+            return true;
+        };
+        uint64_t y_elems = 0;
+        uint64_t state_elems = 0;
+        f.output_ok = product({ f.head_dim, f.n_head, f.n_tok, f.n_seqs }, y_elems) &&
+                      product({ f.d_state, f.head_dim, f.n_head, f.n_seqs }, state_elems);
+        if (f.output_ok) {
+            const uint64_t k_planes = f.k_planes >= 1 ? static_cast<uint64_t>(f.k_planes) : 0;
+            f.output_ok = f.k_planes >= 1 && k_planes <= max_elems && y_elems <= max_elems &&
+                          state_elems <= max_elems &&
+                          k_planes <= (max_elems + state_elems) / state_elems &&
+                          op->ne[0] > 0 &&
+                          static_cast<uint64_t>(op->ne[0]) == y_elems + k_planes * state_elems;
+        }
+    }
+    const uint64_t max_bytes = static_cast<uint64_t>(ggml::hrx::kSsmScanMaxElements) * sizeof(float);
+    auto binding_fits = [max_bytes](const ggml_tensor * tensor) {
+        const size_t bytes = ggml_nbytes(tensor);
+        return bytes > 0 && bytes % sizeof(float) == 0 && bytes <= max_bytes;
+    };
+    const size_t ids_bytes = ggml_nbytes(ids);
+    f.extents_ok = binding_fits(s) && binding_fits(x) && binding_fits(dt) && binding_fits(A) &&
+                   binding_fits(B) && binding_fits(C) && binding_fits(op) && ids_bytes > 0 &&
+                   ids_bytes % sizeof(int32_t) == 0 && ids_bytes <= max_bytes;
+    return ggml::hrx::ssm_scan_facts_supported(f);
+}
+
 static bool supported_full_max_pool_1d_f32_tensor(const ggml_tensor * op) {
     if (op == nullptr) {
         return false;
@@ -1901,6 +2161,14 @@ static bool supported_full_max_pool_1d_f32_tensor(const ggml_tensor * op) {
     return f32_values && contiguous_values && full_row && matching_rows && max_pool && exact_window && bounded;
 }
 
+static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op);
+
+static bool ssm_scan_state_copy_supported(ggml_backend_dev_t device, const ggml_tensor * op) {
+    const ggml_tensor * scan = (op != nullptr && op->src[0] != nullptr) ? op->src[0]->view_src : nullptr;
+    const bool scan_on_hrx = scan != nullptr && scan->op == GGML_OP_SSM_SCAN && device_supports_op(device, scan);
+    return ggml::hrx::ssm_scan_state_copy_claim_supported(op, scan_on_hrx);
+}
+
 // HOW A NODE EARNS ITS PLACEMENT, and there are THREE mechanisms in this function with no marker between them
 // (engine#2639, which is engine#2146 arriving through a shape rather than a name):
 //
@@ -1926,6 +2194,20 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
     }
     if (!ggml::hrx::moe_tail_claimable(device, op)) {
         return false;
+    }
+    if (op->op == GGML_OP_CPY && conv_slot_order_cast_supported(op)) {
+        return true;
+    }
+    if (op->op == GGML_OP_CPY && ssm_scan_state_copy_supported(device, op)) {
+        return true;
+    }
+    if (op->op == GGML_OP_SSM_SCAN && !ssm_scan_tensor_supported(op)) {
+        // The in-tree Loom kernels need d_state % 32 == 0 and only the scalar-A form takes K > 1. The HIP
+        // add-on still serves K = 1 shapes outside that set (it is asked by the registry tail below), but no
+        // matcher serves K > 1 there, so decline before the tail.
+        if (ggml_get_op_params_i32(op, 0) != 1) {
+            return false;
+        }
     }
     // The replay form of GATED_DELTA_NET (src[6..9], upstream #31669) has no HRX dispatch: every matcher takes the
     // 6-source form. llama_context asks this to keep the snapshot rollback for qwen35 / qwen35moe on HRX.

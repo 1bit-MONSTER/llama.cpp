@@ -216,6 +216,18 @@ json op_params_json(const OpParams & params) {
                     { "kind", "im2col" }, { "s0", value.s0 }, { "s1", value.s1 }, { "p0", value.p0 },
                     { "p1", value.p1 },   { "d0", value.d0 }, { "d1", value.d1 }, { "is_2d", value.is_2d },
                 };
+            } else if constexpr (std::is_same_v<T, SsmScanParams>) {
+                return {
+                    { "kind", "ssm_scan" },
+                    { "k", value.k },
+                };
+            } else if constexpr (std::is_same_v<T, ArangeParams>) {
+                return {
+                    { "kind", "arange" },
+                    { "start", value.start },
+                    { "stop", value.stop },
+                    { "step", value.step },
+                };
             }
         },
         params);
@@ -277,6 +289,12 @@ OpParams parse_op_params(const json & item) {
     }
     if (kind == "upscale") {
         return UpscaleParams{ item.value("mode_flags", 0) };
+    }
+    if (kind == "ssm_scan") {
+        return SsmScanParams{ item.value("k", 1) };
+    }
+    if (kind == "arange") {
+        return ArangeParams{ item.value("start", 0.0f), item.value("stop", 0.0f), item.value("step", 1.0f) };
     }
     if (kind == "rope") {
         std::array<int, GGML_MROPE_SECTIONS> sections = {};

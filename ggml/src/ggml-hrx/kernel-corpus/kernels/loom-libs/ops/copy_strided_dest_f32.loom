@@ -1,0 +1,74 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// F32 copy from a packed 3-D source to a strided 3-D destination, as the SSM_SCAN state store
+// writes its rollback planes into the recurrent cache when mem_size > n_seqs (the 4-slot unified-KV
+// route): destination element at (i0, i1, i2) comes from source (i0, i1, i2):
+//   src_off = i0 + i1 * src_nb1 + i2 * src_nb2
+//   dst_off = i0 + i1 * dst_nb1 + i2 * dst_nb2
+// The existing copy matcher only handles packed destinations; this is the strided-destination form
+// restricted by its matcher to the SSM_SCAN state-store chain.
+
+amdgpu.target<gfx11-generic> @ggml_copy_strided_dest_f32_gfx11_wave32 {subgroup_size = 32}
+
+kernel.def target(@ggml_copy_strided_dest_f32_gfx11_wave32) export("ggml_copy_strided_dest_f32") @ggml_copy_strided_dest_f32(%element_count: index) {
+  %c1 = index.constant 1 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %rounded = index.add %element_count, %c255 : index
+  %groups = index.div %rounded, %c256 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%element_count: index, %row_width: index, %ne1: index, %ne2: index, %src_nb1: index, %src_nb2: index, %dst_nb1: index, %dst_nb2: index, %source: buffer, %destination: buffer) {
+  %count = index.assume %element_count [range(%element_count, 1, 134217728)] : index
+  %rw = index.assume %row_width [range(%row_width, 1, 134217727)] : index
+  %n1 = index.assume %ne1 [range(%ne1, 1, 134217727)] : index
+  %n2 = index.assume %ne2 [range(%ne2, 1, 134217727)] : index
+  %sn1 = index.assume %src_nb1 [range(%src_nb1, 0, 134217727)] : index
+  %sn2 = index.assume %src_nb2 [range(%src_nb2, 0, 134217727)] : index
+  %dn1 = index.assume %dst_nb1 [range(%dst_nb1, 0, 134217727)] : index
+  %dn2 = index.assume %dst_nb2 [range(%dst_nb2, 0, 134217727)] : index
+  %wg0 = kernel.workgroup.id<x> : index
+  %item0 = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %wg = index.assume %wg0 [range(%wg0, 0, 16777215)] : index
+  %item = index.assume %item0 [range(%item0, 0, 255)] : index
+  %base0 = index.mul %wg, %c256 : index
+  %linear0 = index.add %base0, %item : index
+  %in_bounds = index.cmp ult, %linear0, %count : index
+  %zero_offset = index.constant 0 : offset
+  %source_view = buffer.view %source[%zero_offset] : buffer -> view<134217728xf32>
+  %destination_view = buffer.view %destination[%zero_offset] : buffer -> view<134217728xf32>
+  scf.if %in_bounds {
+    %linear = index.assume %linear0 [range(%linear0, 0, 134217727)] : index
+    %i0 = index.rem %linear, %rw : index
+    %q = index.div %linear, %rw : index
+    %i1 = index.rem %q, %n1 : index
+    %i2 = index.div %q, %n1 : index
+    %s_i1 = index.mul %i1, %sn1 : index
+    %s_i2 = index.mul %i2, %sn2 : index
+    %src0 = index.add %i0, %s_i1 : index
+    %src1 = index.add %src0, %s_i2 : index
+    %src = index.assume %src1 [range(%src1, 0, 134217727)] : index
+    %d_i1 = index.mul %i1, %dn1 : index
+    %d_i2 = index.mul %i2, %dn2 : index
+    %dst0 = index.add %i0, %d_i1 : index
+    %dst1 = index.add %dst0, %d_i2 : index
+    %dst = index.assume %dst1 [range(%dst1, 0, 134217727)] : index
+    %value = view.load %source_view[%src] : view<134217728xf32> -> f32
+    view.store %value, %destination_view[%dst] : f32, view<134217728xf32>
+  }
+  kernel.return
+}

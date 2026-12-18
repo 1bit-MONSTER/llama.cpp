@@ -151,6 +151,19 @@ struct Im2colParams {
     int32_t s0 = 0, s1 = 0, p0 = 0, p1 = 0, d0 = 0, d1 = 0, is_2d = 0;
 };
 
+// ggml_ssm_scan's rollback snapshot plane count (op-param 0, K): part of the program-cache key, so a
+// K=1 program never replays a K=4 snapshot output (and vice versa).
+struct SsmScanParams {
+    int32_t k = 1;
+};
+
+// ggml_arange's start, stop and step (op-params 0..2, f32): part of the program-cache key.
+struct ArangeParams {
+    float start = 0.0f;
+    float stop  = 0.0f;
+    float step  = 1.0f;
+};
+
 // clang-format off
 using OpParams = std::variant<
     std::monostate,
@@ -169,7 +182,9 @@ using OpParams = std::variant<
     RopeParams,
     MulMatParams,
     UpscaleParams,
-    Im2colParams>;
+    Im2colParams,
+    SsmScanParams,
+    ArangeParams>;
 // clang-format on
 
 template <typename T> const T * op_params_as(const OpParams & params) {

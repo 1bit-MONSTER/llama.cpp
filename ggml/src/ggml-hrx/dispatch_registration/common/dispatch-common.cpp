@@ -14,6 +14,7 @@
 #include "dispatch-amax-scale.h"
 #include "dispatch-rmsnorm.h"
 #include "dispatch-rope-set-rows.h"
+#include "dispatch-set-rows-4d.h"
 #include "dispatch-scale.h"
 #include "dispatch-grouped-mul-mat.h"
 #include "dispatch-pad.h"
@@ -27,6 +28,7 @@
 #include "dispatch-zaya-cca-qk-norm.h"
 #include "dispatch-kquant-decode.h"
 #include "dispatch-add-id.h"
+#include "dispatch-arange.h"
 #include "dispatch-softplus.h"
 #include "dispatch-swiglu-oai.h"
 #include "dispatch-unary.h"
@@ -54,6 +56,7 @@ void register_common_dispatches(DispatchRegistryBuilder & registry) {
     register_mul_mat_dispatches(registry);
     register_amax_scale_dispatch(registry);
     register_rope_set_rows_dispatches(registry);
+    register_set_rows_4d_dispatches(registry);
     register_scale_dispatch(registry);
     register_small_rows_dispatches(registry);
     register_pad_dispatches(registry);
@@ -66,6 +69,7 @@ void register_common_dispatches(DispatchRegistryBuilder & registry) {
     register_zaya_cca_qk_norm_dispatches(registry);
     register_kquant_decode_dispatches(registry);
     register_softplus_dispatches(registry);
+    register_arange_dispatches(registry);
     register_add_id_dispatches(registry);
     register_swiglu_oai_dispatches(registry);
     register_unary_dispatch(registry);
