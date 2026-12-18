@@ -228,6 +228,18 @@ json op_params_json(const OpParams & params) {
                     { "stop", value.stop },
                     { "step", value.step },
                 };
+            } else if constexpr (std::is_same_v<T, Dsv4HcPreParams>) {
+                return {
+                    { "kind", "dsv4_hc_pre" },
+                    { "scale", value.scale },
+                    { "gated", value.gated },
+                };
+            } else if constexpr (std::is_same_v<T, Dsv4HcCombParams>) {
+                return {
+                    { "kind", "dsv4_hc_comb" },
+                    { "eps", value.eps },
+                    { "n_iter", value.n_iter },
+                };
             }
         },
         params);
@@ -295,6 +307,12 @@ OpParams parse_op_params(const json & item) {
     }
     if (kind == "arange") {
         return ArangeParams{ item.value("start", 0.0f), item.value("stop", 0.0f), item.value("step", 1.0f) };
+    }
+    if (kind == "dsv4_hc_pre") {
+        return Dsv4HcPreParams{ item.value("scale", 1.0f), item.value("gated", 0) };
+    }
+    if (kind == "dsv4_hc_comb") {
+        return Dsv4HcCombParams{ item.value("eps", 1e-6f), item.value("n_iter", 4) };
     }
     if (kind == "rope") {
         std::array<int, GGML_MROPE_SECTIONS> sections = {};
