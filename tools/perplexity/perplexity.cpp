@@ -84,6 +84,12 @@ static double log_softmax(int n_vocab, const float * logits, uint16_t * log_prob
         min_logit = std::min(min_logit, logits[i]);
     }
     min_logit = std::max(min_logit, max_logit - 16);
+    // ... but never clamp the logit of the token being scored below the floor: this file is also the
+    // base of `--kl-divergence`'s "Mean PPL(base)" and PPL(Q)/PPL(base), and a token clamped up to the
+    // floor reads as more likely than it was, making PPL(base) lower than the base run's own Final
+    // estimate (measured 20.304 vs 20.939 on Qwen3-1.7B, a phantom 3% regression on the same binary,
+    // 12-18). The window only widens when the scored token is further down; typical rows stay at 16.
+    min_logit = std::min(min_logit, logits[tok]);
     double sum_exp = 0.0;
     for (int i = 0; i < n_vocab; ++i) {
         sum_exp += expf(logits[i] - max_logit);
@@ -1871,7 +1877,7 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
             auto log_ppl_base = mean_and_uncertainty(kld.sum_nll_base, kld.sum_nll_base2, kld.count);
             const double log_ppl_cov = covariance(kld.sum_nll, kld.sum_nll_base, kld.sum_nll_nll_base, kld.count);
             const double log_ppl_ratio_val = log_ppl.first - log_ppl_base.first;
-            const double log_ppl_ratio_unc = sqrt(log_ppl.second*log_ppl.second + log_ppl_base.second*log_ppl_base.second - 2.0*log_ppl_cov);
+            const double log_ppl_ratio_unc = sqrt(std::max(0.0, log_ppl.second*log_ppl.second + log_ppl_base.second*log_ppl_base.second - 2.0*log_ppl_cov));
             LOG("    %10.5lf ± %10.5lf", log_ppl_ratio_val, log_ppl_ratio_unc);
 
             auto kl_div = mean_and_uncertainty(kld.sum_kld, kld.sum_kld2, kld.count);
@@ -1917,7 +1923,7 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
     LOG("Cor(ln(PPL(Q)), ln(PPL(base))): %6.2lf%%\n", 100.0*log_ppl_cor);
 
     const double log_ppl_ratio_val = log_ppl.first - log_ppl_base.first;
-    const double log_ppl_ratio_unc = sqrt(log_ppl.second*log_ppl.second + log_ppl_base.second*log_ppl_base.second - 2.0*log_ppl_cov);
+    const double log_ppl_ratio_unc = sqrt(std::max(0.0, log_ppl.second*log_ppl.second + log_ppl_base.second*log_ppl_base.second - 2.0*log_ppl_cov));
     LOG("Mean ln(PPL(Q)/PPL(base))     : %10.6lf ± %10.6lf\n", log_ppl_ratio_val, log_ppl_ratio_unc);
 
     const double ppl_ratio_val = exp(log_ppl_ratio_val);
@@ -1926,7 +1932,7 @@ static bool kl_divergence(llama_context * ctx, const common_params & params) {
 
     const double ppl_cov = ppl_val * ppl_base_val * log_ppl_cov;
     const double ppl_diff_val = ppl_val - ppl_base_val;
-    const double ppl_diff_unc = sqrt(ppl_unc*ppl_unc + ppl_base_unc*ppl_base_unc - 2.0*ppl_cov);
+    const double ppl_diff_unc = sqrt(std::max(0.0, ppl_unc*ppl_unc + ppl_base_unc*ppl_base_unc - 2.0*ppl_cov));
     LOG("Mean PPL(Q)-PPL(base)         : %10.6lf ± %10.6lf\n", ppl_diff_val, ppl_diff_unc);
 
     LOG("\n");
