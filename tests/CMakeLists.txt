@@ -232,6 +232,15 @@ if (NOT WIN32)
             ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-gpt2-convert.py
         )
         set_tests_properties(test-gpt2-convert PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+        # engine#4633: Qwen4DSpine2DraftModel is a Qwen4Exp alias; the converter has to register the
+        # class and map it in TEXT_MODEL_MAP or convert_hf_to_gguf.py raises before any tensor is read.
+        llama_test_cmd(
+            ${Python3_EXECUTABLE}
+            NAME test-qwen4exp-alias
+            ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-qwen4exp-alias.py
+        )
+        set_tests_properties(test-qwen4exp-alias PROPERTIES TIMEOUT 120)
     endif()
 
     llama_test_cmd(

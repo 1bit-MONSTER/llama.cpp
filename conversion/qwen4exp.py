@@ -16,7 +16,8 @@ from .qwen3vl import Qwen3VLVisionModel
 
 @ModelBase.register("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
                     "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
-                    "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
+                    "Qwen4ForConditionalGeneration", "Qwen4ForCausalLM",
+                    "Qwen4DSpine2DraftModel")
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
     """Qwen3.8-Flash-Next.
