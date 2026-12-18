@@ -453,25 +453,30 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
 endif()
 
 
-# Target model for test-speculative-rejection-sampling
-set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
-file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
-llama_test(
-    test-llama-archs
-    NAME test-generate-speculative-target
-    LABEL main
-    ARGS -a llama -s 999 -o "${SPEC_TARGET_DIR}"
-)
-set_tests_properties(
-    test-generate-speculative-target
-    PROPERTIES FIXTURES_SETUP speculative-model
-)
+# test-llama-archs is built only in the NOT WIN32 OR NOT BUILD_SHARED_LIBS block above, so the
+# speculative target generation and its dependent test must be guarded the same way (BACKLOG 365,
+# cl-review 12-18: Windows shared builds failed configure with 'No target "test-llama-archs"').
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    # Target model for test-speculative-rejection-sampling
+    set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
+    file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
+    llama_test(
+        test-llama-archs
+        NAME test-generate-speculative-target
+        LABEL main
+        ARGS -a llama -s 999 -o "${SPEC_TARGET_DIR}"
+    )
+    set_tests_properties(
+        test-generate-speculative-target
+        PROPERTIES FIXTURES_SETUP speculative-model
+    )
 
-# To avoid recreating the model use the fixture exclude any option:
-# -FA "^speculative-model$"
-llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
-    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
-set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+    # To avoid recreating the model use the fixture exclude any option:
+    # -FA "^speculative-model$"
+    llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
+        -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+endif()
 
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
