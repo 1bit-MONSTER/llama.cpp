@@ -1742,6 +1742,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     size_t n_failed = 0;
     size_t n_skipped_registry = 0;
     std::map<std::string, size_t> skipped_registry_per_arch;
+    // "Meta" (tensor split) rows on a box with fewer than two non-CPU devices: llama_init_from_model refuses a
+    // one-device -sm tensor ("-sm tensor needs at least two devices"), so the row cannot run there. It is a skip
+    // with that reason, counted, not a failure of the architecture (engine #4625: 112 of 194 architectures were
+    // reported failed on a one-GPU box for this alone).
+    size_t n_skipped_one_device = 0;
     // devices the HRX dispatch registry does not serve (per target arch, e.g. gfx1201). Marked on the first row that
     // reports it, because the tensor-split configs then abort in the scheduler instead of returning an error.
     std::vector<ggml_backend_dev_t> unserved_devs;
@@ -1823,7 +1828,12 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 char nmse_str[12] = {0};
                 char mixed_str[12] = {0};
 
-                bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty());
+                const bool tensor_split_needs_devices = dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.size() == 1;
+                bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty()) ||
+                            tensor_split_needs_devices;
+                if (arch_supported(arch) && tensor_split_needs_devices) {
+                    n_skipped_one_device++;
+                }
                 bool test_executed = false;
                 bool test_ok = true;
                 bool registry_skip = false;
@@ -1999,6 +2009,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         LOG("Summary: all %zu test(s) passed\n", n_tests);
     } else {
         LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+    if (n_skipped_one_device != 0) {
+        LOG("Summary: %zu test(s) skipped, -sm tensor needs at least two devices and this box has one (config Meta)\n",
+            n_skipped_one_device);
     }
     if (n_skipped_registry != 0) {
         LOG("Summary: %zu test(s) skipped, the device is not served by the HRX dispatch registry:", n_skipped_registry);
