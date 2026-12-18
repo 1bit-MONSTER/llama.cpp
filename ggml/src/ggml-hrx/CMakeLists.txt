@@ -284,6 +284,8 @@ ggml_add_backend_library(ggml-hrx
     dispatch_registration/common/iq-codebook-resource.h
     dispatch_registration/immutable-program-resource.cpp
     dispatch_registration/immutable-program-resource.h
+    dispatch_registration/common/dispatch-arange.cpp
+    dispatch_registration/common/dispatch-arange.h
     dispatch_registration/common/dispatch-binary.cpp
     dispatch_registration/common/dispatch-binary-common.h
     dispatch_registration/common/dispatch-binary.h
@@ -325,6 +327,8 @@ ggml_add_backend_library(ggml-hrx
     dispatch_registration/common/dispatch-amax-scale.h
     dispatch_registration/common/dispatch-rope-set-rows.cpp
     dispatch_registration/common/dispatch-rope-set-rows.h
+    dispatch_registration/common/dispatch-set-rows-4d.cpp
+    dispatch_registration/common/dispatch-set-rows-4d.h
     dispatch_registration/common/dispatch-rope-utils.h
     dispatch_registration/common/dispatch-rmsnorm.cpp
     dispatch_registration/common/dispatch-rmsnorm.h
@@ -395,6 +399,9 @@ ggml_add_backend_library(ggml-hrx
     dispatch_registration/llm/dispatch-ssm-conv.h
     dispatch_registration/llm/dispatch-ssm-conv-chunked.cpp
     dispatch_registration/llm/dispatch-ssm-conv-chunked.h
+    dispatch_registration/llm/dispatch-ssm-scan.cpp
+    dispatch_registration/llm/dispatch-ssm-scan.h
+    dispatch_registration/llm/ssm-scan-support.h
     ubatch-token-limits.h
     dispatch_registration/qwen/dispatch-llm-profiles.h
     dispatch_registration/qwen/dispatch-llm-shapes.h

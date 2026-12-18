@@ -15,6 +15,7 @@
 #include "llm/dispatch-attention-qkv.h"
 #include "llm/dispatch-gated-delta-net.h"
 #include "llm/dispatch-ssm-conv.h"
+#include "llm/dispatch-ssm-scan.h"
 #include "qwen/dispatch-qwen.h"
 
 #include <algorithm>
@@ -77,6 +78,7 @@ static DispatchRegistry build_registry(bool include_qwen) {
     register_llm_attention_qkv_dispatches(builder);
     register_llm_gated_delta_net_dispatch(builder);
     register_llm_ssm_conv_dispatch(builder);
+    register_llm_ssm_scan_dispatch(builder);
     if (include_qwen) {
         register_qwen_dispatches(builder);
     }
@@ -332,6 +334,47 @@ bool dispatch_weight_layout_eligible(const Value & value) {
     return ggml_backend_hrx_weight_layout_eligible(value.tensor);
 }
 
+// A match must not run a node ahead of an earlier node whose bytes it overwrites (DispatchMatchContext::
+// alias_order_edges). Returns true, and the earlier node, when |candidate| covers the later node of a pair whose earlier
+// node is neither covered by the same match nor scheduled already. The root itself never is the later node: the
+// traversal only hands out a root whose pairs are done.
+// GGML_HRX_ALIAS_ORDER_GUARD=0 turns the check off (the A/B control); GGML_HRX_LOG_ALIAS_ORDER=1 logs each decline.
+static bool match_runs_ahead_of_alias_pair(const DispatchMatchContext & context,
+                                           const DispatchMatch &        candidate,
+                                           const char *                 registration_name,
+                                           size_t &                     earlier_node) {
+    static const bool enabled = [] {
+        const char * env = std::getenv("GGML_HRX_ALIAS_ORDER_GUARD");
+        return env == nullptr || std::string(env) != "0";
+    }();
+    if (!enabled || context.alias_order_edges == nullptr || context.alias_order_edges->empty() ||
+        candidate.covered_nodes.size() < 2) {
+        return false;
+    }
+    const auto covers = [&](size_t node) {
+        return std::find(candidate.covered_nodes.begin(), candidate.covered_nodes.end(), node) !=
+               candidate.covered_nodes.end();
+    };
+    for (const auto & edge : *context.alias_order_edges) {
+        const bool earlier_done = edge.first < context.covered_nodes.size() && context.covered_nodes[edge.first];
+        if (!earlier_done && covers(edge.second) && !covers(edge.first)) {
+            earlier_node = edge.first;
+            static const bool log = [] {
+                const char * env = std::getenv("GGML_HRX_LOG_ALIAS_ORDER");
+                return env != nullptr && std::string(env) != "0";
+            }();
+            if (log) {
+                GGML_LOG_INFO("ggml_hrx alias order: %s at node %zu declined, it covers node %zu whose bytes node %zu "
+                              "still uses\n",
+                              registration_name != nullptr ? registration_name : "?", context.root_index, edge.second,
+                              edge.first);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 bool DispatchRegistry::match(const DispatchMatchContext & context, DispatchMatch & match) const {
     return this->match(context, match, nullptr);
 }
@@ -348,6 +391,8 @@ bool DispatchRegistry::match(const DispatchMatchContext & context,
     }
     const std::vector<DispatchRegistration> & registrations =
         registrations_by_root_[static_cast<size_t>(context.root_node->op)].ordered;
+    bool   alias_blocked    = false;
+    size_t alias_blocked_by = 0;
     for (const DispatchRegistration & registration : registrations) {
         if (dispatch_disabled(registration)) {
             continue;
@@ -356,6 +401,22 @@ bool DispatchRegistry::match(const DispatchMatchContext & context,
         bool          matched = registration.matcher != nullptr && registration.matcher(context, candidate);
         if (matched && match_requests_packed_layout_of_natively_read_weight(context, candidate, registration.name)) {
             // engine #1316: see the helper - the next registration for this root op gets the node instead.
+            matched = false;
+        }
+        // A match must not run a node ahead of an earlier node whose bytes it overwrites (see alias_order_edges):
+        // the fused MUL_MAT + ADD of the K projection wrote Kcur over Qcur before the Q ROPE had read it, because
+        // ggml-alloc gives the three projections the same slot in turn (test-llama-archs llama4 / granite_swa on
+        // HRX0, engine #4625).
+        size_t alias_earlier = 0;
+        if (matched && match_runs_ahead_of_alias_pair(context, candidate, registration.name, alias_earlier)) {
+            if (!alias_blocked) {
+                alias_blocked    = true;
+                alias_blocked_by = alias_earlier;
+            }
+            candidate.status.log("%s declined at node %zu: it would run ahead of node %zu, whose bytes one of its "
+                                 "covered nodes overwrites",
+                                 registration.name != nullptr ? registration.name : "?", context.root_index,
+                                 alias_earlier);
             matched = false;
         }
         // AMD: a match whose weights cannot take the layout it asks for declines, so a narrower registration gets the node
@@ -411,6 +472,10 @@ bool DispatchRegistry::match(const DispatchMatchContext & context,
         }
         match.status.append(candidate.status);
     }
+    // No registration took the root. If one was held back only by an alias pair, say which node it waits for: the
+    // scheduler orders the root after that node and asks again, instead of failing a graph that can run.
+    match.alias_blocked    = alias_blocked;
+    match.alias_blocked_by = alias_blocked_by;
     return false;
 }
 

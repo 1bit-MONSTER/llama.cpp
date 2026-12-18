@@ -1,0 +1,51 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// GGML_OP_CPY F32 -> I32 on contiguous tensors: output[i] = (int32_t) input[i] (truncation toward zero,
+// as ggml_compute_forward_dup_flt<float, int32_t> does). ggml_cast builds this in the rollback-snapshot
+// conv state store (s_slot_rev cast to I32) and in sampler index masks.
+
+amdgpu.target<gfx11-generic> @ggml_cast_f32_i32_gfx11_wave32 {subgroup_size = 32}
+
+kernel.def target(@ggml_cast_f32_i32_gfx11_wave32) export("ggml_cast_f32_i32") @ggml_cast_f32_i32(%element_count: index) {
+  %c1 = index.constant 1 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %rounded = index.add %element_count, %c255 : index
+  %groups = index.div %rounded, %c256 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%element_count: index, %input: buffer, %output: buffer) {
+  %count = index.assume %element_count [range(%element_count, 1, 134217728)] : index
+  %wg0 = kernel.workgroup.id<x> : index
+  %item0 = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %wg = index.assume %wg0 [range(%wg0, 0, 16777215)] : index
+  %item = index.assume %item0 [range(%item0, 0, 255)] : index
+  %base0 = index.mul %wg, %c256 : index
+  %linear0 = index.add %base0, %item : index
+  %in_bounds = index.cmp ult, %linear0, %count : index
+  %zero_offset = index.constant 0 : offset
+  %input_view = buffer.view %input[%zero_offset] : buffer -> view<134217728xf32>
+  %output_view = buffer.view %output[%zero_offset] : buffer -> view<134217728xi32>
+  scf.if %in_bounds {
+    %linear = index.assume %linear0 [range(%linear0, 0, 134217727)] : index
+    %value = view.load %input_view[%linear] : view<134217728xf32> -> f32
+    %truncated = scalar.truncf %value : f32
+    %converted = scalar.fptosi %truncated : f32 to i32
+    view.store %converted, %output_view[%linear] : i32, view<134217728xi32>
+  }
+  kernel.return
+}

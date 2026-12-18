@@ -198,6 +198,11 @@ uint64_t graph_alias_order_signature(const Graph & graph, const AliasTensorLooku
 }
 
 GraphTraversalOrder GraphTraversalOrder::build(const Graph & graph) {
+    return build(graph, {});
+}
+
+GraphTraversalOrder GraphTraversalOrder::build(const Graph &                                  graph,
+                                               const std::vector<std::pair<size_t, size_t>> & also_ordered) {
     GraphTraversalOrder            result;
     const std::vector<GraphNode> & nodes = graph.nodes();
     result.nodes_.reserve(nodes.size());
@@ -232,10 +237,16 @@ GraphTraversalOrder GraphTraversalOrder::build(const Graph & graph) {
     // node (a DIV) then overwrote the DIV's input before the DIV ran (engine #4625, test-fp8 --kv: the V cache received
     // the K projection). Such a pair keeps ggml's order: the later node also waits for the earlier one.
     std::vector<std::vector<size_t>> alias_dependents(nodes.size());
-    for (const auto & edge :
-         graph_alias_order_edges(graph, [](const Value & value) { return value.tensor; })) {
+    result.alias_order_edges_ = graph_alias_order_edges(graph, [](const Value & value) { return value.tensor; });
+    for (const auto & edge : result.alias_order_edges_) {
         alias_dependents[edge.first].push_back(edge.second);
         ++pending_inputs[edge.second];
+    }
+    for (const auto & edge : also_ordered) {
+        if (edge.first < nodes.size() && edge.second < nodes.size() && edge.first != edge.second) {
+            alias_dependents[edge.first].push_back(edge.second);
+            ++pending_inputs[edge.second];
+        }
     }
 
     std::set<size_t>  root_queue;

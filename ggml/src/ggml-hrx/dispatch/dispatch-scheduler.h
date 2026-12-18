@@ -4,7 +4,9 @@
 #include "dispatch_registration/dispatch-registry.h"
 #include "graph/graph.h"
 
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ggml::hrx {
@@ -34,6 +36,20 @@ class DispatchScheduler {
     static bool can_schedule_graph(const Graph & graph, const DispatchTarget & target);
 
   private:
+    struct AliasBlockedRoot {
+        bool   blocked       = false;
+        bool   order_stalled = false;
+        size_t root          = 0;
+        size_t earlier       = 0;
+    };
+    bool schedule_graph_pass(Graph &                                        graph,
+                             const DispatchTarget &                         target,
+                             DispatchScheduleDiagnostics *                  diagnostics,
+                             const std::vector<std::pair<size_t, size_t>> & also_ordered,
+                             const std::vector<bool> &                      alias_exempt,
+                             AliasBlockedRoot &                             blocked,
+                             std::unique_ptr<Graph> *                       pristine);
+
     CommandPlan plan_;
 };
 

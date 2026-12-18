@@ -1,0 +1,52 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// GGML_OP_ARANGE on contiguous F32 for the one form the rollback-snapshot conv state store builds:
+// start 0, step 1, so output[i] = i for i in [0, element_count). ggml_arange builds the slot-order row
+// `s_slot_rev` in build_conv_state_store() for every recurrent layer when n_rs_seq > 0; without this
+// kernel every such MTP/prefill graph carries one ARANGE off HRX per recurrent layer. The matcher
+// declines every other start/step so runtime-start ARANGE sites stay on the CPU.
+
+amdgpu.target<gfx11-generic> @ggml_arange_f32_gfx11_wave32 {subgroup_size = 32}
+
+kernel.def target(@ggml_arange_f32_gfx11_wave32) export("ggml_arange_f32") @ggml_arange_f32(%element_count: index) {
+  %c1 = index.constant 1 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %rounded = index.add %element_count, %c255 : index
+  %groups = index.div %rounded, %c256 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%element_count: index, %output: buffer) {
+  %count = index.assume %element_count [range(%element_count, 1, 134217728)] : index
+  %wg0 = kernel.workgroup.id<x> : index
+  %item0 = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %wg = index.assume %wg0 [range(%wg0, 0, 16777215)] : index
+  %item = index.assume %item0 [range(%item0, 0, 255)] : index
+  %base0 = index.mul %wg, %c256 : index
+  %linear0 = index.add %base0, %item : index
+  %in_bounds = index.cmp ult, %linear0, %count : index
+  %zero_offset = index.constant 0 : offset
+  %output_view = buffer.view %output[%zero_offset] : buffer -> view<134217728xf32>
+  scf.if %in_bounds {
+    %linear = index.assume %linear0 [range(%linear0, 0, 134217727)] : index
+    %linear_i32 = index.cast %linear : index to i32
+    %linear_f32 = scalar.sitofp %linear_i32 : i32 to f32
+    view.store %linear_f32, %output_view[%linear] : f32, view<134217728xf32>
+  }
+  kernel.return
+}

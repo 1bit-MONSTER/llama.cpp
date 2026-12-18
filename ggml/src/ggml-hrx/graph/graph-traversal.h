@@ -27,8 +27,16 @@ class GraphTraversalOrder {
     GraphTraversalOrder() = default;
 
     static GraphTraversalOrder build(const Graph & graph);
+    // The same order with further (earlier, later) pairs to keep: the scheduler adds one when a root can only be
+    // matched after another node has run (DispatchMatch::alias_blocked). A pair that would make a cycle shows up as
+    // stalled_count() != 0.
+    static GraphTraversalOrder build(const Graph & graph, const std::vector<std::pair<size_t, size_t>> & also_ordered);
 
     const std::vector<const GraphNode *> & nodes() const { return nodes_; }
+
+    // graph_alias_order_edges() of the graph this order was built for. The order honours them for the nodes it
+    // visits; a match that covers further nodes has to honour them itself (DispatchMatchContext::alias_order_edges).
+    const std::vector<std::pair<size_t, size_t>> & alias_order_edges() const { return alias_order_edges_; }
 
     // Nodes the dependency walk never reached, because an input of theirs never became available (a cycle, or a
     // node that waits for itself). They are appended in index order, which is a valid execution order but not the
@@ -40,6 +48,7 @@ class GraphTraversalOrder {
 
   private:
     std::vector<const GraphNode *> nodes_;
+    std::vector<std::pair<size_t, size_t>> alias_order_edges_;
     size_t                         stalled_count_      = 0;
     size_t                         first_stalled_node_ = 0;
 };
