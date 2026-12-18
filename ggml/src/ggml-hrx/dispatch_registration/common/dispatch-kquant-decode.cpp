@@ -507,6 +507,46 @@ bool match_kquant_mul_mat_few_token_prefill(const DispatchMatchContext & context
     return match_kquant_mul_mat_decode_impl(context, dispatch_match, false, true);
 }
 
+// Batched decode over planes that share one kquant weight: ggml_mul_mat(weight [K, N], input [K, 1, P]) -> [N, 1, P]
+// (DeepSeek-V4 attn_output_a: o_group_dim 4096, n_groups 8, weight Q8_0 [4096, 8192]). The packed layout of [K, 1, P]
+// is [K, P] and of [N, 1, P] is [N, P], so the few-token decode kernel (weights dequantised once per lane for all
+// columns) serves it with token_count = P: one dispatch per node instead of P dispatches of the generic decode kernel
+// (344 of the 427 generic dispatches per DSV4 decode token today, 9.78 ms device).
+bool match_kquant_mul_mat_decode_planes(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const Graph & graph = context.graph;
+    if (!graph.has_index()) {
+        return false;
+    }
+    const CommonMulMatMatch root =
+        common_match_mul_mat_any_format(graph, context.root_node, kKQuantMulMatDecodeTokensKernel, true, false, true);
+    if (!root.matched() || root.batched_weight || root.plane_count < 2 || root.plane_count > kMaxTokens ||
+        root.token_count != 1 || root.input->ne[1] != 1 || root.output->ne[1] != 1) {
+        return false;
+    }
+    if (root.input_size % 256 != 0 || root.input_size > kMaxInputSize || root.output_size > kMaxOutputSize ||
+        !kquant_format(root.weight_format) || !value_ready(context, root.input->id) ||
+        has_q8_alternate(context, *root.input, root.input_size, root.token_count)) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kKQuantMulMatDecodeTokensKernel);
+    dispatch.kernel.compile_parameters.emplace("ggml.kquant_decode.token_count", std::to_string(root.plane_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.input_size",
+                                               std::to_string(root.input_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.output_size",
+                                               std::to_string(root.output_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.weight_format",
+                                               std::to_string(kquant_format_value(root)));
+    dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.add", "0");
+    dispatch.bindings.push_back({ root.input->id, 0, root.input->byte_count });
+    dispatch.bindings.push_back(kquant_weight_binding(root));
+    dispatch.bindings.push_back({ root.input->id, 0, root.input->byte_count });
+    dispatch.bindings.push_back({ root.output->id, 0, root.output->byte_count });
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 }  // namespace
 
 void register_kquant_decode_dispatches(DispatchRegistryBuilder & registry) {
@@ -552,6 +592,14 @@ void register_kquant_decode_dispatches(DispatchRegistryBuilder & registry) {
         85,
         DispatchSource::Common,
         match_kquant_mul_mat_decode,
+    });
+    registry.add({
+        "kquant.mul_mat.decode_planes_f32",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        86,
+        DispatchSource::Common,
+        match_kquant_mul_mat_decode_planes,
     });
 }
 
