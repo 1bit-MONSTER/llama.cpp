@@ -148,23 +148,26 @@ static bool make_copy_f32_dispatch(const Value & source, const Value & output, D
 }
 
 // A copy binds its source through Value::storage_root. When the source is a view chain over an in-place op
-// (SET_ROWS returns a view of its destination), the root's producer is the op that allocated the buffer, not the
-// in-place writer; binding the root reads the bytes before the writer ran. minimax-m3's MSA block mask is
-// repeat -> set-rows(I32 indices, CPU) -> permute -> cont: the F16 cont took the root (the repeat output, all -inf)
-// instead of the post-set_rows buffer. Declining the copy keeps it on the CPU where the view chain sees the write.
-static bool copy_source_root_is_data_producer(const Graph & graph, const Value & source) {
-    ValueId id = source.id;
-    for (int depth = 0; depth < 16; ++depth) {
-        const GraphNode * producer = graph.index().producer(id);
-        if (producer == nullptr) {
-            return true;
+// (SET_ROWS returns a view of its destination), the copy would read the bytes before the in-place write:
+// minimax-m3's MSA block mask and glm5-next / qwen4exp's indexer selection are
+// repeat/mask -> set_rows -> permute/view -> CONT f16. ggml_new_tensor_impl flattens view_src to the base tensor,
+// so walk the layout-via-src[0] chain instead: view_src non-null means the tensor aliases storage; a non-layout op
+// at the end of the layout chain is an in-place writer. This works in the one-node device_supports_op probe too.
+static bool view_chain_written_in_place(const Value & source) {
+    const ggml_tensor * tensor = source.tensor;
+    while (tensor != nullptr && tensor->view_src != nullptr) {
+        switch (tensor->op) {
+            case GGML_OP_VIEW:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+                tensor = tensor->src[0];
+                break;
+            case GGML_OP_NONE:
+                return false;
+            default:
+                return true;
         }
-        if (is_layout_alias_node(graph, *producer) && producer->inputs.size() == 1) {
-            id = producer->inputs[0];
-            continue;
-        }
-        const Value * output = graph.values().find(producer->output);
-        return output != nullptr && output->storage_root == output->id;
     }
     return false;
 }
@@ -341,15 +344,12 @@ static bool match_cont_or_dup_f32_dispatch(const DispatchMatchContext & context,
         return false;
     }
 
-    if (!copy_source_root_is_data_producer(context.graph, *source)) {
-        return false;
-    }
-
     Dispatch dispatch;
     if (source->type == GGML_TYPE_F16 || output->type == GGML_TYPE_F16) {
         // Inkling-2-Mini's F16 CONT over a transposed window: both ends must be F16 and the source may have any
         // whole-element strides; the F16 copy kernel walks its axes element by element.
         if (source->type != GGML_TYPE_F16 || output->type != GGML_TYPE_F16 ||
+            view_chain_written_in_place(*source) ||
             !make_copy_f16_dispatch(*source, *output, dispatch)) {
             return false;
         }
