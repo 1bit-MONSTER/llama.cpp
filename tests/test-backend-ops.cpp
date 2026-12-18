@@ -7461,6 +7461,28 @@ struct test_mul_mat_id_mixed_weights : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT with dense weights beyond the f16 range (|w| up to 1e5), which BF16/F32 weights can hold
+// (BACKLOG 390: HRX narrowed dense BF16/F32 weights for f16 WMMA staging without a weight prescale)
+struct test_mul_mat_wide_range : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+    std::string vars() override { return test_mul_mat::vars() + ",wide_range=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "a"), -1e5f, 1e5f);
+    }
+};
+
+// MUL_MAT with small dense weights: the f16 staging prescale keeps the rounding below the 5e-4 NMSE bar
+// for values far below the f16 normal range.
+struct test_mul_mat_small_weights : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+    std::string vars() override { return test_mul_mat::vars() + ",small_weights=1"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "a"), -1e-3f, 1e-3f);
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -15243,6 +15265,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16,     GGML_TYPE_BF16, 8, 2, false, 256,  1, 1024));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16,     GGML_TYPE_BF16, 8, 2, false, 256,  4, 1024));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16,      GGML_TYPE_BF16, 8, 2, false, 256, 32, 1024));
+    // Dense BF16/F32 MUL_MAT weights beyond (and near the edges of) the f16 staging range (BACKLOG 390)
+    for (ggml_type type_a : {GGML_TYPE_BF16, GGML_TYPE_F32}) {
+        for (int n : {32, 64}) {
+            test_cases.emplace_back(new test_mul_mat_wide_range(type_a, GGML_TYPE_F32, 256, n, 1024, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_small_weights(type_a, GGML_TYPE_F32, 256, n, 1024, {1, 1}, {1, 1}));
+        }
+    }
     // BF16 weights beyond the f16 range keep it in the grouped paths
     for (int n : {8, 64, 256}) {
         test_cases.emplace_back(new test_mul_mat_id_wide_range(GGML_TYPE_BF16, GGML_TYPE_F32, 8, 2, false, 256, n, 1024));
