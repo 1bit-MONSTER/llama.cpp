@@ -7930,6 +7930,122 @@ static void run_vision_softmax_mask_case(int64_t n_pos, int64_t heads, int64_t w
         "loom_libs:ggml_softmax_mask_rows_f32", 1e-6f, 1e-4f);
 }
 
+// Inkling-2-Mini's F16 CONT over the transposed convolution window: source is a transposed view with a non-unit
+// innermost stride, output is packed [256,128,8,1]. Copy must plan to the F16 strided-source kernel and match CPU.
+static void run_cont_f16_cpu_reference_case() {
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context *  ctx[2]  = { ggml_init(params), ggml_init(params) };
+    REQUIRE(ctx[0] != nullptr && ctx[1] != nullptr);
+    ggml_tensor * raw[2];
+    ggml_tensor * out[2];
+    ggml_cgraph * graph[2];
+    for (int b = 0; b < 2; ++b) {
+        raw[b] = ggml_new_tensor_4d(ctx[b], GGML_TYPE_F16, 131, 256, 8, 1);
+        ggml_tensor * window = ggml_view_3d(ctx[b], raw[b], 128, 256, 8, raw[b]->nb[1], raw[b]->nb[2], 0);
+        out[b] = ggml_cont(ctx[b], ggml_transpose(ctx[b], window));
+        REQUIRE(out[b] != nullptr);
+        graph[b] = ggml_new_graph(ctx[b]);
+        ggml_build_forward_expand(graph[b], out[b]);
+    }
+    require_kernel_subsequence(scheduled_kernel_sequence(graph[1]), { "loom_libs:ggml_copy_strided_source_f16" });
+    ggml_backend_buffer_t buffer[2] = { ggml_backend_alloc_ctx_tensors(ctx[0], cpu_backend),
+                                        ggml_backend_alloc_ctx_tensors(ctx[1], hrx_backend) };
+    REQUIRE(buffer[0] != nullptr && buffer[1] != nullptr);
+    const size_t raw_count = static_cast<size_t>(ggml_nelements(raw[0]));
+    std::vector<ggml_fp16_t> raw_data(raw_count);
+    for (size_t i = 0; i < raw_count; ++i) {
+        raw_data[i] = ggml_fp32_to_fp16(0.001f * static_cast<float>((i * 37) % 1001) - 0.5f);
+    }
+    set_tensor_pair_bytes(cpu_backend, raw[0], hrx_backend, raw[1], raw_data.data(),
+                          raw_data.size() * sizeof(ggml_fp16_t));
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, graph[0]) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, graph[1]) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    const size_t out_bytes = static_cast<size_t>(ggml_nbytes(out[0]));
+    REQUIRE(out_bytes == static_cast<size_t>(ggml_nbytes(out[1])));
+    std::vector<uint8_t> expected(out_bytes), actual(out_bytes);
+    ggml_backend_tensor_get(out[0], expected.data(), 0, out_bytes);
+    ggml_backend_tensor_get(out[1], actual.data(), 0, out_bytes);
+    REQUIRE(actual == expected);
+    ggml_backend_buffer_free(buffer[0]);
+    ggml_backend_buffer_free(buffer[1]);
+    ggml_free(ctx[0]);
+    ggml_free(ctx[1]);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
+// engine#3709 follow-up: Inkling-2-Mini's sink attention softmax uses an F16 mask (the old sink matcher took only F32).
+static void run_softmax_mask_sink_f16_case(int64_t cols, int64_t q_rows, int64_t heads, float scale) {
+    use_loom_softmax_mask_route();
+    VisionOpInput mask{ GGML_TYPE_F16, { cols, q_rows, 1, 1 } };
+    VisionOpInput sinks{ GGML_TYPE_F32, { heads, 1, 1, 1 } };
+    run_vision_op_cpu_reference_case(
+        { { GGML_TYPE_F32, { cols, q_rows, heads, 1 } }, mask, sinks },
+        [=](ggml_context * c, const std::vector<ggml_tensor *> & x) {
+            ggml_tensor * out = ggml_soft_max_ext(c, x[0], x[1], scale, 0.0f);
+            ggml_soft_max_add_sinks(out, x[2]);
+            return out;
+        },
+        "loom_libs:ggml_softmax_mask_rows_sink_f16mask_f32", 1e-5f, 1e-4f);
+}
+
+static void run_cont_f16_schedule_case() {
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 131, 256, 8, 1);
+    ggml_tensor * window = ggml_view_3d(ctx, raw, 128, 256, 8, raw->nb[1], raw->nb[2], 0);
+    ggml_tensor * out    = ggml_cont(ctx, ggml_transpose(ctx, window));
+    ggml_cgraph * graph  = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler           scheduler;
+    ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+    REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics));
+    REQUIRE(scheduler.plan().dispatches.size() == 1);
+    const auto & dispatch = scheduler.plan().dispatches[0];
+    REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) == "loom_libs:ggml_copy_strided_source_f16");
+    REQUIRE(dispatch.kernel.compile_parameters.count("ggml.copy_strided_source_f16.stride0") == 1);
+    ggml_free(ctx);
+}
+
+static void run_softmax_mask_sink_f16_schedule_case() {
+    use_loom_softmax_mask_route();
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * scores = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, 1, 24, 1);
+    ggml_tensor * mask   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, 1, 1, 1);
+    ggml_tensor * sinks  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 24);
+    ggml_tensor * out    = ggml_soft_max_ext(ctx, scores, mask, 0.0883883f, 0.0f);
+    ggml_soft_max_add_sinks(out, sinks);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+    REQUIRE(imported.valid());
+    ggml::hrx::DispatchScheduler           scheduler;
+    ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+    REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics));
+    REQUIRE(scheduler.plan().dispatches.size() == 1);
+    const auto & dispatch = scheduler.plan().dispatches[0];
+    REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) ==
+            "loom_libs:ggml_softmax_mask_rows_sink_f16mask_f32");
+    REQUIRE(dispatch.kernel.compile_parameters.count("ggml.softmax_mask_rows_sink_f32.scale") == 1);
+    ggml_free(ctx);
+}
+
 // fork #530 review (cl-hrxtest): the vision ops' image-dependent values are launch arguments, so two image sizes must plan
 // to the SAME program (compile parameters and kernel). Host only: the scheduler plans for gfx1151 without a device.
 static std::map<std::string, std::string> vision_op_program_key(
@@ -8292,6 +8408,11 @@ static void add_cases(test_runner::Suite & suite) {
     suite.host_case("vision_ops.one_program_per_model", [=] { run_vision_ops_one_program_per_model_case(); });
     suite.host_case("vision_rope.zero_section_declined", [=] { run_vision_rope_zero_section_declined_case(); });
     suite.host_case("vision_softmax_mask.declines", [=] { run_vision_softmax_mask_declines_case(); });
+    suite.host_case("softmax_mask_sink_f16.schedule", [=] { run_softmax_mask_sink_f16_schedule_case(); });
+    suite.host_case("cont_f16.schedule", [=] { run_cont_f16_schedule_case(); });
+    add(suite, "softmax_mask_sink_f16.inkling_shape", [=] { run_softmax_mask_sink_f16_case(256, 1, 24, 0.0883883f); });
+    add(suite, "softmax_mask_sink_f16.rows4", [=] { run_softmax_mask_sink_f16_case(128, 4, 8, 0.1f); });
+    add(suite, "cont_f16.transposed_view", [=] { run_cont_f16_cpu_reference_case(); });
     add(suite, "vision_softmax_mask.zaya_336px_window", [=] { run_vision_softmax_mask_case(576, 16, 64, 0.125f); });
     add(suite, "vision_softmax_mask.odd_window", [=] { run_vision_softmax_mask_case(100, 3, 7, 0.3f); });
     suite.host_case("vision_spatial_merge.plans", [=] { run_vision_spatial_merge_plans_case(); });

@@ -14276,6 +14276,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // source strides over 16 MB (24-bit DMA descriptor limit)
+    test_cases.emplace_back(new test_cont(GGML_TYPE_F16, {128, 256, 8, 1}, false, {1, 0, 2, 3})); // Inkling-2-Mini F16 CONT
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {512, 8193, 2, 1}, false, {2, 1, 0, 3}));
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {256, 16385, 2, 1}, false, {0, 2, 1, 3}));
 
@@ -15900,7 +15901,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_kv : {256, 1000}) {
         for (int64_t rows : {1, 4, 8, 9}) {
             // ne is the MASK's shape here; the scores get ne[2] * nr23[0] = 24 heads
-            test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {n_kv, rows, 1, 1}, true, true, GGML_TYPE_F32, {24, 1}, 0.0883883f, 0.0f));
+            for (ggml_type m_prec : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+                test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {n_kv, rows, 1, 1}, true, true, m_prec, {24, 1}, 0.0883883f, 0.0f));
+            }
         }
     }
 
