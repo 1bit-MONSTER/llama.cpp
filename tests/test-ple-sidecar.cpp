@@ -23,7 +23,11 @@
 #include <string>
 #include <vector>
 
-#include <unistd.h>
+#if defined(_WIN32)
+#    include <process.h>
+#else
+#    include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -195,7 +199,12 @@ struct fixture {
 
 int main() {
     fixture fx;
-    fx.dir = fs::temp_directory_path() / ("ple-sidecar-test-" + std::to_string(::getpid()));
+#if defined(_WIN32)
+    const int pid = _getpid();
+#else
+    const int pid = (int) ::getpid();
+#endif
+    fx.dir = fs::temp_directory_path() / ("ple-sidecar-test-" + std::to_string(pid));
     fs::remove_all(fx.dir);
     fx.build();
 
