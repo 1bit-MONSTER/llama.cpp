@@ -880,6 +880,9 @@
   },
   {
    "path": "ops/copy_strided_dest_f32.loom"
+  },
+  {
+   "path": "ops/kquant_q8_0_planes_decode_f32.loom"
   }
  ],
  "exports": [
@@ -15982,6 +15985,33 @@
    "compile_dependencies": [
     "motifs/elementwise/binary_apply.loom"
    ]
+  },
+  {
+   "name": "ggml_kquant_q8_0_mul_mat_decode_planes_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_kquant_q8_0_mul_mat_decode_planes_f32",
+   "source": "ops/kquant_q8_0_planes_decode_f32.loom",
+   "workload_parameters": [],
+   "launch_parameters": [],
+   "bindings": [
+    "input",
+    "weight",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/kquant_q8_0_planes_decode_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
   }
  ],
  "link_modules": [

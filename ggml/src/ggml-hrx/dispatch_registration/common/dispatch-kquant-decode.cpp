@@ -41,6 +41,9 @@ static constexpr KernelCatalogRef kKQuantSwiGLUDecodeKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_kquant_swiglu_decode_f32");
 static constexpr KernelCatalogRef kKQuantMulMatDecodeKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_kquant_mul_mat_decode_f32");
+// One dispatch for a one-token Q8_0 projection with one matrix per plane (ops/kquant_q8_0_planes_decode_f32.loom).
+static constexpr KernelCatalogRef kKQuantQ80PlanesDecodeKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_kquant_q8_0_mul_mat_decode_planes_f32");
 // 2..8 tokens (MTP / speculative verify batches): weights dequantized once per lane for all tokens.
 static constexpr KernelCatalogRef kKQuantSwiGLUDecodeTokensKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_kquant_swiglu_decode_tokens_f32");
@@ -507,6 +510,95 @@ bool match_kquant_mul_mat_few_token_prefill(const DispatchMatchContext & context
     return match_kquant_mul_mat_decode_impl(context, dispatch_match, false, true);
 }
 
+// engine#3849: a one-token projection whose Q8_0 weight carries one matrix per plane (DeepSeek-V4's grouped
+// attn_output_a: 8 planes of 1024 x 4096). common.mul_mat.f32_f32_decode_batched serves it with the format-generic
+// decode kernel, one dispatch per plane; this binds the Q8_0 decode kernel once per plane instead. Q8_0 only: that
+// is the format measured (serial trace, 4.46 MB plane: 47 us per dispatch generic against 35 us for this kernel on
+// the same bytes as a 2-D weight).
+bool match_kquant_mul_mat_decode_planes(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const Graph & graph = context.graph;
+    if (!graph.has_index()) {
+        return false;
+    }
+    const CommonMulMatMatch root =
+        common_match_mul_mat_any_format(graph, context.root_node, kKQuantMulMatDecodeKernel, true, false, true);
+    if (!root.matched() || root.token_count != 1 || root.plane_count <= 1 || !root.batched_weight ||
+        root.weight_format != CommonMulMatWeightFormat::Q8_0 || root.input_size % 256 != 0 ||
+        root.input_size > kMaxInputSize || root.output_size > kMaxOutputSize ||
+        !value_ready(context, root.input->id) ||
+        has_q8_alternate(context, *root.input, root.input_size, root.token_count)) {
+        return false;
+    }
+    if (!append_covered_node_index_once(graph, context.covered_nodes, context.root_node,
+                                        dispatch_match.covered_nodes)) {
+        dispatch_match.covered_nodes.clear();
+        return false;
+    }
+    for (int64_t plane = 0; plane < root.plane_count; ++plane) {
+        Dispatch dispatch;
+        dispatch.kernel = make_kernel_specialization(kKQuantMulMatDecodeKernel);
+        dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.input_size",
+                                                   std::to_string(root.input_size));
+        dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.output_size",
+                                                   std::to_string(root.output_size));
+        dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.weight_format",
+                                                   std::to_string(kquant_format_value(root)));
+        dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.add", "0");
+        const size_t input_offset  = common_plane_offset(*root.input, plane);
+        const size_t weight_offset = common_plane_offset(*root.weight, plane);
+        const size_t output_offset = common_plane_offset(*root.output, plane);
+        dispatch.bindings.push_back({ root.input->id, input_offset, root.input->byte_count - input_offset });
+        dispatch.bindings.push_back({ root.weight->id, weight_offset, root.weight->byte_count - weight_offset });
+        // No ADD is folded, so the addend is never read; bind the input in its place.
+        dispatch.bindings.push_back({ root.input->id, input_offset, root.input->byte_count - input_offset });
+        dispatch.bindings.push_back({ root.output->id, output_offset, root.output->byte_count - output_offset });
+        dispatch_match.dispatches.push_back(std::move(dispatch));
+    }
+    return true;
+}
+
+// engine#3849: the same node as ONE dispatch. The planes are contiguous in the weight and in the output, and the
+// activation is contiguous with input_size floats per plane, so the kernel walks plane_count * output_size rows and
+// moves only the activation per plane: 7 launches fewer than the per-plane form above, which stays as the fallback
+// (GGML_HRX_DISABLE_DISPATCH=kquant.mul_mat.decode_planes_one).
+bool match_kquant_mul_mat_decode_planes_one(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const Graph & graph = context.graph;
+    if (!graph.has_index()) {
+        return false;
+    }
+    const CommonMulMatMatch root =
+        common_match_mul_mat_any_format(graph, context.root_node, kKQuantQ80PlanesDecodeKernel, true, false, true);
+    if (!root.matched() || root.token_count != 1 || root.plane_count <= 1 || !root.batched_weight ||
+        root.weight_format != CommonMulMatWeightFormat::Q8_0 || root.input_size % 256 != 0 ||
+        root.input_size > kMaxInputSize || root.output_size * root.plane_count > kMaxOutputSize ||
+        !root.input->contiguous || !root.output->contiguous ||
+        common_plane_offset(*root.input, 1) != static_cast<size_t>(root.input_size) * sizeof(float) ||
+        common_plane_offset(*root.output, 1) != static_cast<size_t>(root.output_size) * sizeof(float) ||
+        common_plane_offset(*root.weight, 1) !=
+            static_cast<size_t>(root.output_size) * ggml_row_size(GGML_TYPE_Q8_0, root.input_size) ||
+        !value_ready(context, root.input->id) ||
+        has_q8_alternate(context, *root.input, root.input_size, root.token_count)) {
+        return false;
+    }
+    if (!append_covered_node_index_once(graph, context.covered_nodes, context.root_node,
+                                        dispatch_match.covered_nodes)) {
+        dispatch_match.covered_nodes.clear();
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kKQuantQ80PlanesDecodeKernel);
+    dispatch.kernel.compile_parameters.emplace("ggml.kquant_q8_0_planes.input_size", std::to_string(root.input_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.kquant_q8_0_planes.output_size",
+                                               std::to_string(root.output_size * root.plane_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.kquant_q8_0_planes.plane_rows",
+                                               std::to_string(root.output_size));
+    dispatch.bindings.push_back({ root.input->id, 0, root.input->byte_count });
+    dispatch.bindings.push_back({ root.weight->id, 0, root.weight->byte_count });
+    dispatch.bindings.push_back({ root.output->id, 0, root.output->byte_count });
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 }  // namespace
 
 void register_kquant_decode_dispatches(DispatchRegistryBuilder & registry) {
@@ -544,6 +636,22 @@ void register_kquant_decode_dispatches(DispatchRegistryBuilder & registry) {
         301,
         DispatchSource::Common,
         match_kquant_mul_mat_few_token_prefill,
+    });
+    registry.add({
+        "kquant.mul_mat.decode_planes_one_f32",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        86,
+        DispatchSource::Common,
+        match_kquant_mul_mat_decode_planes_one,
+    });
+    registry.add({
+        "kquant.mul_mat.decode_planes_f32",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        85,
+        DispatchSource::Common,
+        match_kquant_mul_mat_decode_planes,
     });
     registry.add({
         "kquant.mul_mat.decode_f32",

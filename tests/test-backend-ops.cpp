@@ -13060,6 +13060,13 @@ static const ggml_type other_types[] = {
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // DeepSeek-V4-Flash one-token Q8_0 projections {m, k, groups}: attn_q_a, attn_q_b, attn_kv, attn_output_a (8 groups),
+    // attn_output_b, ffn_gate/up_shexp, ffn_down_shexp
+    for (const std::array<int64_t, 3> & s : std::vector<std::array<int64_t, 3>>{ {1024, 4096, 1}, {32768, 1024, 1}, {512, 4096, 1}, {1024, 4096, 8}, {4096, 8192, 1}, {2048, 4096, 1}, {4096, 2048, 1} }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, s[0], 1, s[1], {s[2], 1}, {1, 1}));
+    }
+
     std::default_random_engine rng(0);
 
     // unary ops
@@ -17228,6 +17235,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // DeepSeek-V4-Flash one-token Q8_0 projections {m, k, groups}: attn_q_a, attn_q_b, attn_kv, attn_output_a (8 groups),
+    // attn_output_b, ffn_gate/up_shexp, ffn_down_shexp
+    for (const std::array<int64_t, 3> & s : std::vector<std::array<int64_t, 3>>{ {1024, 4096, 1}, {32768, 1024, 1}, {512, 4096, 1}, {1024, 4096, 8}, {4096, 8192, 1}, {2048, 4096, 1}, {4096, 2048, 1} }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, s[0], 1, s[1], {s[2], 1}, {1, 1}));
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

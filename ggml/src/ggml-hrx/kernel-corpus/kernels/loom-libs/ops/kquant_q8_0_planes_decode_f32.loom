@@ -1,0 +1,124 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// One-token projection on a Q8_0 weight that carries one matrix per plane (DeepSeek-V4's grouped
+// attn_output_a: 8 planes of 1024 rows x 4096), as ONE dispatch (engine#3849):
+//   out[p, r] = sum_k w[p, r, k] * x[p, k]
+// The planes are contiguous in the weight, so global row g = p * plane_rows + r starts at g * row_bytes
+// exactly as in a 2-D weight; only the activation moves, by input_size floats per plane.
+// One wave64 per output row, four rows per workgroup. A 256-value span is split over 16 lanes, 16 values
+// each (Q8_0: 34 bytes per 32 values = d (f16), qs[32] (int8); lane l owns bytes 16(l%2)..+16 of block
+// l/2 of the span, 2-byte aligned), so a wave covers four spans per step. Same lane layout and the same
+// f32 arithmetic per lane as @ggml_kquant_q8_0_lane_dot in kquant_decode_f32.loom.
+
+amdgpu.target<gfx11-generic> @ggml_kquant_q8_0_planes_gfx11_wave64 {subgroup_size = 64}
+
+config.decl @ggml.kquant_q8_0_planes.input_size : %value: index where [range(%value, 256, 65536), multiple_of(%value, 256)]
+
+config.decl @ggml.kquant_q8_0_planes.output_size : %value: index where [range(%value, 1, 1048576)]
+
+config.decl @ggml.kquant_q8_0_planes.plane_rows : %value: index where [range(%value, 1, 1048576)]
+
+func.def inline @ggml_kquant_q8_0_planes_lane_dot(%weight: buffer, %input: buffer, %row_base: offset, %x_plane: offset, %block: index, %lane16: index) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %zero_scalar = scalar.constant 0.0 : f32
+  %super_bytes = index.constant 272 : offset
+  %qblock_bytes = index.constant 34 : offset
+  %x_block_bytes = index.constant 1024 : offset
+  %l = index.assume %lane16 [range(%lane16, 0, 15)] : index
+  %qb = index.div %l, %c2 : index
+  %half = index.rem %l, %c2 : index
+  %super_add = index.scale %block, %super_bytes : index, offset -> offset
+  %qb_add = index.scale %qb, %qblock_bytes : index, offset -> offset
+  %super_base = index.add %row_base, %super_add : offset
+  %qb_base = index.add %super_base, %qb_add : offset
+  %hv = buffer.view %weight[%qb_base] : buffer -> view<17xf16>
+  %iv = buffer.view %weight[%qb_base] : buffer -> view<17xi16>
+  %d_f16 = view.load %hv[%c0] : view<17xf16> -> f16
+  %d = scalar.extf %d_f16 : f16 to f32
+  %half_words = index.mul %half, %c8 : index
+  %code_at = index.add %c1, %half_words : index
+  %codes16 = vector.load %iv[%code_at] : view<17xi16> -> vector<8xi16>
+  %codes = vector.bitcast %codes16 : vector<8xi16> to vector<16xi8>
+  %q = vector.sitofp %codes : vector<16xi8> to vector<16xf32>
+  %x_block = index.scale %block, %x_block_bytes : index, offset -> offset
+  %x_base = index.add %x_plane, %x_block : offset
+  %xv = buffer.view %input[%x_base] : buffer -> view<256xf32>
+  %qb_k = index.mul %qb, %c32 : index
+  %half_k = index.mul %half, %c16 : index
+  %x_k = index.add %qb_k, %half_k : index
+  %x = vector.load %xv[%x_k] : view<256xf32> -> vector<16xf32>
+  %qx = vector.mulf %q, %x : vector<16xf32>
+  %sum = vector.reduce<addf> %qx, %zero_scalar : vector<16xf32>, f32
+  %result = scalar.mulf %d, %sum : f32
+  func.return %result : f32
+}
+
+kernel.def target(@ggml_kquant_q8_0_planes_gfx11_wave64) export("ggml_kquant_q8_0_mul_mat_decode_planes_f32") @ggml_kquant_q8_0_mul_mat_decode_planes_f32() {
+  %output_size = config.get @ggml.kquant_q8_0_planes.output_size : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  %last = index.add %output_size, %c3 : index
+  %groups = index.div %last, %c4 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%input: buffer, %weight: buffer, %output: buffer) {
+  %input_size = config.get @ggml.kquant_q8_0_planes.input_size : index
+  %output_size = config.get @ggml.kquant_q8_0_planes.output_size : index
+  %plane_rows = config.get @ggml.kquant_q8_0_planes.plane_rows : index
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c256 = index.constant 256 : index
+  %zero_offset = index.constant 0 : offset
+  %zero = scalar.constant 0.0 : f32
+  %super_bytes = index.constant 272 : offset
+  %float_bytes = index.constant 4 : offset
+  %blocks = index.div %input_size, %c256 : index
+  %wg = kernel.workgroup.id<x> : index
+  %subgroup = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %wg_row = index.mul %wg, %c4 : index
+  %row = index.add %wg_row, %subgroup : index
+  %first_block = index.div %lane, %c16 : index
+  %lane16 = index.rem %lane, %c16 : index
+  %valid = index.cmp ult, %row, %output_size : index
+  scf.if %valid {
+    %row_bytes = index.scale %blocks, %super_bytes : index, offset -> offset
+    %row_base = index.scale %row, %row_bytes : index, offset -> offset
+    %plane = index.div %row, %plane_rows : index
+    %x_first = index.mul %plane, %input_size : index
+    %x_plane = index.scale %x_first, %float_bytes : index, offset -> offset
+    %part = scf.for %block = [%first_block to %blocks step %c4](%acc = %zero : f32) -> (f32) {
+      %v = func.call @ggml_kquant_q8_0_planes_lane_dot(%weight, %input, %row_base, %x_plane, %block, %lane16) : (buffer, buffer, offset, offset, index, index) -> (f32)
+      %next = scalar.addf %acc, %v : f32
+      scf.yield %next : f32
+    }
+    %sum = kernel.subgroup.reduce<addf> %part : f32
+    %leader = index.cmp eq, %lane, %c0 : index
+    scf.if %leader {
+      %r, %r_bound = index.assume %row, %output_size [lt(%row, %output_size)] : index, index
+      %ov = buffer.view %output[%zero_offset] : buffer -> view<[%r_bound]xf32>
+      view.store %sum, %ov[%r] : f32, view<[%r_bound]xf32>
+    }
+  }
+  kernel.return
+}
