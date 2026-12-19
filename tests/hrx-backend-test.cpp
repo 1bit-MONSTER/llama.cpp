@@ -12112,6 +12112,64 @@ static void run_inactive_set_rows_replay() {
     ggml_free(ctx);
 }
 
+// Structural reuse must not cross an External/Transient classification change: two structurally
+// identical graphs whose RMS_NORM output is External in one (OUTPUT flag) and Transient in the other
+// must not share a cached command program. Otherwise the reused program binds arena vs external
+// tensor storage/dependencies for the wrong classification (Inkling-2-Mini prefill split, #727).
+static void run_graph_program_cache_external_kind_checks() {
+    ggml::hrx::GraphProgramCache    cache;
+    const ggml::hrx::KernelCorpus & corpus = ggml::hrx::get_qwen_kernel_corpus();
+
+    ggml_init_params params = {};
+    params.mem_size         = 512 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+
+    ggml_tensor * y1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 2);
+    ggml_tensor * x1 = ggml_rms_norm(ctx, y1, 1.0e-6f);
+    ggml_tensor * z1 = ggml_scale(ctx, x1, 2.0f);
+    ggml_tensor * y2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 2);
+    ggml_tensor * x2 = ggml_rms_norm(ctx, y2, 1.0e-6f);
+    ggml_tensor * z2 = ggml_scale(ctx, x2, 2.0f);
+    REQUIRE(y1 != nullptr && x1 != nullptr && z1 != nullptr && y2 != nullptr && x2 != nullptr && z2 != nullptr);
+    x1->flags |= GGML_TENSOR_FLAG_OUTPUT;  // External root; x2 has a consumer and stays Transient
+
+    ggml_cgraph * graph1 = ggml_new_graph(ctx);
+    ggml_cgraph * graph2 = ggml_new_graph(ctx);
+    REQUIRE(graph1 != nullptr && graph2 != nullptr);
+    ggml_build_forward_expand(graph1, z1);
+    ggml_build_forward_expand(graph2, z2);
+    graph1->uid = 3101;
+    graph2->uid = 3102;
+
+    ggml::hrx::GraphProgramLookup lookup1 = cache.get_or_build(*graph1, corpus, "gfx1151");
+    REQUIRE(lookup1.valid());
+    REQUIRE(cache.stats().builds == 1);
+    REQUIRE(!lookup1.program->match_current_graph(*graph2, true).valid());
+    ggml::hrx::GraphProgramLookup lookup2 = cache.get_or_build(*graph2, corpus, "gfx1151");
+    REQUIRE(lookup2.valid());
+    REQUIRE(cache.stats().builds == 2);  // no structural reuse across the kind boundary
+
+    // Same classification (External both sides) still reuses the cached program structurally.
+    ggml_tensor * y3 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 2);
+    ggml_tensor * x3 = ggml_rms_norm(ctx, y3, 1.0e-6f);
+    ggml_tensor * z3 = ggml_scale(ctx, x3, 2.0f);
+    REQUIRE(y3 != nullptr && x3 != nullptr && z3 != nullptr);
+    x3->flags |= GGML_TENSOR_FLAG_OUTPUT;
+    ggml_cgraph * graph3 = ggml_new_graph(ctx);
+    REQUIRE(graph3 != nullptr);
+    ggml_build_forward_expand(graph3, z3);
+    graph3->uid = 3103;
+    const auto hits_before = cache.stats().hits;
+    ggml::hrx::GraphProgramLookup lookup3 = cache.get_or_build(*graph3, corpus, "gfx1151");
+    REQUIRE(lookup3.valid());
+    REQUIRE(cache.stats().builds == 2);
+    REQUIRE(cache.stats().hits == hits_before + 1);
+
+    ggml_free(ctx);
+}
+
 static void run_graph_program_cache_uid_mismatch_checks() {
     ggml::hrx::GraphProgramCache    cache;
     const ggml::hrx::KernelCorpus & corpus = ggml::hrx::get_qwen_kernel_corpus();
@@ -16822,6 +16880,7 @@ int main(int argc, char ** argv) {
         { "command_program_kernel_dump", [] { run_command_program_kernel_dump_checks(); } },
         { "command_shape_hash", [] { run_command_shape_hash_checks(); } },
         { "graph_program_cache_uid_mismatch", [] { run_graph_program_cache_uid_mismatch_checks(); } },
+        { "graph_program_cache_external_kind", [] { run_graph_program_cache_external_kind_checks(); } },
         { "graph_match_empty_expert_views", [] { run_graph_match_empty_expert_views_checks(); } },
         { "graph_match_hash_collision", [] { run_graph_match_hash_collision_checks(); } },
         { "graph_match_bijection", [] { run_graph_match_bijection_checks(); } },

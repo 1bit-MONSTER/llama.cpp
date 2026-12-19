@@ -523,7 +523,8 @@ bool GraphProgram::mutable_sources_current() const {
     return true;
 }
 
-GraphProgramMatch GraphProgram::match_current_graph(const ggml_cgraph & current_graph, bool check_external_kinds) const {
+GraphProgramMatch GraphProgram::match_current_graph(const ggml_cgraph & current_graph, bool check_external_kinds,
+                                                   const Graph * current_imported) const {
     GraphProgramMatch result;
     if (graph_ == nullptr) {
         result.status.log("missing cached HRX graph");
@@ -601,28 +602,36 @@ GraphProgramMatch GraphProgram::match_current_graph(const ggml_cgraph & current_
     // Structural reuse must not cross an External/Transient classification change: the command plan
     // binds the two differently (GGML value buffer vs arena, and command dependencies by value id).
     if (check_external_kinds) {
-        GraphImportResult current_imported = import_ggml_graph(current_graph);
-        if (!current_imported.valid()) {
-            result.status.append(current_imported.status);
-            return result;
+        GraphImportResult local_import;
+        const Graph *    imported = current_imported;
+        if (imported == nullptr) {
+            local_import = import_ggml_graph(current_graph);
+            if (!local_import.valid()) {
+                result.status.append(local_import.status);
+                return result;
+            }
+            imported = &local_import.graph;
         }
         std::unordered_map<const ggml_tensor *, ValueKind> current_kinds;
-        for (const Value & current_value : current_imported.graph.values().values()) {
+        for (const Value & current_value : imported->values().values()) {
             if (current_value.tensor != nullptr) {
                 current_kinds[current_value.tensor] = current_value.kind;
             }
         }
         for (const Value & value : values.values()) {
             if (value.id.value < 0 || static_cast<size_t>(value.id.value) >= tensor_by_value.size()) {
-                continue;
+                result.status.log("value %d has no current tensor slot", value.id.value);
+                return result;
             }
             const ggml_tensor * tensor = tensor_by_value[static_cast<size_t>(value.id.value)];
             if (tensor == nullptr) {
-                continue;
+                result.status.log("value %d has no current tensor mapping", value.id.value);
+                return result;
             }
             const auto found = current_kinds.find(tensor);
             if (found == current_kinds.end()) {
-                continue;
+                result.status.log("value %d tensor is missing from the current graph", value.id.value);
+                return result;
             }
             const bool cached_external  = value.kind == ValueKind::External;
             const bool current_external = found->second == ValueKind::External;
@@ -815,30 +824,41 @@ GraphProgramLookup GraphProgramCache::get_or_build_impl(const ggml_cgraph &  gra
             validated_matches_.erase(graph.uid);
         }
 
-        // Physical bindings have a separate prepared-program cache key.
+        // Physical bindings have a separate prepared-program cache key. Import the current graph once
+        // so structural candidate validation can compare External/Transient kinds without paying an
+        // import per candidate, and so a structural miss reuses this import to build the new program.
         if (allow_structural_reuse) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (const auto & entry : programs_) {
-                GraphProgram * candidate = entry.second.get();
-                if (candidate == cached_program || candidate->target() != target) {
-                    continue;
-                }
-                GraphProgramMatch match = candidate->match_current_graph(graph, true);
-                if (!match.valid()) {
-                    continue;
-                }
-                last_program_ = candidate;
-                if (!disable_fast_path) {
-                    if (validated_matches_.size() >= 128) {
-                        validated_matches_.clear();
-                    }
-                    validated_matches_[graph.uid] = { candidate, graph.nodes };
-                }
-                ++stats_.hits;
-                result.program = candidate;
-                result.match   = std::move(match);
+            GraphImportResult structural_import = import_ggml_graph(graph);
+            if (!structural_import.valid()) {
+                result.status.append(structural_import.status);
                 return result;
             }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (const auto & entry : programs_) {
+                    GraphProgram * candidate = entry.second.get();
+                    if (candidate == cached_program || candidate->target() != target) {
+                        continue;
+                    }
+                    GraphProgramMatch match =
+                        candidate->match_current_graph(graph, true, &structural_import.graph);
+                    if (!match.valid()) {
+                        continue;
+                    }
+                    last_program_ = candidate;
+                    if (!disable_fast_path) {
+                        if (validated_matches_.size() >= 128) {
+                            validated_matches_.clear();
+                        }
+                        validated_matches_[graph.uid] = { candidate, graph.nodes };
+                    }
+                    ++stats_.hits;
+                    result.program = candidate;
+                    result.match   = std::move(match);
+                    return result;
+                }
+            }
+            return build_from_imported(graph, std::move(structural_import.graph), corpus, target);
         }
     }
 

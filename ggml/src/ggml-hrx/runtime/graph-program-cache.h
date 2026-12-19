@@ -73,7 +73,8 @@ class GraphProgram {
 
     const CommandProgram & commands() const { return *commands_; }
 
-    GraphProgramMatch match_current_graph(const ggml_cgraph & graph, bool check_external_kinds = false) const;
+    GraphProgramMatch match_current_graph(const ggml_cgraph & graph, bool check_external_kinds = false,
+                                         const Graph * current_imported = nullptr) const;
     GraphProgramMatch match_trusted_graph(const ggml_cgraph & graph, bool bind_external = true) const;
     GraphProgramMatch match_host_staging_graph(const ggml_cgraph & graph) const;
     Status capture_external_slots(const ggml_cgraph & graph, const GraphProgramMatch & match);
