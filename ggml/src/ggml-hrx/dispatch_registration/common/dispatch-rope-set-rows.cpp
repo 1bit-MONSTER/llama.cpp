@@ -897,6 +897,15 @@ static SetRowsMatch match_set_rows_scatter(const Graph & graph, const GraphNode 
         cache->ne[1] > 134217728) {
         return {};
     }
+    // ggml_set_rows batches over dims 2 and 3 (indices broadcast as dst_dim % indices_dim). This kernel is launched once
+    // with token_count = rows->ne[1] and writes ONE slice, so a batched destination got its first slice scattered and the
+    // others left as they were: st-onnx's host_alias F16 cases ([1, 64, 4, 1] cache, [1, 8, 4, 1] rows; value mismatch
+    // at 36) and the device-resident SET_ROWS_VIEW_COPY_ALIAS(f16,f32) cases (ERR 0.23-0.30 at the SET_ROWS node itself),
+    // both hidden until a consumer of the result ran on HRX. Decline the batched shapes: hip.set_rows slices them.
+    if (rows->ne[2] != 1 || rows->ne[3] != 1 || cache->ne[2] != 1 || cache->ne[3] != 1 || indices->ne[1] != 1 ||
+        indices->ne[2] != 1 || indices->ne[3] != 1) {
+        return {};
+    }
     match.node            = node;
     match.rows            = rows;
     match.indices         = indices;
