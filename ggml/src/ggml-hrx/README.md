@@ -139,3 +139,29 @@ Read at upstream `79513e8fb` (2026-12-19, 46 files; `ggml : add HRX backend (exp
 8. **Second PR: theirs closes every gap** (owner, 2026-12-18: "we stay default and they close all gaps"). Option ON, first in the CI flavour without the HIP add-on. `HRXU` is offered every node ours refuses and takes each one its own `supports_op` accepts: not L2_NORM alone. The goal is zero "unsupported HRX node" stops and zero CPU fallbacks that theirs could cover. The work list is the inventory's only-theirs list plus the gaps in ours (`~/briefs/UPSTREAM-HRX-INVENTORY.md`); the first rows are the five architectures with an op-fed L2_NORM outside the delta net (zaya1, raon1, limite, inkling2, inkling2_loop).
 9. **No op moves from ours to theirs.** Ours is the default for every op and type it covers, and that is fixed by the registration order of point 4, not by a list someone maintains. What theirs newly takes was a CPU node before, so it is a route change and carries "Review rows" above: `test-llama-archs` whole at parent and head on the fixed seed list in both flavours, the placement census (nodes per backend, before and after: CPU count down, HRX count unchanged), `test-backend-ops -b HRXU0` for each op family it takes, and for a node on a shipped model's path a model-level accuracy A/B. A gap theirs closes wrongly is masked per op (`GGML_HRXU_DISABLE_OP`, in our glue) and goes back to the CPU until fixed.
 10. **Nothing goes upstream from us**, and upstream's `docs/ops/HRX.csv` and its CI workflow are remapped beside the backend (`HRXU.csv`), not merged with ours.
+
+### Built beside: `GGML_HRX_UPSTREAM` (HRXU)
+
+`-DGGML_HRX=ON -DGGML_HRX_UPSTREAM=ON` builds upstream llama.cpp's experimental HRX backend beside ours
+(`ggml/src/ggml-hrx-upstream/` + `ggml/include/ggml-hrx-upstream.h`, copied byte-identical from the commit in
+`ggml/src/ggml-hrx-upstream-glue/upstream-pin.txt` by `scripts/sync-hrx-upstream.py`, and
+`docs/ops/HRXU.csv`). No file under `ggml-hrx-upstream/` is edited: the glue
+(`ggml/src/ggml-hrx-upstream-glue/`) puts its `include/ggml-hrx.h` first on the upstream include path and renames
+the public C API there (`ggml_backend_hrxu_*`) and the backend name (`HRXU`, devices `HRXU0..`). Option OFF by
+default; requires `GGML_HRX=ON`.
+
+`HRXU` registers after `HRX` and before the CPU, so it is offered only the nodes ours declined (no op moves from
+ours to theirs). In dynamic-backend builds it is the module `libggml-hrx-upstream.so`, loaded by
+`ggml_backend_load_best("hrx-upstream", ...)`; in shared-library builds it is the shared library
+`libggml-hrx-upstream.so` linked into ggml.
+
+**Two HRX runtimes in one process: measured.** Upstream links hrx-system v0.2.0 statically
+(`GGML_HRX_UPSTREAM_RUNTIME_SOURCE_DIR`, downloaded from ROCm/hrx-system v0.2.0 if unset); ours links the
+shared `libhrx.so.0` / `libloomc.so.0` our build already makes. In the shared-library and dynamic-module shapes
+upstream's copy is inside its own shared object with hidden visibility: it defines 178 `hrx_*` symbols
+internally and exports/imports none dynamically, while our `libggml-hrx.so` imports its 62 from `libhrx.so.0`.
+A fully static binary (`BUILD_SHARED_LIBS=OFF` and `GGML_BACKEND_DL=OFF`) cannot hold both: the two runtimes use
+the same `hrx_*` symbol names, and the link binds all of them to whichever comes first (measured: `libhrx.so.0`
+first, so upstream's objects resolved against our runtime, its v0.2.0 archive unused). `GGML_HRX_UPSTREAM`
+therefore refuses that shape at configure time; use `GGML_BACKEND_DL=ON` (the shipped shape) or
+`BUILD_SHARED_LIBS=ON`.

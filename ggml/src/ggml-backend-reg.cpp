@@ -47,6 +47,10 @@
 #include "ggml-hrx.h"
 #endif // GGML_USE_HRX
 
+#ifdef GGML_USE_HRX_UPSTREAM
+#include "ggml-hrx-upstream-glue.h"
+#endif // GGML_USE_HRX_UPSTREAM
+
 #ifdef GGML_USE_SYCL
 #include "ggml-sycl.h"
 #endif
@@ -148,6 +152,11 @@ struct ggml_backend_registry {
 #ifdef GGML_USE_HRX
         register_backend(ggml_backend_hrx_reg());
 #endif // GGML_USE_HRX
+#ifdef GGML_USE_HRX_UPSTREAM
+        // Upstream's experimental HRX backend built beside ours (GGML_HRX_UPSTREAM, OFF by default):
+        // registered after HRX and before the CPU, so it is only offered the nodes ours declined.
+        register_backend(ggml_backend_hrxu_reg());
+#endif // GGML_USE_HRX_UPSTREAM
 #ifdef GGML_USE_SYCL
         register_backend(ggml_backend_sycl_reg());
 #endif
@@ -607,6 +616,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("cuda",     silent, dir_path);
     ggml_backend_load_best("hip",      silent, dir_path);
     ggml_backend_load_best("hrx",      silent, dir_path);
+    ggml_backend_load_best("hrx-upstream", silent, dir_path);  // upstream's experimental HRX (HRXU), OFF unless built
     ggml_backend_load_best("metal",    silent, dir_path);
     ggml_backend_load_best("rpc",      silent, dir_path);
     ggml_backend_load_best("sycl",     silent, dir_path);
