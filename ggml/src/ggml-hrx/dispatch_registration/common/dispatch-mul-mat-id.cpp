@@ -24,6 +24,11 @@ static constexpr KernelCatalogRef kMulMatIdTiledScaledF32F32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_id_tiled_input_f32_scaled_publish_f32");
 static constexpr KernelCatalogRef kMulMatIdSkinnyScaledF32F32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_id_skinny_input_f32_scaled_publish_f32");
+// NVFP4 routed experts accumulate in f32: the existing scaled kernels above use f16 fragment
+// accumulators (engine f16 accumulator rows), whose partial sums overflow to inf on NVFP4
+// (upstream PR 33266). This kernel keeps the same per-expert scale epilogue on the f32 core.
+static constexpr KernelCatalogRef kMulMatIdScaledF32AccumPublishKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_id_scaled_f32_accum_publish_f32");
 
 struct MulMatIdPostOpsMatch {
     CommonMulMatIdMatch            root;
@@ -374,6 +379,71 @@ static bool match_mul_mat_id_expert_scale_dispatch(const DispatchMatchContext & 
     return true;
 }
 
+// 4-input ggml_mul_mat_id_ext with a weight scale in src[3] (NVFP4 routed experts, e.g. Inkling-2-Mini:
+// 128 experts, 8 routes, per-expert f32 scale [128]). The scale is applied as a separate f32 multiply
+// after the f32-accumulating core (upstream PR 28898/33266); nodes outside this exact layout are
+// refused to the CPU by device_supports_op / mul_mat_id_requires_cpu.
+static bool match_mul_mat_id_scaled_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const CommonMulMatIdMatch root =
+        common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan, /*allow_scale=*/true);
+    if (!root.matched() || root.scale == nullptr) {
+        return false;
+    }
+    if (root.weight_format != CommonMulMatWeightFormat::NVFP4 || root.expert_count != 128 ||
+        !common_mul_mat_id_is_shape(*root.scale, 128, 1, 1, 1) ||
+        root.route_ids->nb[0] != sizeof(int32_t) || root.route_ids->nb[1] % sizeof(int32_t) != 0) {
+        return false;
+    }
+    const int64_t route_stride = static_cast<int64_t>(root.route_ids->nb[1] / sizeof(int32_t));
+    if (route_stride < 8 || route_stride > 512) {
+        return false;
+    }
+    // The kernel binds route_ids with byte_count and reads route_count entries on every token row through route_stride;
+    // require the exact span (as the 3-input expert-scale matcher does) rather than a view whose byte_count is shorter.
+    const size_t expected_id_bytes = (static_cast<size_t>(root.token_count) - 1) * root.route_ids->nb[1] +
+                                      static_cast<size_t>(root.route_count) * sizeof(int32_t);
+    if (root.route_ids->byte_count != expected_id_bytes) {
+        return false;
+    }
+
+    CommandPlanMoeRoutingBundle routing_bundle;
+    if (!common_mul_mat_id_ensure_moe_routing_bundle(context, root, dispatch_match, routing_bundle)) {
+        return false;
+    }
+
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kMulMatIdScaledF32AccumPublishKernel);
+    dispatch.kernel.integer_parameters.emplace("token_count", root.token_count);
+    dispatch.kernel.compile_parameters.emplace("ggml.workload.token_capacity",
+                                               common_mul_mat_id_to_config_value(root.token_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.input_size",
+                                               common_mul_mat_id_to_config_value(root.input_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.output_size",
+                                               common_mul_mat_id_to_config_value(root.output_size));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.expert_count",
+                                               common_mul_mat_id_to_config_value(root.expert_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.route_count",
+                                               common_mul_mat_id_to_config_value(root.route_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.input_route_count",
+                                               common_mul_mat_id_to_config_value(root.input_route_count));
+    dispatch.kernel.compile_parameters.emplace(
+        "ggml.mul_mat_id.weight_format",
+        common_mul_mat_id_to_config_value(common_mul_mat_format_config_value(root.weight_format)));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.scale.route_stride",
+                                               common_mul_mat_id_to_config_value(route_stride));
+    dispatch.bindings.push_back({ root.input->id, 0, root.input->byte_count });
+    dispatch.bindings.push_back({ routing_bundle.expert_table, 0, routing_bundle.expert_table_byte_count });
+    dispatch.bindings.push_back({ routing_bundle.partition_table, 0, routing_bundle.partition_table_byte_count });
+    dispatch.bindings.push_back({ root.weight->id, 0, root.weight->byte_count });
+    dispatch.bindings.push_back({ root.scale->id, 0, root.scale->byte_count });
+    dispatch.bindings.push_back({ root.route_ids->id, 0, root.route_ids->byte_count });
+    dispatch.bindings.push_back({ root.output->id, 0, root.output->byte_count });
+
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 static bool match_mul_mat_id_postops_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     const MulMatIdPostOpsMatch match = match_mul_mat_id_postops(context);
     if (!match.matched()) {
@@ -473,7 +543,15 @@ static bool match_mul_mat_id_postops_dispatch(const DispatchMatchContext & conte
 }
 
 void register_mul_mat_id_dispatches(DispatchRegistryBuilder & registry) {
-registry.add({
+    registry.add({
+        "common.mul_mat_id.scaled_nvfp4.f32_f32_wmma",
+        GGML_OP_MUL_MAT_ID,
+        DispatchMatchKind::SingleOp,
+        195,
+        DispatchSource::Common,
+        match_mul_mat_id_scaled_dispatch,
+    });
+    registry.add({
         "common.mul_mat_id.expert_scale.f32_f32_wmma",
         GGML_OP_MUL_MAT_ID,
         DispatchMatchKind::Fused,

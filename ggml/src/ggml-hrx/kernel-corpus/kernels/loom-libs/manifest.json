@@ -372,16 +372,19 @@
    "path": "ops/add_id_f32.loom"
   },
   {
-   "path": "ops/attention_sink_f32.loom"
+   "path": "ops/arange_f32.loom"
   },
   {
-   "path": "ops/lightning_indexer_f32.loom"
+   "path": "ops/attention_sink_f32.loom"
   },
   {
    "path": "ops/binary_bc_f32.loom"
   },
   {
    "path": "ops/binary_f32.loom"
+  },
+  {
+   "path": "ops/cast_f32_i32.loom"
   },
   {
    "path": "ops/copy/concat_dim0_f32.loom"
@@ -406,6 +409,9 @@
   },
   {
    "path": "ops/copy_f32.loom"
+  },
+  {
+   "path": "ops/copy_strided_dest_f32.loom"
   },
   {
    "path": "ops/elementwise/binary_bc_f32.loom"
@@ -495,7 +501,13 @@
    "path": "ops/hadamard_f32.loom"
   },
   {
+   "path": "ops/im2col_f32_f16.loom"
+  },
+  {
    "path": "ops/kquant_decode_f32.loom"
+  },
+  {
+   "path": "ops/lightning_indexer_f32.loom"
   },
   {
    "path": "ops/llm/llm_attention_k_matmul_rope_set_rows_legacy_f32_f32.loom"
@@ -589,6 +601,9 @@
   },
   {
    "path": "ops/matmul_id/mul_mat_id_swiglu_f16_f16_wmma.loom"
+  },
+  {
+   "path": "ops/matmul_id/scaled_f32_accum_publish_f32.loom"
   },
   {
    "path": "ops/matmul_id/skinny_input_f32_postops_next_rmsnorm_publish_f32.loom"
@@ -774,6 +789,9 @@
    "path": "ops/rope_set_rows_f32.loom"
   },
   {
+   "path": "ops/rope_vision_f32.loom"
+  },
+  {
    "path": "ops/rows/gather_add_rmsnorm_binary_f32.loom"
   },
   {
@@ -807,19 +825,22 @@
    "path": "ops/set_rows.loom"
   },
   {
+   "path": "ops/set_rows_4d_f32.loom"
+  },
+  {
    "path": "ops/small_rows_f32.loom"
   },
   {
+   "path": "ops/softmax_mask_rows_f32.loom"
+  },
+  {
+   "path": "ops/softmax_mask_rows_sink_f16mask_f32.loom"
+  },
+  {
+   "path": "ops/softmax_mask_rows_sink_f32.loom"
+  },
+  {
    "path": "ops/softplus_f32.loom"
-  },
-  {
-   "path": "ops/upscale_bilinear_f32.loom"
-  },
-  {
-   "path": "ops/im2col_f32_f16.loom"
-  },
-  {
-   "path": "ops/rope_vision_f32.loom"
   },
   {
    "path": "ops/ssm_conv/decode_dconv4_silu_f32.loom"
@@ -852,37 +873,19 @@
    "path": "ops/ssm_conv_generic_f32.loom"
   },
   {
+   "path": "ops/ssm_scan_f32.loom"
+  },
+  {
    "path": "ops/swiglu_oai_f32.loom"
+  },
+  {
+   "path": "ops/upscale_bilinear_f32.loom"
   },
   {
    "path": "ops/zaya_cca_conv_decode_f32.loom"
   },
   {
    "path": "ops/zaya_cca_qk_norm_decode_f32.loom"
-  },
-  {
-   "path": "ops/softmax_mask_rows_f32.loom"
-  },
-  {
-   "path": "ops/softmax_mask_rows_sink_f32.loom"
-  },
-  {
-   "path": "ops/softmax_mask_rows_sink_f16mask_f32.loom"
-  },
-  {
-   "path": "ops/ssm_scan_f32.loom"
-  },
-  {
-   "path": "ops/arange_f32.loom"
-  },
-  {
-   "path": "ops/cast_f32_i32.loom"
-  },
-  {
-   "path": "ops/set_rows_4d_f32.loom"
-  },
-  {
-   "path": "ops/copy_strided_dest_f32.loom"
   }
  ],
  "exports": [
@@ -11542,6 +11545,75 @@
    ]
   },
   {
+   "name": "ggml_mul_mat_id_scaled_f32_accum_publish_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_mul_mat_id_scaled_f32_accum_publish_f32",
+   "source": "ops/matmul_id/scaled_f32_accum_publish_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "input",
+    "expert_table",
+    "partition_table",
+    "weight",
+    "scales",
+    "route_ids",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read",
+    "read",
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/matmul_id/scaled_f32_accum_publish_f32.loom"
+    ],
+    "library_sources": [
+     "motifs/mul_mat_id_f32_f32_wmma_core.loom",
+     "motifs/dequant.loom",
+     "motifs/dequant_prism.loom",
+     "motifs/dequant_1bit.loom",
+     "motifs/q4_k_f16.loom",
+     "motifs/q6_k_f16.loom",
+     "motifs/q8_0_f16.loom",
+     "motifs/q8_1_f16.loom",
+     "motifs/f16_f16.loom",
+     "motifs/bf16_f16.loom",
+     "motifs/f32_f16.loom"
+    ]
+   },
+   "compile_dependencies": [
+    "motifs/mul_mat_id_f32_f32_wmma_core.loom",
+    "motifs/dequant.loom",
+    "motifs/dequant_prism.loom",
+    "motifs/dequant_1bit.loom",
+    "motifs/q4_k_f16.loom",
+    "motifs/q6_k_f16.loom",
+    "motifs/q8_0_f16.loom",
+    "motifs/q8_1_f16.loom",
+    "motifs/f16_f16.loom",
+    "motifs/bf16_f16.loom",
+    "motifs/f32_f16.loom"
+   ]
+  },
+  {
    "name": "ggml_mul_mat_id_swiglu_f32_f32_wmma",
    "family": "loom_libs",
    "symbol": "ggml_mul_mat_id_swiglu_f32_f32_wmma",
@@ -15329,6 +15401,14 @@
     {
      "name": "mask_span",
      "type": "index"
+    },
+    {
+     "name": "mask_head_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_stride",
+     "type": "index"
     }
    ],
    "launch_parameters": [
@@ -15350,6 +15430,14 @@
     },
     {
      "name": "mask_span",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_stride",
      "type": "index"
     }
    ],
@@ -15400,6 +15488,14 @@
     {
      "name": "mask_span",
      "type": "index"
+    },
+    {
+     "name": "mask_head_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_stride",
+     "type": "index"
     }
    ],
    "launch_parameters": [
@@ -15421,6 +15517,14 @@
     },
     {
      "name": "mask_span",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_stride",
      "type": "index"
     }
    ],

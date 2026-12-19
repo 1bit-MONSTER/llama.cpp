@@ -2207,6 +2207,17 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
     if (!ggml::hrx::moe_tail_claimable(device, op)) {
         return false;
     }
+    // Quantized-weight scales (upstream PR 28898/33266): a backend without a scale epilogue must reject
+    // scaled MUL_MAT / MUL_MAT_ID to the CPU. HRX has no dense scaled MUL_MAT epilogue and only the exact
+    // 4-input NVFP4 per-expert [128] layout for MUL_MAT_ID; every other scaled form is declined so the
+    // scheduler keeps it on the CPU instead of running it with its scale input dropped.
+    if (op->op == GGML_OP_MUL_MAT && ggml::hrx::mul_mat_has_scale_input(op)) {
+        return false;
+    }
+    if (op->op == GGML_OP_MUL_MAT_ID && ggml::hrx::mul_mat_id_has_scale_input(op) &&
+        !ggml::hrx::mul_mat_id_scaled_layout_supported(op)) {
+        return false;
+    }
     if (op->op == GGML_OP_CPY && conv_slot_order_cast_supported(op)) {
         return true;
     }

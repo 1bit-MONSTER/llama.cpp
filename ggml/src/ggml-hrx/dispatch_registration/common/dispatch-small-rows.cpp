@@ -15,6 +15,7 @@
 #include "dispatch-small-rows.h"
 #include "get-rows-strided.h"
 #include "dispatch-mul-mat-common.h"
+#include "dispatch-layout-utils.h"
 
 #include "ggml.h"
 #include "graph/graph-matcher.h"
@@ -401,8 +402,19 @@ static bool match_binary_strided(const DispatchMatchContext & context, DispatchM
         a[i] = lhs->ne[i] == 1 ? 0 : static_cast<int64_t>(lhs->nb[i] / sizeof(float));
         b[i] = rhs->ne[i] == 1 ? 0 : static_cast<int64_t>(rhs->nb[i] / sizeof(float));
     }
-    const int64_t a_extent = static_cast<int64_t>(lhs->byte_count / sizeof(float));
-    const int64_t b_extent = static_cast<int64_t>(rhs->byte_count / sizeof(float));
+    // inkling2#727: the kernel bounds every gather with a_extent/b_extent. A broadcast source can be
+    // a view whose strides reach past its packed byte_count (Inkling's dynamic-conv tap is a
+    // [1, heads, tokens] view of a [n_conv, heads, tokens] tensor); bounding it with byte_count
+    // clamped every tap after the first to index 0. Use the real span relative to the view start
+    // and bind the storage root range, as common.binary_f32 does.
+    size_t lhs_span_bytes = 0;
+    size_t rhs_span_bytes = 0;
+    if (!strided_f32_storage_span_bytes(*lhs, lhs_span_bytes) ||
+        !strided_f32_storage_span_bytes(*rhs, rhs_span_bytes)) {
+        return false;
+    }
+    const int64_t a_extent = static_cast<int64_t>(lhs_span_bytes / sizeof(float));
+    const int64_t b_extent = static_cast<int64_t>(rhs_span_bytes / sizeof(float));
     if (a_extent < 1 || b_extent < 1 || a_extent > 268435456 || b_extent > 268435456) {
         return false;
     }
@@ -419,8 +431,8 @@ static bool match_binary_strided(const DispatchMatchContext & context, DispatchM
     dispatch.kernel.integer_parameters.emplace("a_extent", a_extent);
     dispatch.kernel.integer_parameters.emplace("b_extent", b_extent);
     dispatch.kernel.integer_parameters.emplace("op", op);
-    dispatch.bindings.push_back({ lhs->id, 0, lhs->byte_count });
-    dispatch.bindings.push_back({ rhs->id, 0, rhs->byte_count });
+    dispatch.bindings.push_back({ lhs->storage_root, lhs->storage_offset, lhs_span_bytes });
+    dispatch.bindings.push_back({ rhs->storage_root, rhs->storage_offset, rhs_span_bytes });
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });
     finish(context, match, std::move(dispatch));
     return true;

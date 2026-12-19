@@ -3891,6 +3891,68 @@ static void run_view_mul_f32_cpu_reference_case() {
     ggml_backend_free(hrx_backend);
 }
 
+// inkling2 #727: the dynamic-conv tap is a [1, heads, tokens] view of a [n_conv, heads, tokens] tensor, so its
+// strides reach past its packed byte count and common.binary_strided_f32 must bound the tap by its real strided span
+// (relative to the view start) and bind the storage root range. Before the fix every tap index past byte_count/4
+// read as zero, which corrupted every Inkling layer's dynamic short convolution.
+static void run_binary_strided_tap_cpu_reference_case() {
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr && hrx_ctx != nullptr);
+
+    constexpr int64_t n_conv = 4, n_heads = 32, n_channels = 2304, n_tokens = 16;
+    const int64_t n_ch_per_head = n_channels / n_heads;
+    auto build = [&](ggml_context * ctx, ggml_tensor ** window, ggml_tensor ** dynamic) {
+        *dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv * n_heads, n_tokens);
+        *window  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ch_per_head, n_heads, n_tokens);
+        ggml_tensor * dyn3 = ggml_reshape_3d(ctx, *dynamic, n_conv, n_heads, n_tokens);
+        ggml_tensor * tap  = ggml_view_3d(ctx, dyn3, 1, n_heads, n_tokens, dyn3->nb[1], dyn3->nb[2], 0);
+        return ggml_mul(ctx, *window, tap);
+    };
+    ggml_tensor * cpu_window = nullptr;
+    ggml_tensor * hrx_window = nullptr;
+    ggml_tensor * cpu_dynamic = nullptr;
+    ggml_tensor * hrx_dynamic = nullptr;
+    ggml_tensor * cpu_output = build(cpu_ctx, &cpu_window, &cpu_dynamic);
+    ggml_tensor * hrx_output = build(hrx_ctx, &hrx_window, &hrx_dynamic);
+    REQUIRE(ggml_backend_supports_op(hrx_backend, hrx_output));
+
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_output);
+    ggml_build_forward_expand(hrx_graph, hrx_output);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { "loom_libs:ggml_binary_strided_f32" });
+
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr && hrx_buffer != nullptr);
+    {
+        const std::vector<float> w = make_pattern_f32(static_cast<size_t>(ggml_nelements(hrx_window)), 7, 0.25f);
+        const std::vector<float> d = make_pattern_f32(static_cast<size_t>(ggml_nelements(hrx_dynamic)), 13, 0.125f);
+        set_tensor_pair_bytes(cpu_backend, cpu_window, hrx_backend, hrx_window, w.data(), w.size() * sizeof(float));
+        set_tensor_pair_bytes(cpu_backend, cpu_dynamic, hrx_backend, hrx_dynamic, d.data(), d.size() * sizeof(float));
+    }
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 0.0f);
+
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
 static void run_glu_split_f32_cpu_reference_case(ggml_glu_op glu_op) {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
@@ -7982,10 +8044,15 @@ static void run_cont_f16_cpu_reference_case() {
 }
 
 // engine#3709 follow-up: Inkling-2-Mini's sink attention softmax uses an F16 mask (the old sink matcher took only F32).
-static void run_softmax_mask_sink_f16_case(int64_t cols, int64_t q_rows, int64_t heads, float scale) {
+// engine#3741: its relative-position bias expands the mask to [cols, q_rows, n_head, 1] (per-head mask rows), not
+// [cols, q_rows, 1, 1]; the matcher/kernel must index the mask head stride (CPU i12 = i02 % mask.ne[2]).
+static void run_softmax_mask_sink_case(ggml_type mask_type, int64_t cols, int64_t q_rows, int64_t heads,
+                                       int64_t mask_heads, float scale) {
     use_loom_softmax_mask_route();
-    VisionOpInput mask{ GGML_TYPE_F16, { cols, q_rows, 1, 1 } };
+    VisionOpInput mask{ mask_type, { cols, q_rows, mask_heads, 1 } };
     VisionOpInput sinks{ GGML_TYPE_F32, { heads, 1, 1, 1 } };
+    const char * kernel = mask_type == GGML_TYPE_F16 ? "loom_libs:ggml_softmax_mask_rows_sink_f16mask_f32"
+                                                     : "loom_libs:ggml_softmax_mask_rows_sink_f32";
     run_vision_op_cpu_reference_case(
         { { GGML_TYPE_F32, { cols, q_rows, heads, 1 } }, mask, sinks },
         [=](ggml_context * c, const std::vector<ggml_tensor *> & x) {
@@ -7993,7 +8060,11 @@ static void run_softmax_mask_sink_f16_case(int64_t cols, int64_t q_rows, int64_t
             ggml_soft_max_add_sinks(out, x[2]);
             return out;
         },
-        "loom_libs:ggml_softmax_mask_rows_sink_f16mask_f32", 1e-5f, 1e-4f);
+        kernel, 1e-5f, 1e-4f);
+}
+
+static void run_softmax_mask_sink_f16_case(int64_t cols, int64_t q_rows, int64_t heads, float scale) {
+    run_softmax_mask_sink_case(GGML_TYPE_F16, cols, q_rows, heads, 1, scale);
 }
 
 static void run_cont_f16_schedule_case() {
@@ -8389,6 +8460,8 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_ssm_conv_prefill_recurrent_case(GGML_TYPE_Q6_K, true, true); });
     add(suite, "view_mul_f32_cpu_reference",
         [=] { run_view_mul_f32_cpu_reference_case(); });
+    add(suite, "binary_strided_tap_f32_cpu_reference",
+        [=] { run_binary_strided_tap_cpu_reference_case(); });
     add(suite, "strided_cont.2",
         [=] { run_strided_cont_cpu_reference_case(2); });
     add(suite, "strided_cont.23",
@@ -8412,6 +8485,12 @@ static void add_cases(test_runner::Suite & suite) {
     suite.host_case("cont_f16.schedule", [=] { run_cont_f16_schedule_case(); });
     add(suite, "softmax_mask_sink_f16.inkling_shape", [=] { run_softmax_mask_sink_f16_case(256, 1, 24, 0.0883883f); });
     add(suite, "softmax_mask_sink_f16.rows4", [=] { run_softmax_mask_sink_f16_case(128, 4, 8, 0.1f); });
+    add(suite, "softmax_mask_sink_f16.inkling_per_head", [=] {
+        run_softmax_mask_sink_case(GGML_TYPE_F16, 256, 1, 24, 24, 0.0883883f);
+    });
+    add(suite, "softmax_mask_sink_f32.inkling_per_head", [=] {
+        run_softmax_mask_sink_case(GGML_TYPE_F32, 256, 1, 24, 24, 0.0883883f);
+    });
     add(suite, "cont_f16.transposed_view", [=] { run_cont_f16_cpu_reference_case(); });
     add(suite, "vision_softmax_mask.zaya_336px_window", [=] { run_vision_softmax_mask_case(576, 16, 64, 0.125f); });
     add(suite, "vision_softmax_mask.odd_window", [=] { run_vision_softmax_mask_case(100, 3, 7, 0.3f); });
