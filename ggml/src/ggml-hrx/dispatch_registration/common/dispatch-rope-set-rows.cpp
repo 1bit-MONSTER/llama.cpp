@@ -32,6 +32,7 @@ static constexpr KernelCatalogRef kRopeTokenScaleF32Kernel =
 static constexpr KernelCatalogRef kSetRowsKernel        = GGML_HRX_KERNEL_REF("loom_libs", "ggml_set_rows");
 static constexpr KernelCatalogRef kSetRowsScatterKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_set_rows_scatter");
 static constexpr KernelCatalogRef kRopeSetRowsF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_rope_set_rows_f32");
+static constexpr KernelCatalogRef kRmsNormRopeF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_rmsnorm_rope_f32");
 // token range of the Loom rope kernels; a longer standalone ROPE runs as token chunks (dispatch-token-chunks.h)
 static constexpr int64_t kRopeKernelMaxTokens = 2048;
 
@@ -878,6 +879,95 @@ static bool match_rope_f32_dispatch(const DispatchMatchContext & context, Dispat
         dispatch_match);
 }
 
+// Fused weightless RMSNorm -> normal-mode RoPE tail: one dispatch replaces an RMS_NORM node whose single consumer
+// is a ROPE node (normal pairing, n_offs window) and writes the normalized+rotated row once. The rope validation,
+// theta table and unit frequency factors are the standalone rope_f32 ones; the kernel reuses
+// @ggml.rmsnorm_f32.row_scale for the exact same reduction.
+static bool match_rmsnorm_rope_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    const GraphNode * root = context.root_node;
+    if (root == nullptr || root->op != GGML_OP_RMS_NORM || root->inputs.size() != 1 || !context.graph.has_index()) {
+        return false;
+    }
+    size_t root_index = 0;
+    if (!context.graph.index().node_index(root, root_index) || root_index >= context.covered_nodes.size() ||
+        context.covered_nodes[root_index]) {
+        return false;
+    }
+    const RmsNormParams * rms_params = op_params_as<RmsNormParams>(root->params);
+    if (rms_params == nullptr || !std::isfinite(rms_params->eps) || rms_params->eps <= 0.0f) {
+        return false;
+    }
+    const Value * input  = graph_value(context.graph, root->inputs[0]);
+    const Value * rms_out = graph_value(context.graph, root->output);
+    if (input == nullptr || rms_out == nullptr || input->type != GGML_TYPE_F32 || rms_out->type != GGML_TYPE_F32 ||
+        !is_packed_f32_rope_layout(*input) || !same_shape(*input, *rms_out) || input->storage_root == rms_out->storage_root) {
+        return false;
+    }
+    const int64_t head_size   = input->ne[0];
+    const int64_t head_count  = input->ne[1];
+    const int64_t token_count = input->ne[2];
+    if (input->ne[3] != 1 || token_count < 1 || token_count > kRopeKernelMaxTokens || head_count < 1 ||
+        head_count > 256 || head_size < 64 || head_size > 1024 || head_size % 64 != 0) {
+        return false;
+    }
+    const std::vector<const GraphNode *> & consumers = context.graph.index().consumers(root->output);
+    if (consumers.size() != 1 || consumers.front() == nullptr || consumers.front()->op != GGML_OP_ROPE) {
+        return false;
+    }
+    const GraphNode * rope = consumers.front();
+    size_t            rope_index = 0;
+    if (!context.graph.index().node_index(rope, rope_index) || rope_index >= context.covered_nodes.size() ||
+        context.covered_nodes[rope_index]) {
+        return false;
+    }
+    if (rope->inputs.empty() || rope->inputs[0] != root->output) {
+        return false;
+    }
+    const RopeParams * rope_params = op_params_as<RopeParams>(rope->params);
+    if (rope_params == nullptr || rope_generic_kernel_mode(*rope_params) != 0) {
+        return false;   // this kernel implements normal pairing only; NEOX/sectioned ropes keep the standalone matcher
+    }
+    if (!is_supported_rope_params(*rope_params, head_size)) {
+        return false;
+    }
+    const RopeMatch rope_match = match_rope_f32(context.graph, rope);
+    if (!rope_match.matched() || rope_match.input != rms_out || rope_match.head_size != head_size ||
+        rope_match.head_count != head_count || rope_match.token_count != token_count ||
+        rope_match.n_offs != rope_params->n_offs || rope_match.mode != 0 || rope_params->n_dims < 4 ||
+        rope_params->n_dims > 1024 || rope_params->n_dims % 4 != 0 || rope_params->n_offs % 4 != 0 ||
+        rope_params->n_offs + rope_params->n_dims > head_size || !is_packed_f32_rope_layout(*rms_out) ||
+        !is_packed_f32_rope_layout(*rope_match.output) ||
+        input->storage_root == rope_match.output->storage_root ||
+        rms_out->storage_root == rope_match.output->storage_root) {
+        return false;
+    }
+
+    const auto [theta, freq_factors] =
+        add_rope_frequency_bindings(context, rope_match, dispatch_match, "common.rmsnorm_rope_f32");
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kRmsNormRopeF32Kernel);
+    const char * prefix = "ggml.rmsnorm_rope_f32.";
+    dispatch.kernel.compile_parameters.emplace(std::string(prefix) + "head_size", to_config_value(head_size));
+    dispatch.kernel.compile_parameters.emplace(std::string(prefix) + "head_count", to_config_value(head_count));
+    dispatch.kernel.compile_parameters.emplace(std::string(prefix) + "token_count", to_config_value(token_count));
+    dispatch.kernel.compile_parameters.emplace(std::string(prefix) + "n_dims", to_config_value(rope_params->n_dims));
+    dispatch.kernel.compile_parameters.emplace(std::string(prefix) + "n_offs", to_config_value(rope_params->n_offs));
+    dispatch.kernel.compile_parameters.emplace(std::string(prefix) + "epsilon", rope_mscale_config_value(rms_params->eps));
+    dispatch.kernel.compile_parameters.emplace(std::string(prefix) + "mscale",
+                                               rope_mscale_config_value(rope_match.rope_mscale));
+    dispatch.bindings.push_back({ input->id, 0, input->byte_count });
+    dispatch.bindings.push_back({ rope_match.positions->id, 0, rope_match.positions->byte_count });
+    dispatch.bindings.push_back({ theta, 0, rope_match.theta_bytes });
+    dispatch.bindings.push_back({ freq_factors, 0, rope_match.freq_factors_bytes });
+    dispatch.bindings.push_back({ rope_match.output->id, 0, rope_match.output->byte_count });
+    if (!append_covered_node_index_once(context.graph, context.covered_nodes, root, dispatch_match.covered_nodes) ||
+        !append_covered_node_index_once(context.graph, context.covered_nodes, rope, dispatch_match.covered_nodes)) {
+        return false;
+    }
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 static SetRowsMatch match_set_rows_scatter(const Graph & graph, const GraphNode * node) {
     SetRowsMatch match;
     if (node == nullptr || node->op != GGML_OP_SET_ROWS || node->inputs.size() != 3) {
@@ -988,6 +1078,14 @@ static bool match_set_rows_dispatch(const DispatchMatchContext & context, Dispat
 }  // namespace
 
 void register_rope_set_rows_dispatches(DispatchRegistryBuilder & registry) {
+    registry.add({
+        "common.rmsnorm_rope_f32",
+        GGML_OP_RMS_NORM,
+        DispatchMatchKind::Fused,
+        310,
+        DispatchSource::Common,
+        match_rmsnorm_rope_f32_dispatch,
+    });
     registry.add({
         "common.rope_set_rows.f32",
         GGML_OP_ROPE,

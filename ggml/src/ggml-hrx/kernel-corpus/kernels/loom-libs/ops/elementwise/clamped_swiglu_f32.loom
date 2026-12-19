@@ -1,0 +1,63 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// SwiGLU with per-input clamp bounds, matching ggml_clamp(gate,-inf,L),
+// ggml_clamp(up,-L,L), ggml_swiglu_split(gate,up) in one pass.
+template.decl @ggml.binary_f32.apply(%op: index, %lhs: f32, %rhs: f32) -> (f32)
+
+amdgpu.target<gfx11-generic> @ggml_clamped_swiglu_f32_gfx11_wave64 {subgroup_size = 64}
+
+config.decl @ggml.clamped_swiglu_f32.gate_min : f32
+config.decl @ggml.clamped_swiglu_f32.gate_max : f32
+config.decl @ggml.clamped_swiglu_f32.up_min : f32
+config.decl @ggml.clamped_swiglu_f32.up_max : f32
+
+kernel.def target(@ggml_clamped_swiglu_f32_gfx11_wave64) export("ggml_clamped_swiglu_f32") @ggml_clamped_swiglu_f32(%element_count: index) {
+  %one = index.constant 1 : index
+  %twofiftysix = index.constant 256 : index
+  %rounding = index.constant 255 : index
+  %rounded = index.add %element_count, %rounding : index
+  %workgroup_count = index.div %rounded, %twofiftysix : index
+  kernel.launch.config workgroups(%workgroup_count, %one, %one) workgroup_size(%twofiftysix, %one, %one) : index
+} launch(%element_count: index, %gate: buffer, %up: buffer, %output: buffer) {
+  %count = index.assume %element_count [range(%element_count, 1, 536870912)] : index
+  %gate_min = config.get @ggml.clamped_swiglu_f32.gate_min : f32
+  %gate_max = config.get @ggml.clamped_swiglu_f32.gate_max : f32
+  %up_min = config.get @ggml.clamped_swiglu_f32.up_min : f32
+  %up_max = config.get @ggml.clamped_swiglu_f32.up_max : f32
+  %workgroup = kernel.workgroup.id<x> : index
+  %workitem = kernel.workitem.id<x> : index
+  %twofiftysix = index.constant 256 : index
+  %base0 = index.mul %workgroup, %twofiftysix : index
+  %linear0 = index.add %base0, %workitem : index
+  %linear = index.assume %linear0 [range(%linear0, 0, 536871167)] : index
+  %in_bounds = index.cmp ult, %linear, %count : index
+  %c0_offset = index.constant 0 : offset
+  %gate_view = buffer.view %gate[%c0_offset] : buffer -> view<[%count]xf32>
+  %up_view = buffer.view %up[%c0_offset] : buffer -> view<[%count]xf32>
+  %output_view = buffer.view %output[%c0_offset] : buffer -> view<[%count]xf32>
+  scf.if %in_bounds {
+    %gate_value = view.load %gate_view[%linear] : view<[%count]xf32> -> f32
+    %up_value = view.load %up_view[%linear] : view<[%count]xf32> -> f32
+    %gate_above = scalar.maxnumf %gate_value, %gate_min : f32
+    %gate_clamped = scalar.minnumf %gate_above, %gate_max : f32
+    %up_above = scalar.maxnumf %up_value, %up_min : f32
+    %up_clamped = scalar.minnumf %up_above, %up_max : f32
+    %swiglu_op = index.constant 4 : index
+    %result = template.apply<@ggml.binary_f32.apply>(%swiglu_op, %gate_clamped, %up_clamped) : (index, f32, f32) -> (f32)
+    view.store %result, %output_view[%linear] : f32, view<[%count]xf32>
+  }
+  kernel.return
+}

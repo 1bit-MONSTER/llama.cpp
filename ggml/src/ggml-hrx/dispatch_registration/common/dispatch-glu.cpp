@@ -4,11 +4,14 @@
 
 #include "dispatch-layout-utils.h"
 #include "dispatch-mul-mat-common.h"
+#include "graph/graph-matcher.h"
 #include "ggml.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -16,6 +19,7 @@ namespace ggml::hrx {
 namespace {
 
 static constexpr KernelCatalogRef kBinaryF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_binary_f32");
+static constexpr KernelCatalogRef kClampedSwiGLUF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_clamped_swiglu_f32");
 
 static const Value * graph_value(const Graph & graph, ValueId id) {
     return graph.values().find(id);
@@ -28,6 +32,15 @@ static bool positive_shape(const Value & value) {
         }
     }
     return value.element_count > 0;
+}
+
+static bool same_shape(const Value & lhs, const Value & rhs) {
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (lhs.ne[i] != rhs.ne[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool packed_f32_layout(const Value & value) {
@@ -200,9 +213,132 @@ static bool match_packed_glu_f32_dispatch(const DispatchMatchContext & context, 
     return true;
 }
 
+static std::string glu_f32_config(float value) {
+    std::ostringstream out;
+    out.precision(9);
+    out << value;
+    return out.str();
+}
+
+// SwiGLU with one CLAMP node on each input (DeepSeek-V4's ffn_* gate/up clamped split-SwiGLU): the two clamp
+// passes and their transient tensors are absorbed into the GLU kernel. Rooted at the first clamp the scheduler
+// visits (the producer side) and covers the sibling clamp and the GLU. Both sides must be clamped; a single-side
+// clamp stays on the unfused path.
+static bool match_clamped_swiglu_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * root = context.root_node;
+    if (root == nullptr || root->op != GGML_OP_CLAMP || root->inputs.size() != 1 || !context.graph.has_index()) {
+        return false;
+    }
+    size_t root_index = 0;
+    if (!context.graph.index().node_index(root, root_index) || root_index >= context.covered_nodes.size() ||
+        context.covered_nodes[root_index]) {
+        return false;
+    }
+    const std::vector<const GraphNode *> & root_consumers = context.graph.index().consumers(root->output);
+    if (root_consumers.size() != 1 || root_consumers.front() == nullptr ||
+        root_consumers.front()->op != GGML_OP_GLU) {
+        return false;
+    }
+    const GraphNode * glu = root_consumers.front();
+    if (glu->inputs.size() != 2 || glu->inputs[0] == glu->inputs[1] || !common_is_swiglu_params(glu->params)) {
+        return false;
+    }
+    size_t glu_index = 0;
+    if (!context.graph.index().node_index(glu, glu_index) || glu_index >= context.covered_nodes.size() ||
+        context.covered_nodes[glu_index]) {
+        return false;
+    }
+    int root_side = -1;
+    for (int s = 0; s < 2; ++s) {
+        if (glu->inputs[s] == root->output) {
+            root_side = s;
+        }
+    }
+    if (root_side < 0) {
+        return false;
+    }
+    const Value * output = graph_value(context.graph, glu->output);
+    if (output == nullptr || output->type != GGML_TYPE_F32 || !output->contiguous || output->alias_source.value >= 0 ||
+        !positive_shape(*output) || static_cast<uint64_t>(output->element_count) > kBinaryF32MaxElements) {
+        return false;
+    }
+
+    struct Side {
+        const GraphNode * clamp = nullptr;
+        const Value *     raw   = nullptr;
+        float             lo    = 0.0f;
+        float             hi    = 0.0f;
+    };
+    Side sides[2];
+    for (int s = 0; s < 2; ++s) {
+        const GraphNode * clamp = s == root_side ? root : context.graph.index().producer(glu->inputs[s]);
+        if (clamp == nullptr || clamp->op != GGML_OP_CLAMP || clamp->inputs.size() != 1) {
+            return false;
+        }
+        size_t clamp_index = 0;
+        if (!context.graph.index().node_index(clamp, clamp_index) || clamp_index >= context.covered_nodes.size() ||
+            context.covered_nodes[clamp_index]) {
+            return false;
+        }
+        const std::vector<const GraphNode *> & clamp_consumers = context.graph.index().consumers(clamp->output);
+        if (clamp_consumers.size() != 1 || clamp_consumers.front() != glu) {
+            return false;
+        }
+        const std::vector<const GraphNode *> & raw_consumers = context.graph.index().consumers(clamp->inputs[0]);
+        if (raw_consumers.size() != 1 || raw_consumers.front() != clamp) {
+            return false;
+        }
+        const ClampParams * params = op_params_as<ClampParams>(clamp->params);
+        const Value * raw = graph_value(context.graph, clamp->inputs[0]);
+        const Value * clamped = graph_value(context.graph, clamp->output);
+        if (params == nullptr || raw == nullptr || clamped == nullptr || raw->type != GGML_TYPE_F32 ||
+            clamped->type != GGML_TYPE_F32 || !raw->contiguous || !clamped->contiguous || !same_shape(*raw, *clamped) ||
+            !same_shape(*raw, *output) || raw->alias_source.value >= 0 || std::isnan(params->min) ||
+            std::isnan(params->max) || params->min > params->max) {
+            return false;
+        }
+        sides[s].clamp = clamp;
+        sides[s].raw   = raw;
+        sides[s].lo    = params->min;
+        sides[s].hi    = params->max;
+    }
+    if (!storage_ranges_disjoint(*sides[0].raw, 0, sides[0].raw->byte_count, *sides[1].raw, 0, sides[1].raw->byte_count) ||
+        !storage_ranges_disjoint(*sides[0].raw, 0, sides[0].raw->byte_count, *output, 0, output->byte_count) ||
+        !storage_ranges_disjoint(*sides[1].raw, 0, sides[1].raw->byte_count, *output, 0, output->byte_count)) {
+        return false;
+    }
+
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kClampedSwiGLUF32Kernel);
+    dispatch.kernel.integer_parameters.emplace("element_count", output->element_count);
+    const char * prefix = "ggml.clamped_swiglu_f32.";
+    dispatch.kernel.compile_parameters.emplace(std::string(prefix) + "gate_min", glu_f32_config(sides[0].lo));
+    dispatch.kernel.compile_parameters.emplace(std::string(prefix) + "gate_max", glu_f32_config(sides[0].hi));
+    dispatch.kernel.compile_parameters.emplace(std::string(prefix) + "up_min", glu_f32_config(sides[1].lo));
+    dispatch.kernel.compile_parameters.emplace(std::string(prefix) + "up_max", glu_f32_config(sides[1].hi));
+    dispatch.bindings.push_back({ sides[0].raw->id, 0, sides[0].raw->byte_count });
+    dispatch.bindings.push_back({ sides[1].raw->id, 0, sides[1].raw->byte_count });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    if (!append_covered_node_index_once(context.graph, context.covered_nodes, glu, match.covered_nodes) ||
+        !append_covered_node_index_once(context.graph, context.covered_nodes, sides[0].clamp, match.covered_nodes) ||
+        !append_covered_node_index_once(context.graph, context.covered_nodes, sides[1].clamp, match.covered_nodes)) {
+        return false;
+    }
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 }  // namespace
 
 void register_glu_dispatches(DispatchRegistryBuilder & registry) {
+    registry.add({
+        "common.clamped_swiglu_f32",
+        GGML_OP_CLAMP,
+        DispatchMatchKind::Fused,
+        20,
+        DispatchSource::Common,
+        match_clamped_swiglu_f32_dispatch,
+    });
     registry.add({
         "common.packed_glu_f32",
         GGML_OP_GLU,

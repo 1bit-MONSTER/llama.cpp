@@ -883,6 +883,12 @@
   },
   {
    "path": "ops/copy_strided_dest_f32.loom"
+  },
+  {
+   "path": "ops/elementwise/clamped_swiglu_f32.loom"
+  },
+  {
+   "path": "ops/normalization/rmsnorm_rope_f32.loom"
   }
  ],
  "exports": [
@@ -16091,6 +16097,84 @@
     "mode": "direct",
     "primary_sources": [
      "ops/binary_f32.loom"
+    ],
+    "library_sources": [
+     "motifs/elementwise/binary_apply.loom"
+    ]
+   },
+   "compile_dependencies": [
+    "motifs/elementwise/binary_apply.loom"
+   ]
+  },
+  {
+   "name": "ggml_rmsnorm_rope_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_rmsnorm_rope_f32",
+   "source": "ops/normalization/rmsnorm_rope_f32.loom",
+   "workload_parameters": [],
+   "launch_parameters": [],
+   "bindings": [
+    "input",
+    "positions",
+    "theta",
+    "freq_factors",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/normalization/rmsnorm_rope_f32.loom"
+    ],
+    "library_sources": [
+     "motifs/rmsnorm_f32.loom",
+     "motifs/rope_f32.loom"
+    ]
+   },
+   "compile_dependencies": [
+    "motifs/rmsnorm_f32.loom",
+    "motifs/rope_f32.loom"
+   ]
+  },
+  {
+   "name": "ggml_clamped_swiglu_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_clamped_swiglu_f32",
+   "source": "ops/elementwise/clamped_swiglu_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "gate",
+    "up",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/elementwise/clamped_swiglu_f32.loom"
     ],
     "library_sources": [
      "motifs/elementwise/binary_apply.loom"

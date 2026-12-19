@@ -11041,6 +11041,9 @@ template <typename F> static void addon_kernel_case(Suite & suite, std::string n
 }
 #endif
 
+static void run_rmsnorm_rope_fusion_schedule_checks();
+static void run_clamped_swiglu_fusion_schedule_checks();
+
 static void register_basic_ops_cases(Suite & suite) {
     suite.host_case("support.route_outcome", [] { run_route_outcome_checks(); });   // engine#3120: the route decision
     for (const ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
@@ -11080,6 +11083,8 @@ static void register_basic_ops_cases(Suite & suite) {
     suite.host_case("strided_elementwise.schedule", [] { run_strided_elementwise_schedule_checks(); });   // engine#3491
     suite.host_case("pad_tail.schedule", [] { run_pad_tail_schedule_checks(); });   // engine#3577
     suite.host_case("rmsnorm.strided.schedule", [] { run_rmsnorm_strided_schedule_checks(); });   // engine#3554
+    suite.host_case("rmsnorm_rope.schedule", [] { run_rmsnorm_rope_fusion_schedule_checks(); });   // engine#3849
+    suite.host_case("clamped_swiglu.schedule", [] { run_clamped_swiglu_fusion_schedule_checks(); });   // engine#3849
     // engine#3383: the fallback takes an alternate only through a full ordered layout alias, never through a reordering
     // view or a write that reuses the storage.
     suite.host_case("support.alternate_value_alias_lookup", [] { run_alternate_value_alias_lookup_checks(); });
@@ -11744,6 +11749,130 @@ static void register_dense_matmul_cases(Suite & suite) {
     });
 }
 
+// #3849 prefill row: weightless RMSNorm -> normal-mode RoPE tail kernel against the CPU backend.
+static void run_rmsnorm_rope_cpu_reference_case() {
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size         = 4 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr);
+    REQUIRE(hrx_ctx != nullptr);
+
+    constexpr int64_t head_size   = 512;
+    constexpr int64_t head_count  = 2;
+    constexpr int64_t token_count = 3;
+    const auto build = [&](ggml_context * ctx, ggml_tensor *& x, ggml_tensor *& positions, ggml_tensor *& output) {
+        x         = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_size, head_count, token_count);
+        positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, token_count);
+        ggml_tensor * normed = ggml_rms_norm(ctx, x, 1.0e-6f);
+        ggml_tensor * rope   = ggml_rope_ext(ctx, normed, positions, nullptr, 64, 0, 4096, 10000.0f, 1.0f, 0.0f,
+                                             1.0f, 0.0f, 0.0f);
+        output = ggml_rope_set_offset(rope, 448);
+    };
+    ggml_tensor * cpu_x = nullptr, * cpu_positions = nullptr, * cpu_output = nullptr;
+    ggml_tensor * hrx_x = nullptr, * hrx_positions = nullptr, * hrx_output = nullptr;
+    build(cpu_ctx, cpu_x, cpu_positions, cpu_output);
+    build(hrx_ctx, hrx_x, hrx_positions, hrx_output);
+
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_output);
+    ggml_build_forward_expand(hrx_graph, hrx_output);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { "loom_libs:ggml_rmsnorm_rope_f32" });
+
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr);
+    REQUIRE(hrx_buffer != nullptr);
+
+    const std::vector<float> x = make_pattern_f32(head_size * head_count * token_count, 31, 0.07f);
+    const int32_t positions[token_count] = { 0, 5, 11 };
+    set_tensor_pair_bytes(cpu_backend, cpu_x, hrx_backend, hrx_x, x.data(), x.size() * sizeof(float));
+    set_tensor_pair_bytes(cpu_backend, cpu_positions, hrx_backend, hrx_positions, positions, sizeof(positions));
+
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 5.0e-4f);
+
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
+// #3849 prefill row: clamped SwiGLU kernel against the CPU backend (both clamp sides, DSV4 bounds).
+static void run_clamped_swiglu_cpu_reference_case() {
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size         = 4 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr);
+    REQUIRE(hrx_ctx != nullptr);
+
+    constexpr int64_t hidden_size = 1024;
+    constexpr int64_t token_count = 3;
+    const auto build = [&](ggml_context * ctx, ggml_tensor *& gate, ggml_tensor *& up, ggml_tensor *& output) {
+        gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden_size, token_count);
+        up   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden_size, token_count);
+        ggml_tensor * gate_clamped = ggml_clamp(ctx, gate, -INFINITY, 10.0f);
+        ggml_tensor * up_clamped   = ggml_clamp(ctx, up, -10.0f, 10.0f);
+        output                     = ggml_swiglu_split(ctx, gate_clamped, up_clamped);
+    };
+    ggml_tensor * cpu_gate = nullptr, * cpu_up = nullptr, * cpu_output = nullptr;
+    ggml_tensor * hrx_gate = nullptr, * hrx_up = nullptr, * hrx_output = nullptr;
+    build(cpu_ctx, cpu_gate, cpu_up, cpu_output);
+    build(hrx_ctx, hrx_gate, hrx_up, hrx_output);
+
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_output);
+    ggml_build_forward_expand(hrx_graph, hrx_output);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { "loom_libs:ggml_clamped_swiglu_f32" });
+
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr);
+    REQUIRE(hrx_buffer != nullptr);
+
+    constexpr int64_t            element_count = hidden_size * token_count;
+    std::vector<float>           gate(element_count);
+    std::vector<float>           up(element_count);
+    for (int64_t i = 0; i < element_count; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(element_count - 1);
+        gate[i]       = -16.0f + 32.0f * t;
+        up[i]         = 12.0f * std::sin(0.37f * static_cast<float>(i));
+    }
+    set_tensor_pair_bytes(cpu_backend, cpu_gate, hrx_backend, hrx_gate, gate.data(), gate.size() * sizeof(float));
+    set_tensor_pair_bytes(cpu_backend, cpu_up, hrx_backend, hrx_up, up.data(), up.size() * sizeof(float));
+
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 5.0e-4f);
+
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
 static void register_rmsnorm_and_scheduling_cases(Suite & suite) {
     suite.host_case("support.lfm_head_rope.availability", [] { run_lfm_head_rope_availability_checks(); });
     suite.host_case("gemma_post_proj.matcher_negatives", [] { run_gemma_post_proj_matcher_negatives(); });
@@ -11754,6 +11883,8 @@ static void register_rmsnorm_and_scheduling_cases(Suite & suite) {
     suite.device_case("gemma_post_proj.normalized_add.tokens3",
                       [] { run_gemma_post_proj_cpu_reference_case(3, true); });
     suite.device_case("rmsnorm.default", [] { run_rmsnorm_cpu_reference_case(); });
+    suite.device_case("rmsnorm_rope.cpu_reference", [] { run_rmsnorm_rope_cpu_reference_case(); });   // engine#3849
+    suite.device_case("clamped_swiglu.cpu_reference", [] { run_clamped_swiglu_cpu_reference_case(); });   // engine#3849
     suite.device_case("rmsnorm.hidden3840.tokens18", [] { run_rmsnorm_cpu_reference_case(3840, 18, 1.0e-6f); });
     for (const int64_t token_count : { 2, 23 }) {
         suite.device_case("strided_rmsnorm.tokens" + std::to_string(token_count),
@@ -12134,6 +12265,77 @@ static void register_flash_attention_cases(Suite & suite) {
                     [] { run_qwen_decode_attention_output_next_q8_scheduling_case(false); });
     suite.host_case("qwen_decode_attention_output_next_q8.selectors",
                     [] { run_qwen_decode_attention_output_next_q8_scheduling_case(true); });
+}
+
+// #3849 prefill row: weightless RMSNorm -> normal-mode RoPE tail fuses into one dispatch; NEOX ropes keep the
+// standalone matcher. Host only: the plan is built for gfx1151 without a device.
+static void run_rmsnorm_rope_fusion_schedule_checks() {
+    const auto plan_for = [](int64_t mode, std::vector<std::string> & kernels) {
+        ggml_init_params params = {};
+        params.mem_size         = 4 * 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * x         = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 2, 3);
+        ggml_tensor * positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+        ggml_tensor * normed    = ggml_rms_norm(ctx, x, 1e-6f);
+        ggml_tensor * out       = ggml_rope_ext(ctx, normed, positions, nullptr, 64, mode, 4096, 10000.0f, 1.0f, 0.0f,
+                                                1.0f, 0.0f, 0.0f);
+        ggml_cgraph * graph     = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler scheduler;
+        const bool scheduled = scheduler.schedule_graph(imported.graph, { "gfx1151" });
+        kernels.clear();
+        if (scheduled) {
+            for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
+                kernels.push_back(kernel_name_for_id(dispatch.kernel.kernel_id));
+            }
+        }
+        ggml_free(ctx);
+        return scheduled;
+    };
+    std::vector<std::string> kernels;
+    REQUIRE(plan_for(0, kernels) && kernels.size() == 1 && kernels[0] == "loom_libs:ggml_rmsnorm_rope_f32");
+    REQUIRE(plan_for(2, kernels) && !kernels.empty() &&
+            std::find(kernels.begin(), kernels.end(), "loom_libs:ggml_rmsnorm_rope_f32") == kernels.end());
+}
+
+// #3849 prefill row: SwiGLU over two CLAMP nodes fuses into one dispatch; one-sided or unclamped stays unfused.
+static void run_clamped_swiglu_fusion_schedule_checks() {
+    const auto plan_for = [](bool clamp_gate, bool clamp_up, std::vector<std::string> & kernels) {
+        ggml_init_params params = {};
+        params.mem_size         = 4 * 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * gate      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1024);
+        ggml_tensor * up        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1024);
+        ggml_tensor * gate_in   = clamp_gate ? ggml_clamp(ctx, gate, -1e30f, 10.0f) : gate;
+        ggml_tensor * up_in     = clamp_up ? ggml_clamp(ctx, up, -10.0f, 10.0f) : up;
+        ggml_tensor * out       = ggml_swiglu_split(ctx, gate_in, up_in);
+        ggml_cgraph * graph     = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler scheduler;
+        const bool scheduled = scheduler.schedule_graph(imported.graph, { "gfx1151" });
+        kernels.clear();
+        if (scheduled) {
+            for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
+                kernels.push_back(kernel_name_for_id(dispatch.kernel.kernel_id));
+            }
+        }
+        ggml_free(ctx);
+        return scheduled;
+    };
+    std::vector<std::string> kernels;
+    REQUIRE(plan_for(true, true, kernels) && kernels.size() == 1 && kernels[0] == "loom_libs:ggml_clamped_swiglu_f32");
+    REQUIRE(plan_for(false, false, kernels) &&
+            std::find(kernels.begin(), kernels.end(), "loom_libs:ggml_clamped_swiglu_f32") == kernels.end());
+    REQUIRE(plan_for(true, false, kernels) &&
+            std::find(kernels.begin(), kernels.end(), "loom_libs:ggml_clamped_swiglu_f32") == kernels.end());
 }
 
 static void register_hrx_ops_cases(Suite & suite) {

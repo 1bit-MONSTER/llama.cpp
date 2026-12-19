@@ -1,0 +1,133 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Fused weightless RMSNorm -> normal-mode RoPE tail for F32 head-major rows.
+// One workgroup per (token, head) row; the row is normalised by the same
+// @ggml.rmsnorm_f32.row_scale reduction as ggml_rmsnorm_f32, then written once
+// with the tail window [n_offs, n_offs + n_dims) rotated by the same pair math
+// and theta/freq_factors tables as ggml_rope_f32 (normal pairing).
+template.decl @ggml.rmsnorm_f32.row_scale(%token_count: index, %token: index, %hidden_size: index, %input_stride: index, %epsilon: f32, %input: buffer) -> (f32, index, index, i1)
+template.decl @ggml.rmsnorm_f32.apply(%value: f32, %scale: f32) -> (f32)
+func.decl @ggml_rope_f32_pair_packet(%position: f32, %theta: vector<2xf32>, %freq_factors: vector<2xf32>, %x_values: vector<2xf32>, %y_values: vector<2xf32>) -> (vector<2xf32>, vector<2xf32>)
+
+amdgpu.target<gfx11-generic> @ggml_rmsnorm_rope_f32_gfx11_wave32 {subgroup_size = 32}
+
+config.decl @ggml.rmsnorm_rope_f32.head_size : %value: index where [range(%value, 64, 1024), multiple_of(%value, 64)]
+config.decl @ggml.rmsnorm_rope_f32.head_count : %value: index where [range(%value, 1, 256)]
+config.decl @ggml.rmsnorm_rope_f32.token_count : %value: index where [range(%value, 1, 2048)]
+config.decl @ggml.rmsnorm_rope_f32.n_dims : %value: index where [range(%value, 4, 1024), multiple_of(%value, 4)]
+config.decl @ggml.rmsnorm_rope_f32.n_offs : %value: index where [range(%value, 0, 1020), multiple_of(%value, 4)]
+config.decl @ggml.rmsnorm_rope_f32.epsilon : f32
+config.decl @ggml.rmsnorm_rope_f32.mscale : f32
+
+kernel.def target(@ggml_rmsnorm_rope_f32_gfx11_wave32) export("ggml_rmsnorm_rope_f32") @ggml_rmsnorm_rope_f32() {
+  %head_count = config.get @ggml.rmsnorm_rope_f32.head_count : index
+  %token_count = config.get @ggml.rmsnorm_rope_f32.token_count : index
+  %rows0 = index.mul %head_count, %token_count : index
+  %rows = index.assume %rows0 [range(%rows0, 1, 524288)] : index
+  %unit = index.constant 1 : index
+  %wg = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %unit, %unit) workgroup_size(%wg, %unit, %unit) : index
+} launch(%input: buffer, %positions: buffer, %theta: buffer, %freq_factors: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c256 = index.constant 256 : index
+  %c0_offset = index.constant 0 : offset
+  %head_size0 = config.get @ggml.rmsnorm_rope_f32.head_size : index
+  %head_count0 = config.get @ggml.rmsnorm_rope_f32.head_count : index
+  %token_count0 = config.get @ggml.rmsnorm_rope_f32.token_count : index
+  %n_dims0 = config.get @ggml.rmsnorm_rope_f32.n_dims : index
+  %n_offs0 = config.get @ggml.rmsnorm_rope_f32.n_offs : index
+  %epsilon = config.get @ggml.rmsnorm_rope_f32.epsilon : f32
+  %mscale = config.get @ggml.rmsnorm_rope_f32.mscale : f32
+  %head_size = index.assume %head_size0 [range(%head_size0, 64, 1024), multiple_of(%head_size0, 64)] : index
+  %head_count = index.assume %head_count0 [range(%head_count0, 1, 256)] : index
+  %token_count = index.assume %token_count0 [range(%token_count0, 1, 2048)] : index
+  %n_dims = index.assume %n_dims0 [range(%n_dims0, 4, 1024), multiple_of(%n_dims0, 4)] : index
+  %n_offs = index.assume %n_offs0 [range(%n_offs0, 0, 1020), multiple_of(%n_offs0, 4)] : index
+  %half_n_dims = index.div %n_dims, %c2 : index
+  %chunk_count = index.div %head_size, %c4 : index
+  %rows0 = index.mul %head_count, %token_count : index
+  %rows = index.assume %rows0 [range(%rows0, 1, 524288)] : index
+  %row0 = kernel.workgroup.id<x> : index
+  %row = index.assume %row0 [range(%row0, 0, 524287)] : index
+  %workitem = kernel.workitem.id<x> : index
+
+  %input_global = buffer.assume.memory_space<global> %input : buffer
+  %pos_global = buffer.assume.memory_space<global> %positions : buffer
+  %theta_global = buffer.assume.memory_space<global> %theta : buffer
+  %freq_global = buffer.assume.memory_space<global> %freq_factors : buffer
+  %out_global = buffer.assume.memory_space<global> %output : buffer
+  %input_na, %pos_na, %theta_na, %freq_na, %out_na = buffer.assume.noalias %input_global, %pos_global, %theta_global, %freq_global, %out_global : buffer, buffer, buffer, buffer, buffer
+
+  %row_scale, %safe_row, %launch_rows, %valid_row = template.apply<@ggml.rmsnorm_f32.row_scale>(%rows, %row, %head_size, %head_size, %epsilon, %input_na) : (index, index, index, index, f32, buffer) -> (f32, index, index, i1)
+  %input_view = buffer.view %input_na[%c0_offset] : buffer -> view<[%launch_rows]x[%head_size]xf32>
+  %output_view = buffer.view %out_na[%c0_offset] : buffer -> view<[%launch_rows]x[%head_size]xf32>
+  %positions_view = buffer.view %pos_na[%c0_offset] : buffer -> view<[%token_count]xi32>
+  %theta_view = buffer.view %theta_na[%c0_offset] : buffer -> view<[%half_n_dims]xf32>
+  %freq_view = buffer.view %freq_na[%c0_offset] : buffer -> view<[%half_n_dims]xf32>
+
+  %token = index.div %safe_row, %head_count : index
+  %position_i32 = view.load %positions_view[%token] : view<[%token_count]xi32> -> i32
+  %position = scalar.sitofp %position_i32 : i32 to f32
+  %mscale_vector = vector.splat %mscale : vector<2xf32>
+
+  scf.if %valid_row {
+    scf.for %chunk = [%workitem to %chunk_count step %c256] {
+      %chunk_offset0 = index.mul %chunk, %c4 : index
+      %chunk_offset = index.assume %chunk_offset0 [range(%chunk_offset0, 0, 1024), multiple_of(%chunk_offset0, 4)] : index
+      %values = vector.load %input_view[%safe_row, %chunk_offset] : view<[%launch_rows]x[%head_size]xf32> -> vector<4xf32>
+      %x0 = vector.extract %values[0] : vector<4xf32> -> f32
+      %y0 = vector.extract %values[1] : vector<4xf32> -> f32
+      %x1 = vector.extract %values[2] : vector<4xf32> -> f32
+      %y1 = vector.extract %values[3] : vector<4xf32> -> f32
+      %nx0 = template.apply<@ggml.rmsnorm_f32.apply>(%x0, %row_scale) : (f32, f32) -> (f32)
+      %ny0 = template.apply<@ggml.rmsnorm_f32.apply>(%y0, %row_scale) : (f32, f32) -> (f32)
+      %nx1 = template.apply<@ggml.rmsnorm_f32.apply>(%x1, %row_scale) : (f32, f32) -> (f32)
+      %ny1 = template.apply<@ggml.rmsnorm_f32.apply>(%y1, %row_scale) : (f32, f32) -> (f32)
+
+      %in_window0 = index.cmp uge, %chunk_offset, %n_offs : index
+      %window_end = index.add %n_offs, %n_dims : index
+      %in_window1 = index.cmp ult, %chunk_offset, %window_end : index
+      %in_window = scalar.andi %in_window0, %in_window1 : i1
+      %result = scf.if %in_window -> (vector<4xf32>) {
+        %relative_offset = index.sub %chunk_offset, %n_offs : index
+        %pair_channel0 = index.div %relative_offset, %c2 : index
+        %pair_channel = index.assume %pair_channel0 [range(%pair_channel0, 0, 510)] : index
+        %theta_packet = vector.load %theta_view[%pair_channel] : view<[%half_n_dims]xf32> -> vector<2xf32>
+        %freq_packet = vector.load %freq_view[%pair_channel] : view<[%half_n_dims]xf32> -> vector<2xf32>
+        %x_values = vector.from_elements %nx0, %nx1 : vector<2xf32>
+        %y_values = vector.from_elements %ny0, %ny1 : vector<2xf32>
+        %rotated_x, %rotated_y = func.call @ggml_rope_f32_pair_packet(%position, %theta_packet, %freq_packet, %x_values, %y_values) : (f32, vector<2xf32>, vector<2xf32>, vector<2xf32>, vector<2xf32>) -> (vector<2xf32>, vector<2xf32>)
+        %scaled_x = vector.mulf<reassoc|nnan|ninf|nsz|contract> %rotated_x, %mscale_vector : vector<2xf32>
+        %scaled_y = vector.mulf<reassoc|nnan|ninf|nsz|contract> %rotated_y, %mscale_vector : vector<2xf32>
+        %rx0 = vector.extract %scaled_x[0] : vector<2xf32> -> f32
+        %rx1 = vector.extract %scaled_x[1] : vector<2xf32> -> f32
+        %ry0 = vector.extract %scaled_y[0] : vector<2xf32> -> f32
+        %ry1 = vector.extract %scaled_y[1] : vector<2xf32> -> f32
+        %rotated = vector.from_elements %rx0, %ry0, %rx1, %ry1 : vector<4xf32>
+        scf.yield %rotated : vector<4xf32>
+      } else {
+        %plain = vector.from_elements %nx0, %ny0, %nx1, %ny1 : vector<4xf32>
+        scf.yield %plain : vector<4xf32>
+      }
+      vector.store %result, %output_view[%safe_row, %chunk_offset] : vector<4xf32>, view<[%launch_rows]x[%head_size]xf32>
+    }
+  }
+  kernel.return
+}
+
