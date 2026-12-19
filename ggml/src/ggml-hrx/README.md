@@ -176,3 +176,13 @@ the same `hrx_*` symbol names, and the link binds all of them to whichever comes
 first, so upstream's objects resolved against our runtime, its v0.2.0 archive unused). `GGML_HRX_UPSTREAM`
 therefore refuses that shape at configure time; use `GGML_BACKEND_DL=ON` (the shipped shape) or
 `BUILD_SHARED_LIBS=ON`.
+
+### Path after the two-runtime spike (2026-12-19): options, cost and what each closes
+
+`wu-spike` / `wu-spike2` measured on gfx1151: upstream's static v0.2.0 runtime works alone (`GGML_HRX_DISABLE=1` disables our runtime: `HRXU0` L2_NORM 31/31, SOFT_MAX 91/91, PAD 32/32 OK) but in the same process as our runtime its `hrx_device_group_create` fails `FAILED_PRECONDITION; [gpu.device_create] libamdf ERRNO status 0x00000010` (EBUSY) in both the shared-library and DL-module shapes (`devices: HRX0, CPU`, no `HRXU0`), while our `HRX0` stays healthy (68/68). Options for choice:
+
+1. **Port the gap ops into our ggml-hrx** (L2_NORM f32, general-`lp/rp` PAD, then shape gaps as found): **cost low–medium per op** (matcher + Loom kernel + `test-backend-ops`/`test-llama-archs`/placement rows); **closes** exactly the ops ported; no second runtime, no package change, ours remains the only default.
+2. **Build upstream's backend against our hrx-system runtime** (one runtime: port their `ops/*.cpp` + `loom-jit` from v0.2.0 to our pin, drop their static runtime; ACCEL-wrapper gap registration already prototyped): **cost medium–high** now and re-porting on each upstream sync; **closes** everything their `supports_op` covers that ours refuses (their whole 20-op set plus shape gaps).
+3. **Theirs as a separate loadable module on its own v0.2.0 runtime**: **dead on gfx1151** — works alone, EBUSY in the same process as ours in both shared-lib and DL-module shapes; cost would have been low–medium (glue in #730) and it would have closed all their `supports_op` gaps in-process.
+4. **Theirs in a separate process** (helper process owns the v0.2.0 runtime, IPC tensor bridge): **cost high** (bridge protocol, per-gap-op copies/sync, packaging/lifecycle; whether two processes share the GPU is unverified); **closes** all their `supports_op` gaps at cross-process copy overhead; last resort.
+5. **Nothing new** (keep `GGML_HRX_UPSTREAM` OFF, no second runtime): **cost zero**; **closes nothing** — the five ×L2_NORM architectures and general PAD stay unsupported nodes / CPU fallbacks.
