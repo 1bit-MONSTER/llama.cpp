@@ -7982,10 +7982,15 @@ static void run_cont_f16_cpu_reference_case() {
 }
 
 // engine#3709 follow-up: Inkling-2-Mini's sink attention softmax uses an F16 mask (the old sink matcher took only F32).
-static void run_softmax_mask_sink_f16_case(int64_t cols, int64_t q_rows, int64_t heads, float scale) {
+// engine#3741: its relative-position bias expands the mask to [cols, q_rows, n_head, 1] (per-head mask rows), not
+// [cols, q_rows, 1, 1]; the matcher/kernel must index the mask head stride (CPU i12 = i02 % mask.ne[2]).
+static void run_softmax_mask_sink_case(ggml_type mask_type, int64_t cols, int64_t q_rows, int64_t heads,
+                                       int64_t mask_heads, float scale) {
     use_loom_softmax_mask_route();
-    VisionOpInput mask{ GGML_TYPE_F16, { cols, q_rows, 1, 1 } };
+    VisionOpInput mask{ mask_type, { cols, q_rows, mask_heads, 1 } };
     VisionOpInput sinks{ GGML_TYPE_F32, { heads, 1, 1, 1 } };
+    const char * kernel = mask_type == GGML_TYPE_F16 ? "loom_libs:ggml_softmax_mask_rows_sink_f16mask_f32"
+                                                     : "loom_libs:ggml_softmax_mask_rows_sink_f32";
     run_vision_op_cpu_reference_case(
         { { GGML_TYPE_F32, { cols, q_rows, heads, 1 } }, mask, sinks },
         [=](ggml_context * c, const std::vector<ggml_tensor *> & x) {
@@ -7993,7 +7998,11 @@ static void run_softmax_mask_sink_f16_case(int64_t cols, int64_t q_rows, int64_t
             ggml_soft_max_add_sinks(out, x[2]);
             return out;
         },
-        "loom_libs:ggml_softmax_mask_rows_sink_f16mask_f32", 1e-5f, 1e-4f);
+        kernel, 1e-5f, 1e-4f);
+}
+
+static void run_softmax_mask_sink_f16_case(int64_t cols, int64_t q_rows, int64_t heads, float scale) {
+    run_softmax_mask_sink_case(GGML_TYPE_F16, cols, q_rows, heads, 1, scale);
 }
 
 static void run_cont_f16_schedule_case() {
@@ -8412,6 +8421,12 @@ static void add_cases(test_runner::Suite & suite) {
     suite.host_case("cont_f16.schedule", [=] { run_cont_f16_schedule_case(); });
     add(suite, "softmax_mask_sink_f16.inkling_shape", [=] { run_softmax_mask_sink_f16_case(256, 1, 24, 0.0883883f); });
     add(suite, "softmax_mask_sink_f16.rows4", [=] { run_softmax_mask_sink_f16_case(128, 4, 8, 0.1f); });
+    add(suite, "softmax_mask_sink_f16.inkling_per_head", [=] {
+        run_softmax_mask_sink_case(GGML_TYPE_F16, 256, 1, 24, 24, 0.0883883f);
+    });
+    add(suite, "softmax_mask_sink_f32.inkling_per_head", [=] {
+        run_softmax_mask_sink_case(GGML_TYPE_F32, 256, 1, 24, 24, 0.0883883f);
+    });
     add(suite, "cont_f16.transposed_view", [=] { run_cont_f16_cpu_reference_case(); });
     add(suite, "vision_softmax_mask.zaya_336px_window", [=] { run_vision_softmax_mask_case(576, 16, 64, 0.125f); });
     add(suite, "vision_softmax_mask.odd_window", [=] { run_vision_softmax_mask_case(100, 3, 7, 0.3f); });

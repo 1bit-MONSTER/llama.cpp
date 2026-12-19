@@ -83,12 +83,23 @@ bool match_softmax_mask_sink_rows_f32(const DispatchMatchContext & context, Disp
         sinks->ne[1] * sinks->ne[2] * sinks->ne[3] != 1) {
         return false;
     }
-    if (mask->nb[0] != mask_element_size || mask->ne[0] < cols || mask->ne[1] < q_rows || mask->ne[2] != 1 ||
-        mask->ne[3] != 1 || mask->nb[1] % mask_element_size != 0) {
+    const int64_t mask_heads = mask->ne[2];
+    if (mask->nb[0] != mask_element_size || mask->ne[0] < cols || mask->ne[1] < q_rows || mask_heads < 1 ||
+        mask->ne[3] != 1 || heads % mask_heads != 0 || mask->nb[1] % mask_element_size != 0) {
         return false;
     }
     const int64_t mask_stride = static_cast<int64_t>(mask->nb[1] / mask_element_size);
-    const int64_t mask_span   = (q_rows - 1) * mask_stride + cols;
+    int64_t       mask_head_stride = 1;
+    if (mask_heads > 1) {
+        if (mask->nb[2] == 0 || mask->nb[2] % mask_element_size != 0) {
+            return false;
+        }
+        mask_head_stride = static_cast<int64_t>(mask->nb[2] / mask_element_size);
+        if (mask_head_stride < cols) {
+            return false;
+        }
+    }
+    const int64_t mask_span = (mask_heads - 1) * mask_head_stride + (q_rows - 1) * mask_stride + cols;
     if (mask_stride < cols || mask_span > (int64_t{ 1 } << 30)) {
         return false;
     }
@@ -104,6 +115,8 @@ bool match_softmax_mask_sink_rows_f32(const DispatchMatchContext & context, Disp
     dispatch.kernel.integer_parameters.emplace("q_row_count", q_rows);
     dispatch.kernel.integer_parameters.emplace("mask_stride", mask_stride);
     dispatch.kernel.integer_parameters.emplace("mask_span", mask_span);
+    dispatch.kernel.integer_parameters.emplace("mask_head_count", mask_heads);
+    dispatch.kernel.integer_parameters.emplace("mask_head_stride", mask_head_stride);
     dispatch.bindings.push_back({ input->storage_root, input->storage_offset, input->byte_count });
     dispatch.bindings.push_back({ mask->storage_root, mask->storage_offset,
                                   static_cast<size_t>(mask_span) * mask_element_size });
