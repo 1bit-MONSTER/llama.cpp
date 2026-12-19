@@ -18,8 +18,8 @@
 # ggml-hrx-upstream registering as HRXU (devices HRXU0..). Enabled by GGML_HRX_UPSTREAM (default OFF;
 # requires GGML_HRX=ON). No file under ggml-hrx-upstream/ is edited: include/ggml-hrx.h in this directory
 # renames the public C API (ggml_backend_hrxu_*) and the backend name (HRXU) at compile time. The kernel
-# .loomb embedding in loomb.cmake follows upstream's loomb.cmake (MIT License, Copyright (c) 2023-2026
-# The ggml authors).
+# .loomb embedding and kernels.generated.h generation run upstream's own unedited ggml-hrx-upstream/loomb.cmake
+# (included from this glue in a function scope; no copy of upstream code lives in this directory).
 
 set(GGML_HRX_UPSTREAM_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ggml-hrx-upstream" CACHE PATH
     "ggml: upstream llama.cpp experimental HRX backend source tree (ggml-hrx-upstream)")
@@ -134,13 +134,18 @@ endfunction()
 ggml_hrx_upstream_add_runtime()
 
 set(GGML_HRX_LOOM_LINK "$<TARGET_FILE:loom_tools_loom-link_loom-link>")
-set(GGML_HRX_UPSTREAM_KERNEL_DIR "${GGML_HRX_UPSTREAM_SOURCE_DIR}/kernels")
-set(GGML_HRX_UPSTREAM_LOOMB_DIR "${CMAKE_CURRENT_BINARY_DIR}/loomb")
 set(GGML_HRX_UPSTREAM_KERNELS_H "${CMAKE_CURRENT_BINARY_DIR}/kernels.generated.h")
 
-# Defines the .loomb and kernels.generated.h rules over the upstream kernel tree (includes the
-# upstream kernels/kernels.cmake as-is) and functions for the generation script mode.
-include("${CMAKE_CURRENT_SOURCE_DIR}/loomb.cmake")
+# The .loomb and kernels.generated.h rules come from upstream's unedited
+# ggml-hrx-upstream/loomb.cmake. Its parent scope derives the kernel tree and the output directory from
+# CMAKE_CURRENT_SOURCE_DIR / CMAKE_CURRENT_BINARY_DIR, so it is included in a function scope with the source
+# dir pointed at the remapped upstream tree: no upstream file is copied or edited here, and the script mode
+# the generated command runs with -P is upstream's own file.
+function(ggml_hrx_upstream_add_kernels)
+    set(CMAKE_CURRENT_SOURCE_DIR "${GGML_HRX_UPSTREAM_SOURCE_DIR}")
+    include("${GGML_HRX_UPSTREAM_SOURCE_DIR}/loomb.cmake")
+endfunction()
+ggml_hrx_upstream_add_kernels()
 
 file(GLOB GGML_HRX_UPSTREAM_SOURCES CONFIGURE_DEPENDS
     "${GGML_HRX_UPSTREAM_SOURCE_DIR}/*.cpp"

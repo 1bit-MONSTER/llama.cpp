@@ -153,8 +153,11 @@ struct ggml_backend_registry {
         register_backend(ggml_backend_hrx_reg());
 #endif // GGML_USE_HRX
 #ifdef GGML_USE_HRX_UPSTREAM
-        // Upstream's experimental HRX backend built beside ours (GGML_HRX_UPSTREAM, OFF by default):
-        // registered after HRX and before the CPU, so it is only offered the nodes ours declined.
+        // Upstream's experimental HRX backend built beside ours (GGML_HRX_UPSTREAM, OFF by default).
+        // Registration order orders the registry only; it does not decide placement: llama.cpp adds every
+        // GPU device to the layer device list, so with this option ON and no -dev, layers split across
+        // HRX0 and HRXU0. Taking only the nodes ours declined needs the gap mechanism of the second PR
+        // (README "Built beside: GGML_HRX_UPSTREAM").
         register_backend(ggml_backend_hrxu_reg());
 #endif // GGML_USE_HRX_UPSTREAM
 #ifdef GGML_USE_SYCL
@@ -616,7 +619,10 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     ggml_backend_load_best("cuda",     silent, dir_path);
     ggml_backend_load_best("hip",      silent, dir_path);
     ggml_backend_load_best("hrx",      silent, dir_path);
-    ggml_backend_load_best("hrx-upstream", silent, dir_path);  // upstream's experimental HRX (HRXU), OFF unless built
+    // Upstream's experimental HRX (HRXU, GGML_HRX_UPSTREAM, OFF by default). It loads whenever the module is
+    // in the backend directory and is a second GPU device to the loader until the gap mechanism exists:
+    // do not ship libggml-hrx-upstream.so in a package yet (README "Built beside: GGML_HRX_UPSTREAM").
+    ggml_backend_load_best("hrx-upstream", silent, dir_path);
     ggml_backend_load_best("metal",    silent, dir_path);
     ggml_backend_load_best("rpc",      silent, dir_path);
     ggml_backend_load_best("sycl",     silent, dir_path);
