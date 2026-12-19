@@ -15332,6 +15332,14 @@
     {
      "name": "mask_span",
      "type": "index"
+    },
+    {
+     "name": "mask_head_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_stride",
+     "type": "index"
     }
    ],
    "launch_parameters": [
@@ -15353,6 +15361,14 @@
     },
     {
      "name": "mask_span",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_stride",
      "type": "index"
     }
    ],
@@ -15403,6 +15419,14 @@
     {
      "name": "mask_span",
      "type": "index"
+    },
+    {
+     "name": "mask_head_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_stride",
+     "type": "index"
     }
    ],
    "launch_parameters": [
@@ -15424,6 +15448,14 @@
     },
     {
      "name": "mask_span",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_count",
+     "type": "index"
+    },
+    {
+     "name": "mask_head_stride",
      "type": "index"
     }
    ],
