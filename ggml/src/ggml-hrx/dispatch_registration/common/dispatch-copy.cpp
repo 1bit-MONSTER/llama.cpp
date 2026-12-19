@@ -298,6 +298,29 @@ static bool copy_word_image(const Value & value, Value & words) {
     return true;
 }
 
+// engine#4641: the F16 copy binds the source's storage root, as the F32 copy does. When that storage is the result of
+// an op that writes in place (SET_ROWS returns a view of its destination: glm5-next and qwen4exp scatter the indexer
+// selection into an F16 mask and then take ggml_cont of a view of it; minimax-m3 does the same with its block mask),
+// the copy read the mask as it was before the scatter: all -inf, so every key was masked (test-llama-archs: NaN /
+// NMSE ~1 where the CPU copy gave 1e-7). Until the binding can name the written value, such a source is left to the
+// CPU, which is what happened to every F16 CONT before #706.
+// The test is on the source tensor's own producer chain, not on the graph: the claim (device_supports_op) probes this
+// matcher with a one-node graph that does not contain the writer, and a matcher that declined only in the full graph
+// would turn the node into an unsupported HRX node instead of a CPU node. ggml collapses view_src to the storage
+// root, so the writer is found by walking src[0] through the layout ops: the first non-layout producer wrote in place
+// exactly when it is itself a view of something.
+static bool layout_only_op(ggml_op op) {
+    return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
+}
+
+static bool source_written_in_place(const Value & source) {
+    const ggml_tensor * tensor = source.tensor;
+    for (int depth = 0; tensor != nullptr && depth < 64 && layout_only_op(tensor->op); ++depth) {
+        tensor = tensor->src[0];
+    }
+    return tensor != nullptr && tensor->op != GGML_OP_NONE && tensor->view_src != nullptr;
+}
+
 static bool match_cont_or_dup_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr) {
@@ -323,6 +346,7 @@ static bool match_cont_or_dup_f32_dispatch(const DispatchMatchContext & context,
         // Inkling-2-Mini's F16 CONT over a transposed window: both ends must be F16 and the source may have any
         // whole-element strides; the F16 copy kernel walks its axes element by element.
         if (source->type != GGML_TYPE_F16 || output->type != GGML_TYPE_F16 ||
+            source_written_in_place(*source) ||
             !make_copy_f16_dispatch(*source, *output, dispatch)) {
             return false;
         }
