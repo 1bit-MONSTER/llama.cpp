@@ -523,7 +523,7 @@ bool GraphProgram::mutable_sources_current() const {
     return true;
 }
 
-GraphProgramMatch GraphProgram::match_current_graph(const ggml_cgraph & current_graph) const {
+GraphProgramMatch GraphProgram::match_current_graph(const ggml_cgraph & current_graph, bool check_external_kinds) const {
     GraphProgramMatch result;
     if (graph_ == nullptr) {
         result.status.log("missing cached HRX graph");
@@ -595,6 +595,42 @@ GraphProgramMatch GraphProgram::match_current_graph(const ggml_cgraph & current_
         if (!status.success()) {
             result.status.append(status);
             return result;
+        }
+    }
+
+    // Structural reuse must not cross an External/Transient classification change: the command plan
+    // binds the two differently (GGML value buffer vs arena, and command dependencies by value id).
+    if (check_external_kinds) {
+        GraphImportResult current_imported = import_ggml_graph(current_graph);
+        if (!current_imported.valid()) {
+            result.status.append(current_imported.status);
+            return result;
+        }
+        std::unordered_map<const ggml_tensor *, ValueKind> current_kinds;
+        for (const Value & current_value : current_imported.graph.values().values()) {
+            if (current_value.tensor != nullptr) {
+                current_kinds[current_value.tensor] = current_value.kind;
+            }
+        }
+        for (const Value & value : values.values()) {
+            if (value.id.value < 0 || static_cast<size_t>(value.id.value) >= tensor_by_value.size()) {
+                continue;
+            }
+            const ggml_tensor * tensor = tensor_by_value[static_cast<size_t>(value.id.value)];
+            if (tensor == nullptr) {
+                continue;
+            }
+            const auto found = current_kinds.find(tensor);
+            if (found == current_kinds.end()) {
+                continue;
+            }
+            const bool cached_external  = value.kind == ValueKind::External;
+            const bool current_external = found->second == ValueKind::External;
+            if (cached_external != current_external) {
+                result.status.log("value %d external/transient classification changed (%d -> %d)", value.id.value,
+                                  cached_external ? 1 : 0, current_external ? 1 : 0);
+                return result;
+            }
         }
     }
 
@@ -753,7 +789,7 @@ GraphProgramLookup GraphProgramCache::get_or_build_impl(const ggml_cgraph &  gra
             const bool bind_external =
                 !cached_program->can_use_prepared_fast_path(graph);
             GraphProgramMatch match = disable_fast_path || validate_fast_path ?
-                                          cached_program->match_current_graph(graph) :
+                                          cached_program->match_current_graph(graph, validate_fast_path) :
                                           cached_program->match_trusted_graph(graph, bind_external);
             if (match.valid() && validate_fast_path && !disable_fast_path) {
                 GraphProgramMatch trusted_match = cached_program->match_trusted_graph(graph, bind_external);
@@ -787,7 +823,7 @@ GraphProgramLookup GraphProgramCache::get_or_build_impl(const ggml_cgraph &  gra
                 if (candidate == cached_program || candidate->target() != target) {
                     continue;
                 }
-                GraphProgramMatch match = candidate->match_current_graph(graph);
+                GraphProgramMatch match = candidate->match_current_graph(graph, true);
                 if (!match.valid()) {
                     continue;
                 }
