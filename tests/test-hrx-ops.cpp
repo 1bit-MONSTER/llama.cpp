@@ -8266,6 +8266,120 @@ static void run_ssm_scan_schedule_checks() {
 
 // One entry per case: the runner gives every case its own process, so one failure no longer hides the
 // rest of the run and a run reports real per-case totals (engine #444).
+// engine#4641 K-alias-realloc: a host-resident SET_ROWS destination written on HRX, then a copy route that
+// resolves its input through the view's storage root (view_src) instead of the SET_ROWS result value. The HRX
+// executor stages host bindings per graph VALUE, so the copy reads the root's staging (uploaded before the
+// scatter) while the writer wrote the SET_ROWS result's staging. The graph is allocated by ggml-alloc through
+// the scheduler with the HRX host buffer type; the destination is produced by FILL and marked output so the
+// storage root is External (a caller graph input would suppress the HRX download for graph inputs).
+enum class host_alias_route { cont, dup, cpy };
+
+static void run_scheduled_host_alias_case(ggml_type type, bool writer_on_cpu, host_alias_route route) {
+    static constexpr int64_t n_cells = 64, rows = 4, r = 8, keep = 32, view_off = 4;
+    REQUIRE(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    REQUIRE(cpu_backend != nullptr);
+
+    ggml_backend_buffer_type_t hrx_host_buft =
+        ggml_backend_dev_host_buffer_type(ggml_backend_get_device(hrx_backend));
+    REQUIRE(hrx_host_buft != nullptr);
+    ggml_backend_t            backends[2] = { hrx_backend, cpu_backend };
+    ggml_backend_buffer_type_t bufts[2]    = { hrx_host_buft, hrx_host_buft };
+    ggml_backend_sched_t      sched        = ggml_backend_sched_new(backends, bufts, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    REQUIRE(sched != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * ctx      = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+
+    ggml_tensor * leaf = ggml_new_tensor_4d(ctx, type, 1, n_cells, rows, 1);
+    ggml_set_name(leaf, "mask_leaf");
+    ggml_tensor * filled = ggml_fill(ctx, leaf, -256.0f);
+    ggml_set_name(filled, "filled");
+    ggml_set_output(filled);
+    ggml_tensor * src = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, r, rows, 1);
+    ggml_set_name(src, "rows");
+    ggml_tensor * ids = ggml_new_tensor_3d(ctx, GGML_TYPE_I64, r, rows, 1);
+    ggml_set_name(ids, "row_idxs");
+    ggml_tensor * scattered = ggml_set_rows(ctx, filled, src, ids);
+    ggml_set_name(scattered, "scattered");
+    ggml_tensor * kept = ggml_view_2d(ctx, scattered, keep, rows, scattered->nb[2],
+                                      static_cast<size_t>(view_off) * ggml_type_size(type));
+    ggml_set_name(kept, "kept");
+    ggml_tensor * out = nullptr;
+    if (route == host_alias_route::cont) {
+        out = ggml_cont(ctx, kept);
+    } else if (route == host_alias_route::dup) {
+        out = ggml_dup(ctx, kept);
+    } else {
+        ggml_tensor * dst = ggml_new_tensor_2d(ctx, type, keep, rows);
+        out               = ggml_cpy(ctx, kept, dst);
+    }
+    ggml_set_name(out, "out");
+
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    REQUIRE(graph != nullptr);
+    ggml_build_forward_expand(graph, out);
+
+    ggml_backend_sched_reset(sched);
+    ggml_backend_sched_set_tensor_backend(sched, leaf, cpu_backend);
+    ggml_backend_sched_set_tensor_backend(sched, src, cpu_backend);
+    ggml_backend_sched_set_tensor_backend(sched, ids, cpu_backend);
+    ggml_backend_sched_set_tensor_backend(sched, filled, hrx_backend);
+    ggml_backend_sched_set_tensor_backend(sched, scattered, writer_on_cpu ? cpu_backend : hrx_backend);
+    REQUIRE(ggml_backend_sched_alloc_graph(sched, graph));
+
+    std::vector<float> expected(static_cast<size_t>(keep * rows), -256.0f);
+    std::vector<int64_t> ids_data(static_cast<size_t>(r * rows));
+    std::vector<float>   src_data(static_cast<size_t>(r * rows));
+    for (int64_t b = 0; b < rows; ++b) {
+        for (int64_t i = 0; i < r; ++i) {
+            const int64_t row = (i * 7 + b) % n_cells;
+            ids_data[static_cast<size_t>(i + b * r)] = row;
+            src_data[static_cast<size_t>(i + b * r)] =
+                static_cast<float>(i + 1) * 0.5f + static_cast<float>(b) * 0.125f;
+        }
+    }
+    {
+        std::vector<float> leaf_data(static_cast<size_t>(n_cells * rows), 7.0f);
+        if (type == GGML_TYPE_F32) {
+            set_tensor_bytes(cpu_backend, leaf, leaf_data.data(), leaf_data.size() * sizeof(float));
+        } else {
+            std::vector<ggml_fp16_t> half(leaf_data.size());
+            for (size_t i = 0; i < leaf_data.size(); ++i) {
+                half[i] = ggml_fp32_to_fp16(leaf_data[i]);
+            }
+            set_tensor_bytes(cpu_backend, leaf, half.data(), half.size() * sizeof(ggml_fp16_t));
+        }
+        set_tensor_bytes(cpu_backend, src, src_data.data(), src_data.size() * sizeof(float));
+        set_tensor_bytes(cpu_backend, ids, ids_data.data(), ids_data.size() * sizeof(int64_t));
+        for (int64_t b = 0; b < rows; ++b) {
+            for (int64_t i = 0; i < r; ++i) {
+                const int64_t row = ids_data[static_cast<size_t>(i + b * r)];
+                const int64_t k   = row - view_off;
+                if (k >= 0 && k < keep) {
+                    expected[static_cast<size_t>(k + b * keep)] = src_data[static_cast<size_t>(i + b * r)];
+                }
+            }
+        }
+    }
+
+    REQUIRE(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_sched_synchronize(sched);
+    const std::vector<float> actual = get_f32_tensor(hrx_backend, out);
+    require_close(actual, expected, 0.0f);
+
+    ggml_free(ctx);
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(hrx_backend);
+    ggml_backend_free(cpu_backend);
+}
+
 static void add_cases(test_runner::Suite & suite) {
     // These two need no HRX device: they check the support predicate and the alternate-value lookup.
     suite.host_case("rmsnorm_support", run_rmsnorm_support_checks);
@@ -9715,6 +9829,17 @@ static void add_cases(test_runner::Suite & suite) {
         run_common_flash_attention_many_heads_schedule_case(96, 8, 1, 4096,
                                                             "loom_libs:ggml_flash_attention_f32_f16_wmma");
     });
+    for (ggml_type alias_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        for (host_alias_route route : { host_alias_route::cont, host_alias_route::dup, host_alias_route::cpy }) {
+            for (bool writer_on_cpu : { false, true }) {
+                const char * route_name = route == host_alias_route::cont ? "cont" :
+                                          route == host_alias_route::dup  ? "dup"  : "cpy";
+                std::string alias_name = std::string("host_alias.") + ggml_type_name(alias_type) +
+                                         (writer_on_cpu ? ".writer_cpu." : ".writer_hrx.") + route_name;
+                add(suite, alias_name, [=] { run_scheduled_host_alias_case(alias_type, writer_on_cpu, route); });
+            }
+        }
+    }
 }
 
 int main(int argc, char ** argv) {
