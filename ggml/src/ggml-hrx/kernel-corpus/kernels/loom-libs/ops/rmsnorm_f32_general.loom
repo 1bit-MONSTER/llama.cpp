@@ -1,0 +1,93 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// General F32 RMS_NORM (GGML_OP_RMS_NORM, no weight): one workgroup per row, one scalar load per
+// element. The input is read through its own four element strides, so any hidden size (including
+// values below 64 and non-multiples of 64) and any strided / permuted view are accepted; the
+// output is a packed F32 tensor. Row geometry, strides, source span and epsilon are the only
+// inputs: one program serves every shape. This is the gap route after common.rmsnorm_f32, which
+// keeps the multiple-of-64 contiguous fast path; everything that matcher declines (hidden % 64,
+// hidden < 64, non-uniform view strides, epsilon == 0) is served here instead of the CPU.
+
+amdgpu.target<gfx11-generic> @ggml_rmsnorm_general_gfx11_wave32 {subgroup_size = 32}
+
+config.decl @ggml.rmsnorm_general.epsilon : f32
+
+kernel.def target(@ggml_rmsnorm_general_gfx11_wave32) export("ggml_rmsnorm_f32_general") @ggml_rmsnorm_f32_general(%token_count: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%token_count, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%token_count: index, %hidden_size: index, %ne1: index, %ne2: index, %stride1: index,
+         %stride2: index, %stride3: index, %input: buffer, %output: buffer) {
+  %rows = index.assume %token_count [range(%token_count, 1, 1073741824)] : index
+  %hidden = index.assume %hidden_size [range(%hidden_size, 1, 1073741824)] : index
+  %n1 = index.assume %ne1 [range(%ne1, 1, 1073741824)] : index
+  %n2 = index.assume %ne2 [range(%ne2, 1, 1073741824)] : index
+  %s1 = index.assume %stride1 [range(%stride1, 0, 1073741824)] : index
+  %s2 = index.assume %stride2 [range(%stride2, 0, 1073741824)] : index
+  %s3 = index.assume %stride3 [range(%stride3, 0, 1073741824)] : index
+  %eps = config.get @ggml.rmsnorm_general.epsilon : f32
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %c0_offset = index.constant 0 : offset
+  %row = kernel.workgroup.id<x> : index
+  %row_b = index.assume %row [range(%row, 0, 1073741823)] : index
+  %item = kernel.workitem.id<x> : index
+
+  %n12 = index.mul %n1, %n2 : index
+  %i3 = index.div %row_b, %n12 : index
+  %r12 = index.rem %row_b, %n12 : index
+  %i2 = index.div %r12, %n1 : index
+  %i1 = index.rem %r12, %n1 : index
+  %so1 = index.mul %i1, %s1 : index
+  %so2 = index.mul %i2, %s2 : index
+  %so3 = index.mul %i3, %s3 : index
+  %so12 = index.add %so1, %so2 : index
+  %src_base = index.add %so12, %so3 : index
+
+  %src_view = buffer.view %input[%c0_offset] : buffer -> view<1073741824xf32>
+  %dst_view = buffer.view %output[%c0_offset] : buffer -> view<1073741824xf32>
+
+  %c0_f32 = scalar.constant 0.0 : f32
+  %partial = scf.for %col = [%item to %hidden step %c256](%acc = %c0_f32 : f32) -> (f32) {
+    %si0 = index.add %src_base, %col : index
+    %si = index.assume %si0 [range(%si0, 0, 1073741823)] : index
+    %x = view.load %src_view[%si] : view<1073741824xf32> -> f32
+    %xx = scalar.mulf %x, %x : f32
+    %next = scalar.addf %acc, %xx : f32
+    scf.yield %next : f32
+  }
+  %sum = kernel.workgroup.reduce<addf> %partial : f32
+
+  %hidden_i32 = index.cast %hidden : index to i32
+  %hidden_f32 = scalar.sitofp %hidden_i32 : i32 to f32
+  %c1_f32 = scalar.constant 1.0 : f32
+  %mean = scalar.divf %sum, %hidden_f32 : f32
+  %biased = scalar.addf %mean, %eps : f32
+  %root = scalar.sqrtf %biased : f32
+  %scale = scalar.divf %c1_f32, %root : f32
+
+  %dst_base = index.mul %row_b, %hidden : index
+  scf.for %col = [%item to %hidden step %c256] {
+    %si0 = index.add %src_base, %col : index
+    %si = index.assume %si0 [range(%si0, 0, 1073741823)] : index
+    %di0 = index.add %dst_base, %col : index
+    %di = index.assume %di0 [range(%di0, 0, 1073741823)] : index
+    %x = view.load %src_view[%si] : view<1073741824xf32> -> f32
+    %y = scalar.mulf %x, %scale : f32
+    view.store %y, %dst_view[%di] : f32, view<1073741824xf32>
+  }
+  kernel.return
+}

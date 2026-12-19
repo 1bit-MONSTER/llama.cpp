@@ -23,6 +23,8 @@ static constexpr KernelCatalogRef kRmsNormBinaryF32K16Kernel =
 static constexpr KernelCatalogRef kRmsNormBinaryQ8_1X4Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_rmsnorm_binary_q8_1_x4");
 static constexpr KernelCatalogRef kRmsNormF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_rmsnorm_f32");
+static constexpr KernelCatalogRef kRmsNormF32GeneralKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_rmsnorm_f32_general");
 static constexpr KernelCatalogRef kRmsNormMulRopeF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_rmsnorm_mul_rope_f32");
 static constexpr KernelCatalogRef kAddRmsNormBinarySymmetricI4K32Kernel =
@@ -1032,6 +1034,127 @@ static bool match_rmsnorm_f32_dispatch(const DispatchMatchContext & context, Dis
     return true;
 }
 
+// the general kernel's static view<1073741824xf32> and index.assume ranges bound every offset to < 2^30
+static constexpr int64_t kRmsNormGeneralMaxElements = int64_t{ 1 } << 30;
+
+static bool rmsnorm_general_packed_f32(const Value & value) {
+    if (value.type != GGML_TYPE_F32 || value.nb[0] != sizeof(float)) {
+        return false;
+    }
+    size_t stride = sizeof(float);
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (value.ne[i] <= 0 || value.nb[i] != stride) {
+            return false;
+        }
+        if (value.ne[i] > kRmsNormGeneralMaxElements ||
+            stride > std::numeric_limits<size_t>::max() / static_cast<size_t>(value.ne[i])) {
+            return false;
+        }
+        stride *= static_cast<size_t>(value.ne[i]);
+    }
+    return stride / sizeof(float) < static_cast<size_t>(kRmsNormGeneralMaxElements);
+}
+
+// The storage span a general RMS_NORM input reaches, with any whole-element outer strides. The kernel
+// indexes each axis with its own stride (offset = sum coord_i * stride_i), so a strided or permuted
+// source view is read correctly; a broadcast axis (ne_i > 1, nb_i == 0) is declined as in general PAD.
+static bool rmsnorm_general_input_span_bytes(const Value & value, size_t & byte_count) {
+    if (value.type != GGML_TYPE_F32 || value.nb[0] != sizeof(float)) {
+        return false;
+    }
+    size_t max_offset = 0;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (value.ne[i] <= 0 || value.nb[i] % sizeof(float) != 0 ||
+            (value.ne[i] > 1 && value.nb[i] == 0)) {
+            return false;
+        }
+        const size_t extent = static_cast<size_t>(value.ne[i] - 1);
+        if (extent != 0 && value.nb[i] > std::numeric_limits<size_t>::max() / extent) {
+            return false;
+        }
+        const size_t dim_offset = extent * value.nb[i];
+        if (max_offset > std::numeric_limits<size_t>::max() - dim_offset) {
+            return false;
+        }
+        max_offset += dim_offset;
+    }
+    if (max_offset > std::numeric_limits<size_t>::max() - sizeof(float)) {
+        return false;
+    }
+    byte_count = max_offset + sizeof(float);
+    if (value.storage_offset > std::numeric_limits<size_t>::max() - byte_count) {
+        return false;
+    }
+    return value.storage_offset + byte_count <= value.storage_byte_count &&
+           byte_count / sizeof(float) < static_cast<size_t>(kRmsNormGeneralMaxElements);
+}
+
+// Orchestrator 2026-12-19 (option 1: port the upstream gaps into our ggml-hrx): general F32 RMS_NORM.
+// Registered below common.rmsnorm_f32 (0) and common.rmsnorm_strided_f32 (-5), so the multiple-of-64
+// contiguous fast path, its fused patterns and OpenELM's densify-on-view route keep their routes;
+// everything those decline (hidden < 64 or not a multiple of 64, strided views those matchers refuse,
+// epsilon == 0) is served here instead of the CPU.
+static bool match_rmsnorm_f32_general_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_RMS_NORM || node->inputs.size() != 1) {
+        return false;
+    }
+    const RmsNormParams * params = op_params_as<RmsNormParams>(node->params);
+    const Value *         input  = context.graph.values().find(node->inputs[0]);
+    const Value *         output = context.graph.values().find(node->output);
+    if (params == nullptr || input == nullptr || output == nullptr || !std::isfinite(params->eps) ||
+        params->eps < 0.0f || input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 ||
+        !same_shape(*input, *output) || !rmsnorm_general_packed_f32(*output) ||
+        input->storage_root == output->storage_root || output->alias_source.value >= 0 ||
+        output->element_count <= 0 ||
+        output->element_count >= kRmsNormGeneralMaxElements) {
+        return false;
+    }
+    const int64_t hidden_size = output->ne[0];
+    if (hidden_size <= 0 || hidden_size >= kRmsNormGeneralMaxElements) {
+        return false;
+    }
+    if (output->element_count % hidden_size != 0) {
+        return false;
+    }
+    const int64_t token_count = output->element_count / hidden_size;
+    if (token_count < 1 || token_count > (int64_t{ 1 } << 20)) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        if (input->ne[i] < 1 || input->ne[i] > kRmsNormGeneralMaxElements ||
+            (input->ne[i] > 1 && input->nb[i] == 0) || input->nb[i] % sizeof(float) != 0) {
+            return false;
+        }
+    }
+    size_t input_span = 0;
+    if (!rmsnorm_general_input_span_bytes(*input, input_span)) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kRmsNormF32GeneralKernel);
+    dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
+    dispatch.kernel.integer_parameters.emplace("token_count", token_count);
+    dispatch.kernel.integer_parameters.emplace("hidden_size", hidden_size);
+    dispatch.kernel.integer_parameters.emplace("ne1", input->ne[1]);
+    dispatch.kernel.integer_parameters.emplace("ne2", input->ne[2]);
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        // a size-1 axis coordinate is always 0, so its stride is never read: emit 1 so a weird nb on
+        // that axis cannot split the program cache or violate the kernel's stride range
+        const int64_t stride = input->ne[i] == 1 ? 1 : static_cast<int64_t>(input->nb[i] / sizeof(float));
+        if (stride < 1 || stride >= kRmsNormGeneralMaxElements) {
+            return false;
+        }
+        dispatch.kernel.integer_parameters.emplace("stride" + std::to_string(i), stride);
+    }
+    dispatch.kernel.compile_parameters.emplace("ggml.rmsnorm_general.epsilon", to_config_value(params->eps));
+    dispatch.bindings.push_back({ input->storage_root, input->storage_offset, input_span });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 bool common_match_rmsnorm_gate_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
     return match_rmsnorm_gate_dispatch(context, match);
 }
@@ -1092,6 +1215,14 @@ void register_rmsnorm_dispatches(DispatchRegistryBuilder & registry) {
         0,
         DispatchSource::Common,
         match_rmsnorm_f32_dispatch,
+    });
+    registry.add({
+        "common.rmsnorm_f32_general",
+        GGML_OP_RMS_NORM,
+        DispatchMatchKind::SingleOp,
+        -10,
+        DispatchSource::Common,
+        match_rmsnorm_f32_general_dispatch,
     });
 }
 
