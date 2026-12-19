@@ -3129,6 +3129,156 @@ struct test_set_rows_view_cont : public test_set_rows {
     }
 };
 
+// engine#4641: alias regressions for HRX's graph-value bindings. The F16 copy kernel binds the source's
+// storage root, so a SET_ROWS (or a FILL whose result is written in place by SET_ROWS) followed by a
+// view with a nonzero view_offs must be read after the scatter, not from the root's staging copy loaded
+// before the program. These cases cover F32 and F16, CONT/CPY/DUP reads, and the FILL -> VIEW -> SET_ROWS
+// shape; the writer is on the tested backend and on the CPU reference backend.
+enum class test_alias_copy_op {
+    cont,
+    cpy,
+    dup,
+    direct,
+};
+
+static const char * test_alias_copy_op_name(test_alias_copy_op op) {
+    switch (op) {
+        case test_alias_copy_op::cont:   return "cont";
+        case test_alias_copy_op::cpy:    return "cpy";
+        case test_alias_copy_op::dup:    return "dup";
+        case test_alias_copy_op::direct: return "direct";
+    }
+    return "unknown";
+}
+
+static ggml_tensor * test_alias_apply_copy(ggml_context * ctx, ggml_tensor * src, ggml_type type_dst, test_alias_copy_op op) {
+    if (op == test_alias_copy_op::direct) {
+        return src;
+    }
+    if (op == test_alias_copy_op::cont) {
+        return ggml_cont(ctx, src);
+    }
+    if (op == test_alias_copy_op::dup) {
+        return ggml_dup(ctx, src);
+    }
+    ggml_tensor * dst = ggml_new_tensor_4d(ctx, type_dst, src->ne[0], src->ne[1], src->ne[2], src->ne[3]);
+    return ggml_cpy(ctx, src, dst);
+}
+
+struct test_set_rows_view_copy_alias : public test_case {
+    const ggml_type type_src;
+    const ggml_type type_dst;
+    const int64_t n_cells;
+    const int64_t rows;
+    const int64_t r;
+    const int64_t keep;
+    const int64_t view_off_elems;
+    const test_alias_copy_op copy_op;
+
+    test_set_rows_view_copy_alias(ggml_type type_dst, ggml_type type_src, int64_t n_cells, int64_t rows, int64_t r,
+            int64_t keep, int64_t view_off_elems, test_alias_copy_op copy_op)
+        : type_src(type_src), type_dst(type_dst), n_cells(n_cells), rows(rows), r(r), keep(keep),
+          view_off_elems(view_off_elems), copy_op(copy_op) {}
+
+    std::string vars() override {
+        std::ostringstream oss;
+        oss << ggml_type_name(type_dst) << "," << ggml_type_name(type_src) << ",cells=" << n_cells
+            << ",rows=" << rows << ",r=" << r << ",keep=" << keep << ",view_off=" << view_off_elems
+            << ",copy=" << test_alias_copy_op_name(copy_op);
+        return oss.str();
+    }
+
+    std::string op_desc(ggml_tensor *) override { return "SET_ROWS_VIEW_COPY_ALIAS"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * dst = ggml_new_tensor_4d(ctx, type_dst, 1, n_cells, rows, 1);
+        ggml_set_name(dst, "cache");
+        ggml_tensor * src = ggml_new_tensor_4d(ctx, type_src, 1, r, rows, 1);
+        ggml_set_name(src, "rows");
+        ggml_tensor * row_idxs = ggml_new_tensor_3d(ctx, GGML_TYPE_I64, r, rows, 1);
+        ggml_set_name(row_idxs, "row_idxs");
+        ggml_tensor * scattered = ggml_set_rows(ctx, dst, src, row_idxs);
+        ggml_set_name(scattered, "scattered");
+        ggml_tensor * kept = ggml_view_2d(ctx, scattered, keep, rows, scattered->nb[2],
+                (size_t) view_off_elems * ggml_type_size(type_dst));
+        ggml_set_name(kept, "kept");
+        ggml_tensor * out = test_alias_apply_copy(ctx, kept, type_dst, copy_op);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr || ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I64) {
+                init_set_rows_row_ids(t, n_cells);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+struct test_fill_view_set_rows_alias : public test_case {
+    const ggml_type type_src;
+    const ggml_type type_dst;
+    const int64_t n_cells;
+    const int64_t rows;
+    const int64_t r;
+    const int64_t keep;
+    const int64_t view_off_elems;
+    const test_alias_copy_op copy_op;
+
+    test_fill_view_set_rows_alias(ggml_type type_dst, ggml_type type_src, int64_t n_cells, int64_t rows, int64_t r,
+            int64_t keep, int64_t view_off_elems, test_alias_copy_op copy_op)
+        : type_src(type_src), type_dst(type_dst), n_cells(n_cells), rows(rows), r(r), keep(keep),
+          view_off_elems(view_off_elems), copy_op(copy_op) {}
+
+    std::string vars() override {
+        std::ostringstream oss;
+        oss << ggml_type_name(type_dst) << "," << ggml_type_name(type_src) << ",cells=" << n_cells
+            << ",rows=" << rows << ",r=" << r << ",keep=" << keep << ",view_off=" << view_off_elems
+            << ",copy=" << test_alias_copy_op_name(copy_op);
+        return oss.str();
+    }
+
+    std::string op_desc(ggml_tensor *) override { return "FILL_VIEW_SET_ROWS_ALIAS"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * base = ggml_new_tensor_4d(ctx, type_dst, 1, n_cells, rows, 1);
+        ggml_set_name(base, "base");
+        ggml_tensor * filled = ggml_fill(ctx, base, -256.0f);
+        ggml_set_name(filled, "filled");
+        ggml_tensor * view = ggml_view_4d(ctx, filled, 1, keep, rows, 1, filled->nb[1], filled->nb[2],
+                filled->nb[3], (size_t) view_off_elems * ggml_type_size(type_dst));
+        ggml_set_name(view, "dst_view");
+        ggml_tensor * src = ggml_new_tensor_4d(ctx, type_src, 1, r, rows, 1);
+        ggml_set_name(src, "rows");
+        ggml_tensor * row_idxs = ggml_new_tensor_3d(ctx, GGML_TYPE_I64, r, rows, 1);
+        ggml_set_name(row_idxs, "row_idxs");
+        ggml_tensor * scattered = ggml_set_rows(ctx, view, src, row_idxs);
+        ggml_set_name(scattered, "scattered");
+        ggml_tensor * out = test_alias_apply_copy(ctx, scattered, type_dst, copy_op);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr || ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I64) {
+                init_set_rows_row_ids(t, keep);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_ROPE + GGML_OP_VIEW + GGML_OP_SET_ROWS
 struct test_rope_set_rows : public test_case {
     const ggml_type type;
@@ -13606,6 +13756,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows_view_cont(GGML_TYPE_F16, {1, 515, 8, 1}, 64, 256));
     test_cases.emplace_back(new test_set_rows_view_cont(GGML_TYPE_F16, {1, 96, 3, 1}, 17, 64));
     test_cases.emplace_back(new test_set_rows_view_cont(GGML_TYPE_F32, {1, 515, 8, 1}, 64, 256));
+
+    // engine#4641 alias regressions: SET_ROWS -> VIEW(nonzero view_offs) -> CONT/CPY/DUP, F32 and F16, and
+    // FILL -> VIEW -> SET_ROWS -> read. `-b HRX0` runs with the writer on HRX; `-b CPU` runs with the writer on CPU.
+    // GGML_HRX_TEST_F16_CONT_INPLACE=1 re-enables the #706 F16 copy route so the F16 cases are RED without #728.
+    {
+        const ggml_type dst_types[3] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16 };
+        const ggml_type src_types[3] = { GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F16 };
+        const int64_t   shapes[2][5] = { { 515, 8, 64, 256, 16 }, { 96, 3, 17, 64, 8 } };
+        for (int ti = 0; ti < 3; ++ti) {
+            for (const auto & shape : shapes) {
+                for (test_alias_copy_op op : { test_alias_copy_op::cont, test_alias_copy_op::cpy, test_alias_copy_op::dup }) {
+                    test_cases.emplace_back(new test_set_rows_view_copy_alias(dst_types[ti], src_types[ti], shape[0],
+                            shape[1], shape[2], shape[3], shape[4], op));
+                }
+                for (test_alias_copy_op op : { test_alias_copy_op::direct, test_alias_copy_op::cont, test_alias_copy_op::cpy, test_alias_copy_op::dup }) {
+                    test_cases.emplace_back(new test_fill_view_set_rows_alias(dst_types[ti], src_types[ti], shape[0],
+                            shape[1], shape[2], shape[3], shape[4], op));
+                }
+            }
+        }
+    }
 
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
