@@ -9,6 +9,7 @@
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -321,6 +322,14 @@ static bool source_written_in_place(const Value & source) {
     return tensor != nullptr && tensor->op != GGML_OP_NONE && tensor->view_src != nullptr;
 }
 
+// Test-only switch: re-enable the #706 F16 CONT/DUP route over a source written in place, so
+// test-backend-ops can show the alias regression is RED without the #728 guard. Off by default; read on
+// every match, no other route is affected.
+static bool test_f16_cont_inplace_route_enabled() {
+    const char * value = std::getenv("GGML_HRX_TEST_F16_CONT_INPLACE");
+    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
 static bool match_cont_or_dup_f32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr) {
@@ -346,7 +355,7 @@ static bool match_cont_or_dup_f32_dispatch(const DispatchMatchContext & context,
         // Inkling-2-Mini's F16 CONT over a transposed window: both ends must be F16 and the source may have any
         // whole-element strides; the F16 copy kernel walks its axes element by element.
         if (source->type != GGML_TYPE_F16 || output->type != GGML_TYPE_F16 ||
-            source_written_in_place(*source) ||
+            (!test_f16_cont_inplace_route_enabled() && source_written_in_place(*source)) ||
             !make_copy_f16_dispatch(*source, *output, dispatch)) {
             return false;
         }
