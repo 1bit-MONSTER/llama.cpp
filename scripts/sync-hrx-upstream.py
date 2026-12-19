@@ -111,7 +111,7 @@ def main():
                     bad.append(rel + " (stale)")
                 else:
                     path.unlink()
-                    print(f"removed stale {rel}")
+                    sys.stdout.write(f"removed stale {rel}\n")
 
     if args.check:
         pin_lines = PIN.read_text().splitlines()
@@ -119,17 +119,17 @@ def main():
         if pin != commit:
             bad.append(f"upstream-pin.txt is {pin}, expected {commit}")
         if bad:
-            print("sync-hrx-upstream: NOT in sync with", commit)
+            sys.stdout.write(f"sync-hrx-upstream: NOT in sync with {commit}\n")
             for b in bad:
-                print("  differs:", b)
+                sys.stdout.write(f"  differs: {b}\n")
             return 1
-        print(f"sync-hrx-upstream: {len(rows)} file(s) match upstream {commit}")
+        sys.stdout.write(f"sync-hrx-upstream: {len(rows)} file(s) match upstream {commit}\n")
         return 0
 
     pin_lines = PIN.read_text().splitlines() if PIN.is_file() else []
     comments = [l for l in pin_lines if l.startswith("#")]
     PIN.write_text("\n".join(comments + [commit]) + "\n")
-    print(f"sync-hrx-upstream: {len(rows)} file(s) at upstream {commit}, {written} written")
+    sys.stdout.write(f"sync-hrx-upstream: {len(rows)} file(s) at upstream {commit}, {written} written\n")
     return 0
 
 
