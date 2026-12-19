@@ -27,7 +27,7 @@
 #define ggml_backend_is_hrx               ggml_backend_is_hrxu
 #define ggml_backend_hrx_get_device_count ggml_backend_hrxu_get_device_count
 #define ggml_backend_hrx_buffer_type      ggml_backend_hrxu_buffer_type
-#define ggml_backend_hrx_reg              ggml_backend_hrxu_reg
+#define ggml_backend_hrx_reg              ggml_backend_hrxu_raw_reg
 
 #include "ggml-hrx-upstream.h"
 
@@ -35,3 +35,11 @@
 // builds (GGML_HRX_NAME + index) must not collide with ours ("HRX", HRX0..).
 #undef GGML_HRX_NAME
 #define GGML_HRX_NAME "HRXU"
+
+// The registry entry point is wrapped by our glue (ggml-hrx-upstream-gap.cpp) so its devices report
+// GGML_BACKEND_DEVICE_TYPE_ACCEL: the shim renames upstream's function to ggml_backend_hrxu_raw_reg
+// and the upstream translation unit must not emit the dynamic-backend entry point
+// (ggml_backend_init); the glue defines it for ggml_backend_hrxu_reg instead.
+#include "ggml-backend-impl.h"
+#undef GGML_BACKEND_DL_IMPL
+#define GGML_BACKEND_DL_IMPL(reg_fn)

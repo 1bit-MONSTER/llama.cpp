@@ -153,6 +153,7 @@ file(GLOB GGML_HRX_UPSTREAM_SOURCES CONFIGURE_DEPENDS
 
 ggml_add_backend_library(ggml-hrx-upstream
     ${GGML_HRX_UPSTREAM_SOURCES}
+    ggml-hrx-upstream-gap.cpp
     "${GGML_HRX_UPSTREAM_KERNELS_H}"
 )
 
