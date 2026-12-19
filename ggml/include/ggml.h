@@ -53,7 +53,11 @@
 #define GGML_MAX_OP_PARAMS      64
 
 #ifndef GGML_MAX_NAME
-#   define GGML_MAX_NAME        64
+// 160 matches stable-diffusion.cpp's own compile definition (its CMake sets
+// -DGGML_MAX_NAME=160 on the SD target). When the engine links SD and the fork's ggml into
+// one binary (ONEBIT_SD + ONEBIT_LLAMA_INPROC) both sides must agree on struct ggml_tensor's
+// layout, otherwise SD generation aborts in ggml binary-ops (#3864).
+#   define GGML_MAX_NAME        160
 #endif
 
 #define GGML_DEFAULT_N_THREADS  4
