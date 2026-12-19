@@ -3891,6 +3891,68 @@ static void run_view_mul_f32_cpu_reference_case() {
     ggml_backend_free(hrx_backend);
 }
 
+// inkling2 #727: the dynamic-conv tap is a [1, heads, tokens] view of a [n_conv, heads, tokens] tensor, so its
+// strides reach past its packed byte count and common.binary_strided_f32 must bound the tap by its real strided span
+// (relative to the view start) and bind the storage root range. Before the fix every tap index past byte_count/4
+// read as zero, which corrupted every Inkling layer's dynamic short convolution.
+static void run_binary_strided_tap_cpu_reference_case() {
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size         = 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr && hrx_ctx != nullptr);
+
+    constexpr int64_t n_conv = 4, n_heads = 32, n_channels = 2304, n_tokens = 16;
+    const int64_t n_ch_per_head = n_channels / n_heads;
+    auto build = [&](ggml_context * ctx, ggml_tensor ** window, ggml_tensor ** dynamic) {
+        *dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv * n_heads, n_tokens);
+        *window  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ch_per_head, n_heads, n_tokens);
+        ggml_tensor * dyn3 = ggml_reshape_3d(ctx, *dynamic, n_conv, n_heads, n_tokens);
+        ggml_tensor * tap  = ggml_view_3d(ctx, dyn3, 1, n_heads, n_tokens, dyn3->nb[1], dyn3->nb[2], 0);
+        return ggml_mul(ctx, *window, tap);
+    };
+    ggml_tensor * cpu_window = nullptr;
+    ggml_tensor * hrx_window = nullptr;
+    ggml_tensor * cpu_dynamic = nullptr;
+    ggml_tensor * hrx_dynamic = nullptr;
+    ggml_tensor * cpu_output = build(cpu_ctx, &cpu_window, &cpu_dynamic);
+    ggml_tensor * hrx_output = build(hrx_ctx, &hrx_window, &hrx_dynamic);
+    REQUIRE(ggml_backend_supports_op(hrx_backend, hrx_output));
+
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_output);
+    ggml_build_forward_expand(hrx_graph, hrx_output);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { "loom_libs:ggml_binary_strided_f32" });
+
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr && hrx_buffer != nullptr);
+    {
+        const std::vector<float> w = make_pattern_f32(static_cast<size_t>(ggml_nelements(hrx_window)), 7, 0.25f);
+        const std::vector<float> d = make_pattern_f32(static_cast<size_t>(ggml_nelements(hrx_dynamic)), 13, 0.125f);
+        set_tensor_pair_bytes(cpu_backend, cpu_window, hrx_backend, hrx_window, w.data(), w.size() * sizeof(float));
+        set_tensor_pair_bytes(cpu_backend, cpu_dynamic, hrx_backend, hrx_dynamic, d.data(), d.size() * sizeof(float));
+    }
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 0.0f);
+
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
 static void run_glu_split_f32_cpu_reference_case(ggml_glu_op glu_op) {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
@@ -8398,6 +8460,8 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_ssm_conv_prefill_recurrent_case(GGML_TYPE_Q6_K, true, true); });
     add(suite, "view_mul_f32_cpu_reference",
         [=] { run_view_mul_f32_cpu_reference_case(); });
+    add(suite, "binary_strided_tap_f32_cpu_reference",
+        [=] { run_binary_strided_tap_cpu_reference_case(); });
     add(suite, "strided_cont.2",
         [=] { run_strided_cont_cpu_reference_case(2); });
     add(suite, "strided_cont.23",
