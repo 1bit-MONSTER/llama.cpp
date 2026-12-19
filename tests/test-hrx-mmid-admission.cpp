@@ -26,6 +26,7 @@
 #include "gguf.h"
 
 #include "ggml-hrx/mul-mat-id-admission.h"
+#include "ggml-hrx/qwen4exp-hrx-support.h"
 
 #include "llama.h"
 #include "llama-hrx-admission.h"
@@ -308,6 +309,61 @@ int main() {
             }
             std::remove(path_d);
         }
+    }
+
+    // 5. Quantized-weight scales (upstream PR 28898 / 33266): HRX has no dense scaled MUL_MAT epilogue and only
+    //    the 4-input NVFP4 [128]-expert per-expert [128] f32 scale for MUL_MAT_ID. Every other scaled node must be
+    //    refused to the CPU (mul_mat_id_requires_cpu / device_supports_op), never run with its scale dropped.
+    {
+        using namespace ggml::hrx;
+        ggml_init_params params = { 4 * 1024 * 1024, nullptr, true };
+        ggml_context * tmp = ggml_init(params);
+        check(tmp != nullptr, "scale-refusal fixture context");
+
+        ggml_tensor * weight128 = ggml_new_tensor_3d(tmp, GGML_TYPE_NVFP4, 256, 8, 128);
+        ggml_tensor * weight64  = ggml_new_tensor_3d(tmp, GGML_TYPE_NVFP4, 256, 8, 64);
+        ggml_tensor * weight_q4 = ggml_new_tensor_3d(tmp, GGML_TYPE_Q4_K, 256, 8, 128);
+        ggml_tensor * input     = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, 256, 1, 2);
+        ggml_tensor * ids       = ggml_new_tensor_2d(tmp, GGML_TYPE_I32, 8, 2);
+        ggml_tensor * scale128  = ggml_new_tensor_1d(tmp, GGML_TYPE_F32, 128);
+        ggml_tensor * scale64   = ggml_new_tensor_1d(tmp, GGML_TYPE_F32, 64);
+        ggml_tensor * scalar    = ggml_new_tensor_1d(tmp, GGML_TYPE_F32, 1);
+
+        ggml_tensor * scaled_nvfp4 = ggml_mul_mat_id_ext(tmp, weight128, input, ids, scale128, nullptr);
+        ggml_tensor * scaled_64    = ggml_mul_mat_id_ext(tmp, weight64, input, ids, scale64, nullptr);
+        ggml_tensor * scaled_tensor = ggml_mul_mat_id_ext(tmp, weight128, input, ids, scalar, nullptr);
+        ggml_tensor * scaled_q4    = ggml_mul_mat_id_ext(tmp, weight_q4, input, ids, scale128, nullptr);
+        ggml_tensor * scaled_b     = ggml_mul_mat_id_ext(tmp, weight128, input, ids, scale128, scalar);
+        ggml_tensor * unscaled_q4  = ggml_mul_mat_id(tmp, weight_q4, input, ids);
+
+        check(mul_mat_id_has_scale_input(scaled_nvfp4), "4-input NVFP4 node is recognised as scaled");
+        check(!mul_mat_id_has_scale_input(unscaled_q4), "3-input MUL_MAT_ID node is unscaled");
+        check(mul_mat_id_scaled_layout_supported(scaled_nvfp4),
+              "the 4-input NVFP4 128-expert [128] f32 scale is the one handled layout");
+        check(!mul_mat_id_requires_cpu(scaled_nvfp4), "the handled NVFP4 scaled layout stays on HRX");
+        check(mul_mat_id_scaled_layout_supported(scaled_nvfp4) && !mul_mat_id_requires_cpu(scaled_nvfp4),
+              "HRX handles exactly the 4-input NVFP4 [128] layout");
+
+        check(!mul_mat_id_scaled_layout_supported(scaled_64) && mul_mat_id_requires_cpu(scaled_64),
+              "NVFP4 scaled node with 64 experts is refused to the CPU");
+        check(!mul_mat_id_scaled_layout_supported(scaled_tensor) && mul_mat_id_requires_cpu(scaled_tensor),
+              "NVFP4 scaled node with a per-tensor scalar scale is refused to the CPU");
+        check(!mul_mat_id_scaled_layout_supported(scaled_q4) && mul_mat_id_requires_cpu(scaled_q4),
+              "non-NVFP4 weight with a MUL_MAT_ID scale input is refused to the CPU");
+        check(!mul_mat_id_scaled_layout_supported(scaled_b) && mul_mat_id_requires_cpu(scaled_b),
+              "MUL_MAT_ID with a scale_b (src[4]) is refused to the CPU");
+        check(!mul_mat_id_requires_cpu(unscaled_q4), "an unscaled Q4_K routed expert is still admitted");
+
+        ggml_tensor * dense_weight = ggml_new_tensor_2d(tmp, GGML_TYPE_Q4_K, 256, 8);
+        ggml_tensor * dense_input  = ggml_new_tensor_2d(tmp, GGML_TYPE_F32, 256, 2);
+        ggml_tensor * dense_scaled = ggml_mul_mat_ext(tmp, dense_weight, dense_input, scalar, nullptr);
+        ggml_tensor * dense_plain  = ggml_mul_mat(tmp, dense_weight, dense_input);
+        check(mul_mat_has_scale_input(dense_scaled), "scaled dense MUL_MAT is recognised");
+        check(!mul_mat_has_scale_input(dense_plain), "unscaled dense MUL_MAT is not scaled");
+        check(mul_mat_has_scale_input(dense_scaled),
+              "dense scaled MUL_MAT has no HRX scale epilogue and is declined by device_supports_op");
+
+        ggml_free(tmp);
     }
 
     std::remove(path_a);

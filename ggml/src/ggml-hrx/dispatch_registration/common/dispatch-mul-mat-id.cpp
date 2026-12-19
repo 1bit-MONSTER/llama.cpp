@@ -24,6 +24,11 @@ static constexpr KernelCatalogRef kMulMatIdTiledScaledF32F32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_id_tiled_input_f32_scaled_publish_f32");
 static constexpr KernelCatalogRef kMulMatIdSkinnyScaledF32F32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_id_skinny_input_f32_scaled_publish_f32");
+// NVFP4 routed experts accumulate in f32: the existing scaled kernels above use f16 fragment
+// accumulators (engine f16 accumulator rows), whose partial sums overflow to inf on NVFP4
+// (upstream PR 33266). This kernel keeps the same per-expert scale epilogue on the f32 core.
+static constexpr KernelCatalogRef kMulMatIdScaledF32AccumPublishKernel =
+    GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_id_scaled_f32_accum_publish_f32");
 
 struct MulMatIdPostOpsMatch {
     CommonMulMatIdMatch            root;
@@ -375,8 +380,9 @@ static bool match_mul_mat_id_expert_scale_dispatch(const DispatchMatchContext & 
 }
 
 // 4-input ggml_mul_mat_id_ext with a weight scale in src[3] (NVFP4 routed experts, e.g. Inkling-2-Mini:
-// 128 experts, 8 routes, per-expert f32 scale [128]). The scaled Loom kernels already exist for the
-// 3-input + separate-scale pattern; this matcher feeds them from the ext form directly.
+// 128 experts, 8 routes, per-expert f32 scale [128]). The scale is applied as a separate f32 multiply
+// after the f32-accumulating core (upstream PR 28898/33266); nodes outside this exact layout are
+// refused to the CPU by device_supports_op / mul_mat_id_requires_cpu.
 static bool match_mul_mat_id_scaled_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     const CommonMulMatIdMatch root =
         common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan, /*allow_scale=*/true);
@@ -406,9 +412,7 @@ static bool match_mul_mat_id_scaled_dispatch(const DispatchMatchContext & contex
     }
 
     Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(common_mul_mat_id_is_skinny_route(root) ?
-                                                      kMulMatIdSkinnyScaledF32F32Kernel :
-                                                      kMulMatIdTiledScaledF32F32Kernel);
+    dispatch.kernel = make_kernel_specialization(kMulMatIdScaledF32AccumPublishKernel);
     dispatch.kernel.integer_parameters.emplace("token_count", root.token_count);
     dispatch.kernel.compile_parameters.emplace("ggml.workload.token_capacity",
                                                common_mul_mat_id_to_config_value(root.token_count));

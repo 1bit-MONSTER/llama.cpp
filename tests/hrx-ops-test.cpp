@@ -5072,8 +5072,8 @@ static void run_q6_decode_source_eligibility_case() {
 
 
 // engine #3741 / Inkling-2-Mini: a 4-input ggml_mul_mat_id_ext NVFP4 routed expert node (per-expert
-// [128] f32 scale in src[3], 128 experts, 8 routes) must plan the scaled Loom kernels, skinny at decode
-// and tiled at prefill. Host-tier: plans the synthetic graph; no device.
+// [128] f32 scale in src[3], 128 experts, 8 routes) must plan the f32-accumulating scaled Loom kernel
+// (upstream PR 33266: f16 partial sums overflow on NVFP4). Host-tier: plans the synthetic graph; no device.
 static void run_mul_mat_id_scaled_nvfp4_schedule_case(int64_t token_count, const char * expected_kernel) {
     ggml_init_params params = {};
     params.mem_size = 8 * 1024 * 1024;
@@ -11966,10 +11966,10 @@ static void register_rmsnorm_and_scheduling_cases(Suite & suite) {
         run_scalar_3d_get_rows_case(2, 128, ScalarGetRowsScenario::RepeatedExposed);
     });
     suite.host_case("mul_mat_id.nvfp4_scaled.decode.skinny.schedule", [] {
-        run_mul_mat_id_scaled_nvfp4_schedule_case(1, "loom_libs:ggml_mul_mat_id_skinny_input_f32_scaled_publish_f32");
+        run_mul_mat_id_scaled_nvfp4_schedule_case(1, "loom_libs:ggml_mul_mat_id_scaled_f32_accum_publish_f32");
     });
     suite.host_case("mul_mat_id.nvfp4_scaled.prefill.tiled.schedule", [] {
-        run_mul_mat_id_scaled_nvfp4_schedule_case(8, "loom_libs:ggml_mul_mat_id_tiled_input_f32_scaled_publish_f32");
+        run_mul_mat_id_scaled_nvfp4_schedule_case(8, "loom_libs:ggml_mul_mat_id_scaled_f32_accum_publish_f32");
     });
     for (ggml_type weight_type : { GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         for (int64_t token_count : { 2, 8 }) {

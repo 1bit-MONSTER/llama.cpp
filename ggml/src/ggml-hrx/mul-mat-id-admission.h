@@ -56,12 +56,37 @@ enum class mul_mat_id_placement {
 // The type half of the rule, byte for byte what `mul_mat_id_weight_type_requires_cpu` answers. No format that
 // dequantizes on the in-tree Loom path is refused (IQ4_NL and IQ2_S decode there -- #674, #676 -- and the add-on's
 // HIP kernels win on priority where they exist). NVFP4 routed experts are executed by the scaled MUL_MAT_ID
-// kernels (ggml_mul_mat_id_{tiled,skinny}_input_f32_scaled_publish_f32): the model's per-expert [128] f32 weight-
+// kernel ggml_mul_mat_id_scaled_f32_accum_publish_f32 (f32 accumulation, upstream PR 33266): the model's per-expert [128] f32 weight-
 // scale vector is the scales binding those kernels take, so the type is admitted by the width table and the
-// metadata scan below checks its 128-expert layout. Other scale-carrying weight types (F8_E4M3) have no HRX
+// metadata scan below checks its 128-expert layout. NVFP4 runs on ggml_mul_mat_id_scaled_f32_accum_publish_f32
+// (f32 accumulation, upstream PR 33266). Other scale-carrying weight types (F8_E4M3) have no HRX
 // MUL_MAT_ID matcher that binds a scale and stay refused by type.
 inline bool mul_mat_id_weight_type_refused(enum ggml_type type) {
     return ggml_needs_scale(type) && type != GGML_TYPE_NVFP4;
+}
+
+// Quantized-weight scales (upstream PR 28898 / 33266): a backend without a scale epilogue must reject a
+// scaled MUL_MAT / MUL_MAT_ID so the CPU computes it. No HRX dense MUL_MAT matcher binds src[2]/src[3], and
+// the only scaled MUL_MAT_ID form HRX executes is the 4-input NVFP4 per-expert [128] f32 layout matched by
+// common.mul_mat_id.scaled_nvfp4.f32_f32_wmma. Every other scaled form is refused, never run with its scale
+// dropped. These predicates are also what device_supports_op and mul_mat_id_requires_cpu ask.
+inline bool mul_mat_has_scale_input(const ggml_tensor * op) {
+    return op != nullptr && (op->src[2] != nullptr || op->src[3] != nullptr);
+}
+
+inline bool mul_mat_id_has_scale_input(const ggml_tensor * op) {
+    return op != nullptr && (op->src[3] != nullptr || op->src[4] != nullptr);
+}
+
+inline bool mul_mat_id_scaled_layout_supported(const ggml_tensor * op) {
+    if (op == nullptr || op->op != GGML_OP_MUL_MAT_ID || op->src[0] == nullptr || op->src[4] != nullptr) {
+        return false;
+    }
+    const ggml_tensor * weight = op->src[0];
+    const ggml_tensor * scale  = op->src[3];
+    return weight->type == GGML_TYPE_NVFP4 && weight->ne[2] == 128 && scale != nullptr &&
+           scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) && scale->ne[0] == 128 &&
+           scale->ne[1] == 1 && scale->ne[2] == 1 && scale->ne[3] == 1;
 }
 
 // The contraction widths the HRX MUL_MAT_ID kernels take for a weight of `type`: the per-format table the matchers
