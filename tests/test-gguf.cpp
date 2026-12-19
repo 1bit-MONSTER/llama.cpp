@@ -415,7 +415,10 @@ static FILE * get_handcrafted_file(const unsigned int seed, const enum handcraft
             name += "_" + std::to_string(i);
         }
         if (hft == HANDCRAFTED_TENSORS_BAD_NAME_SIZE) {
-            name += "_with_a_very_long_name_which_is_longer_than_what_is_allowed_for_ggml_tensors";
+            // Keep the name over the current limit even if GGML_MAX_NAME grows.
+            while (name.length() < GGML_MAX_NAME) {
+                name += "_with_a_very_long_name_which_is_longer_than_what_is_allowed_for_ggml_tensors";
+            }
             GGML_ASSERT(name.length() >= GGML_MAX_NAME);
         }
         {
