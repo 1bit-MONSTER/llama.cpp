@@ -1,0 +1,4 @@
+# Upstream llama.cpp commit the files under ggml/src/ggml-hrx-upstream/ and
+# ggml/include/ggml-hrx-upstream.h are copied byte-identical from (ggml-org/llama.cpp).
+# Move this pin with scripts/sync-hrx-upstream.py; never edit a file under ggml-hrx-upstream/.
+611fd6b581083b87cd1d6eac6c2c5e4d06973513
