@@ -129,8 +129,15 @@ inline bool fused_context_claim(const ggml_tensor * op) {
         }
         // gated delta net, within the token count its matchers take (ubatch-token-limits.h): a claim
         // past it leaves the node with no dispatch and fails the whole graph (engine #389)
+        // Only the delta-net q / k norms are fused (the GATED_DELTA_NET dispatches root at them): the builders name
+        // their inputs q_conv / k_conv (qwen35, qwen35moe, qwen3next, qwen4exp, clover-moe). Any other L2_NORM fed by
+        // an op (zaya1's and raon1's q / k, limite's value norm, inkling2's clamp) has no fused dispatch; claimed here,
+        // it had none at all in a build without the HIP add-on and the graph failed with "unsupported HRX node ...
+        // L2_NORM" (test-llama-archs, engine #4641: zaya1, raon1, limite, inkling2, inkling2_loop). Where a
+        // standalone kernel is registered (hip.l2_norm_f32) the registry probe in device_supports_op claims those.
         case GGML_OP_L2_NORM:
-            return op->ne[2] <= kUbatchMaxTokens && fused_context_fed_by_op(op);
+            return op->ne[2] <= kUbatchMaxTokens && fused_context_fed_by_op(op) && op->src[0] != nullptr &&
+                   (fused_context_named(op->src[0], "q_conv") || fused_context_named(op->src[0], "k_conv"));
         // The fused GATED_DELTA_NET dispatches read q, k and v from the delta-net conv output: in the
         // qwen35/qwen35moe/qwen3next graphs v is a view of that conv and q, k are L2_NORMs of views of it. The
         // test-backend-ops GATED_DELTA_NET cases feed q, k through L2_NORMs of leaves and v from a leaf; once
