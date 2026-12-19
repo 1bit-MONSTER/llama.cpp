@@ -889,6 +889,9 @@
   },
   {
    "path": "ops/rmsnorm_f32_general.loom"
+  },
+  {
+   "path": "ops/pad_f32.loom"
   }
  ],
  "exports": [
@@ -16261,6 +16264,105 @@
     "mode": "direct",
     "primary_sources": [
      "ops/rmsnorm_f32_general.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "ggml_pad_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_pad_f32",
+   "source": "ops/pad_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    },
+    {
+     "name": "out_ne0",
+     "type": "index"
+    },
+    {
+     "name": "out_ne1",
+     "type": "index"
+    },
+    {
+     "name": "out_ne2",
+     "type": "index"
+    },
+    {
+     "name": "source_ne0",
+     "type": "index"
+    },
+    {
+     "name": "source_ne1",
+     "type": "index"
+    },
+    {
+     "name": "source_ne2",
+     "type": "index"
+    },
+    {
+     "name": "source_ne3",
+     "type": "index"
+    },
+    {
+     "name": "left_pad0",
+     "type": "index"
+    },
+    {
+     "name": "left_pad1",
+     "type": "index"
+    },
+    {
+     "name": "left_pad2",
+     "type": "index"
+    },
+    {
+     "name": "left_pad3",
+     "type": "index"
+    },
+    {
+     "name": "stride0",
+     "type": "index"
+    },
+    {
+     "name": "stride1",
+     "type": "index"
+    },
+    {
+     "name": "stride2",
+     "type": "index"
+    },
+    {
+     "name": "stride3",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "source",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/pad_f32.loom"
     ],
     "library_sources": []
    },

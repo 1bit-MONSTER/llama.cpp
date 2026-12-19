@@ -1,0 +1,110 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// General zero PAD for f32 (GGML_OP_PAD, circular == 0): every output element is either the source
+// element at its strided coordinates or 0. Any lp/rp >= 0 on all four axes, and the source is read
+// through its own whole-element strides (a view / permute, nb_i % 4 == 0). One program for every
+// shape: the output dims, source ne, left pads, strides and span are launch scalars.
+
+amdgpu.target<gfx11-generic> @ggml_pad_f32_gfx11_wave64 {subgroup_size = 64}
+
+kernel.def target(@ggml_pad_f32_gfx11_wave64) export("ggml_pad_f32") @ggml_pad_f32(%element_count: index) {
+  %one = index.constant 1 : index
+  %twofiftysix = index.constant 256 : index
+  %rounding = index.constant 255 : index
+  %rounded = index.add %element_count, %rounding : index
+  %workgroup_count = index.div %rounded, %twofiftysix : index
+  kernel.launch.config workgroups(%workgroup_count, %one, %one) workgroup_size(%twofiftysix, %one, %one) : index
+} launch(%element_count: index, %out_ne0: index, %out_ne1: index, %out_ne2: index,
+         %source_ne0: index, %source_ne1: index, %source_ne2: index, %source_ne3: index,
+         %left_pad0: index, %left_pad1: index, %left_pad2: index, %left_pad3: index,
+         %stride0: index, %stride1: index, %stride2: index, %stride3: index,
+         %source_span: index, %source: buffer, %output: buffer) {
+  %count = index.assume %element_count [range(%element_count, 1, 1073741824)] : index
+  %d0 = index.assume %out_ne0 [range(%out_ne0, 1, 1073741824)] : index
+  %d1 = index.assume %out_ne1 [range(%out_ne1, 1, 1073741824)] : index
+  %d2 = index.assume %out_ne2 [range(%out_ne2, 1, 1073741824)] : index
+  %sn0 = index.assume %source_ne0 [range(%source_ne0, 1, 1073741824)] : index
+  %sn1 = index.assume %source_ne1 [range(%source_ne1, 1, 1073741824)] : index
+  %sn2 = index.assume %source_ne2 [range(%source_ne2, 1, 1073741824)] : index
+  %sn3 = index.assume %source_ne3 [range(%source_ne3, 1, 1073741824)] : index
+  %lp0 = index.assume %left_pad0 [range(%left_pad0, 0, 1073741824)] : index
+  %lp1 = index.assume %left_pad1 [range(%left_pad1, 0, 1073741824)] : index
+  %lp2 = index.assume %left_pad2 [range(%left_pad2, 0, 1073741824)] : index
+  %lp3 = index.assume %left_pad3 [range(%left_pad3, 0, 1073741824)] : index
+  %s0 = index.assume %stride0 [range(%stride0, 1, 1073741824)] : index
+  %s1 = index.assume %stride1 [range(%stride1, 1, 1073741824)] : index
+  %s2 = index.assume %stride2 [range(%stride2, 1, 1073741824)] : index
+  %s3 = index.assume %stride3 [range(%stride3, 1, 1073741824)] : index
+  %span = index.assume %source_span [range(%source_span, 1, 1073741824)] : index
+  %workgroup = kernel.workgroup.id<x> : index
+  %workitem = kernel.workitem.id<x> : index
+  %twofiftysix = index.constant 256 : index
+  %c0 = index.constant 0 : index
+  %zero_f32 = scalar.constant 0.0 : f32
+  %base = index.mul %workgroup, %twofiftysix : index
+  %linear0 = index.add %base, %workitem : index
+  %linear = index.assume %linear0 [range(%linear0, 0, 1073742079)] : index
+  %in_bounds = index.cmp ult, %linear, %count : index
+  %zero_offset = index.constant 0 : offset
+  %source_noalias, %output_noalias = buffer.assume.noalias %source, %output : buffer, buffer
+  %output_view = buffer.view %output_noalias[%zero_offset] : buffer -> view<[%count]xf32>
+  scf.if %in_bounds {
+    %i0 = index.rem %linear, %d0 : index
+    %q0 = index.div %linear, %d0 : index
+    %i1 = index.rem %q0, %d1 : index
+    %q1 = index.div %q0, %d1 : index
+    %i2 = index.rem %q1, %d2 : index
+    %i3 = index.div %q1, %d2 : index
+    %ge0 = index.cmp uge, %i0, %lp0 : index
+    %ge1 = index.cmp uge, %i1, %lp1 : index
+    %ge2 = index.cmp uge, %i2, %lp2 : index
+    %ge3 = index.cmp uge, %i3, %lp3 : index
+    %ge01 = scalar.andi %ge0, %ge1 : i1
+    %ge23 = scalar.andi %ge2, %ge3 : i1
+    %ge0123 = scalar.andi %ge01, %ge23 : i1
+    scf.if %ge0123 {
+      %j0 = index.sub %i0, %lp0 : index
+      %j1 = index.sub %i1, %lp1 : index
+      %j2 = index.sub %i2, %lp2 : index
+      %j3 = index.sub %i3, %lp3 : index
+      %lt0 = index.cmp ult, %j0, %sn0 : index
+      %lt1 = index.cmp ult, %j1, %sn1 : index
+      %lt2 = index.cmp ult, %j2, %sn2 : index
+      %lt3 = index.cmp ult, %j3, %sn3 : index
+      %lt01 = scalar.andi %lt0, %lt1 : i1
+      %lt23 = scalar.andi %lt2, %lt3 : i1
+      %in_source = scalar.andi %lt01, %lt23 : i1
+      scf.if %in_source {
+        %o0 = index.mul %j0, %s0 : index
+        %o1 = index.mul %j1, %s1 : index
+        %o2 = index.mul %j2, %s2 : index
+        %o3 = index.mul %j3, %s3 : index
+        %o01 = index.add %o0, %o1 : index
+        %o23 = index.add %o2, %o3 : index
+        %source_index0 = index.add %o01, %o23 : index
+        %source_index, %view_span = index.assume %source_index0, %span [lt(%source_index0, %span)] : index, index
+        %source_view = buffer.view %source_noalias[%zero_offset] : buffer -> view<[%view_span]xf32>
+        %loaded = view.load %source_view[%source_index] : view<[%view_span]xf32> -> f32
+        view.store %loaded, %output_view[%linear] : f32, view<[%count]xf32>
+      } else {
+        view.store %zero_f32, %output_view[%linear] : f32, view<[%count]xf32>
+      }
+    } else {
+      view.store %zero_f32, %output_view[%linear] : f32, view<[%count]xf32>
+    }
+  }
+  kernel.return
+}

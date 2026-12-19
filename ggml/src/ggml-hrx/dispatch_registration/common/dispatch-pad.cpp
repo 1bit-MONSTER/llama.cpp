@@ -20,6 +20,7 @@
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -27,6 +28,7 @@ namespace ggml::hrx {
 namespace {
 
 static constexpr KernelCatalogRef kPadTailKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_pad_tail_f32");
+static constexpr KernelCatalogRef kPadF32Kernel    = GGML_HRX_KERNEL_REF("loom_libs", "ggml_pad_f32");
 
 // the kernel's index.assume bounds both counts to range(1, 2^30), exclusive
 static constexpr int64_t kPadTailMaxElements = int64_t{ 1 } << 30;
@@ -131,11 +133,103 @@ static bool match_pad_tail_f32(const DispatchMatchContext & context, DispatchMat
     return true;
 }
 
+
+// The storage span a general PAD source reaches. Any whole-element innermost stride is allowed: the kernel indexes every
+// axis with its own stride (offset = sum coord_i * stride_i), so a permuted / strided source is read correctly.
+static bool pad_general_source_span_bytes(const Value & value, size_t & byte_count) {
+    if (value.type != GGML_TYPE_F32) {
+        return false;
+    }
+    size_t max_offset = 0;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (value.ne[i] <= 0 || value.nb[i] % sizeof(float) != 0 || (value.ne[i] > 1 && value.nb[i] == 0)) {
+            return false;
+        }
+        const size_t extent = static_cast<size_t>(value.ne[i] - 1);
+        if (extent != 0 && value.nb[i] > std::numeric_limits<size_t>::max() / extent) {
+            return false;
+        }
+        const size_t dim_offset = extent * value.nb[i];
+        if (max_offset > std::numeric_limits<size_t>::max() - dim_offset) {
+            return false;
+        }
+        max_offset += dim_offset;
+    }
+    if (max_offset > std::numeric_limits<size_t>::max() - sizeof(float)) {
+        return false;
+    }
+    byte_count = max_offset + sizeof(float);
+    if (value.storage_offset > std::numeric_limits<size_t>::max() - byte_count) {
+        return false;
+    }
+    return value.storage_offset + byte_count <= value.storage_byte_count;
+}
+
+// General zero PAD (orchestrator 2026-12-19, option 1: port the gap ops into our ggml-hrx): f32, circular == 0, any
+// lp/rp >= 0 on all four axes, packed output, and the source is read through its own whole-element strides. Registered
+// after common.pad_tail_f32 at the same priority, so the tail shapes keep that route and its one-program cache, and
+// this matcher takes everything the tail matcher declines (left pads, two padded axes, an inner axis under an outer one).
+static bool match_pad_general_f32(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_PAD || node->inputs.size() != 1) {
+        return false;
+    }
+    const PadParams * params = op_params_as<PadParams>(node->params);
+    const Value *     source = context.graph.values().find(node->inputs[0]);
+    const Value *     output = context.graph.values().find(node->output);
+    if (params == nullptr || source == nullptr || output == nullptr || source->type != GGML_TYPE_F32 ||
+        output->type != GGML_TYPE_F32 || !packed_f32(*output) || output->alias_source.value >= 0 ||
+        source->storage == output->storage || source->element_count <= 0 ||
+        output->element_count < source->element_count || output->element_count >= kPadTailMaxElements ||
+        params->circular != 0) {
+        return false;
+    }
+    const int32_t left[GGML_MAX_DIMS]  = { params->lp0, params->lp1, params->lp2, params->lp3 };
+    const int32_t right[GGML_MAX_DIMS] = { params->rp0, params->rp1, params->rp2, params->rp3 };
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (left[i] < 0 || right[i] < 0 ||
+            output->ne[i] != source->ne[i] + static_cast<int64_t>(left[i]) + static_cast<int64_t>(right[i])) {
+            return false;
+        }
+    }
+    size_t source_span = 0;
+    if (!pad_general_source_span_bytes(*source, source_span) ||
+        static_cast<int64_t>(source_span / sizeof(float)) >= kPadTailMaxElements) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kPadF32Kernel);
+    // one program for every shape: dims, left pads, strides and span are launch scalars
+    dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;
+    dispatch.kernel.integer_parameters.emplace("element_count", output->element_count);
+    dispatch.kernel.integer_parameters.emplace("out_ne0", output->ne[0]);
+    dispatch.kernel.integer_parameters.emplace("out_ne1", output->ne[1]);
+    dispatch.kernel.integer_parameters.emplace("out_ne2", output->ne[2]);
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        const int64_t stride = source->ne[i] == 1 ? 1 : static_cast<int64_t>(source->nb[i] / sizeof(float));
+        if (stride < 1 || stride >= kPadTailMaxElements) {
+            return false;
+        }
+        dispatch.kernel.integer_parameters.emplace("source_ne" + std::to_string(i), source->ne[i]);
+        dispatch.kernel.integer_parameters.emplace("left_pad" + std::to_string(i), static_cast<int64_t>(left[i]));
+        dispatch.kernel.integer_parameters.emplace("stride" + std::to_string(i), stride);
+    }
+    dispatch.kernel.integer_parameters.emplace("source_span", static_cast<int64_t>(source_span / sizeof(float)));
+    dispatch.bindings.push_back({ source->storage_root, source->storage_offset, source_span });
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 }  // namespace
 
 void register_pad_dispatches(DispatchRegistryBuilder & registry) {
     registry.add({ "common.pad_tail_f32", GGML_OP_PAD, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
                    match_pad_tail_f32 });
+    // same priority, after pad_tail: tail shapes keep common.pad_tail_f32; everything else f32 non-circular is here
+    registry.add({ "common.pad_f32", GGML_OP_PAD, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
+                   match_pad_general_f32 });
 }
 
 }  // namespace ggml::hrx
