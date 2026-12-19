@@ -167,8 +167,8 @@ inline bool mul_mat_id_weight_type_requires_cpu(ggml_type type) {
 
 // Whole-node decision for whether a MUL_MAT_ID must stay on CPU. F8_E4M3 is still refused by type
 // (mul_mat_id_weight_type_requires_cpu -> mul_mat_id_weight_type_refused); NVFP4 routed experts are executed by
-// the scaled MUL_MAT_ID kernels and are only accepted in their 4-input ggml_mul_mat_id_ext form with a per-expert
-// [128] F32 scale and 128 experts (checked below). The contraction width is the per-format table the matcher takes
+// the f32-accumulating scaled MUL_MAT_ID kernel (upstream PR 33266) and are only accepted in their 4-input
+// ggml_mul_mat_id_ext form with a per-expert [128] F32 scale and 128 experts (checked below). The contraction width is the per-format table the matcher takes
 // (mul_mat_id_input_size_supported), in BOTH build types -- the add-on MUL_MAT_ID matchers apply the same
 // 256..32768 + per-format modulus; the old blanket % 256 kept 17 catalogue rows / 12 files off HRX without the
 // add-on (BACKLOG 12-17, st-q4nx item 2), and B1 of the fork #673 review (13:13) closed the add-on half: the
@@ -184,13 +184,14 @@ inline bool mul_mat_id_requires_cpu(const ggml_tensor * op) {
     if (!mul_mat_id_input_size_supported(weight->type, weight->ne[0])) {
         return true;
     }
+    // Upstream PR 28898/33266: a scaled node that HRX does not execute exactly stays on the CPU.
+    if (op->src[4] != nullptr || (weight->type != GGML_TYPE_NVFP4 && op->src[3] != nullptr)) {
+        return true;
+    }
     if (weight->type == GGML_TYPE_NVFP4) {
-        // Only the 4-input ggml_mul_mat_id_ext form with a per-expert [128] f32 scale has an HRX
-        // matcher (the scaled MUL_MAT_ID kernels bind that exact scales vector and 128 experts).
-        const ggml_tensor * scale = op->src[3];
-        if (scale == nullptr || scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale) ||
-            scale->ne[0] != 128 || scale->ne[1] != 1 || scale->ne[2] != 1 || scale->ne[3] != 1 ||
-            weight->ne[2] != 128) {
+        // Only the 4-input ggml_mul_mat_id_ext form with a per-expert [128] f32 scale and 128
+        // experts has an HRX matcher (the f32-accumulating scaled kernel binds that exact layout).
+        if (!ggml::hrx::mul_mat_id_scaled_layout_supported(op)) {
             return true;
         }
     }

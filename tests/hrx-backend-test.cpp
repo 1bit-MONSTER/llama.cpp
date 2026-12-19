@@ -4723,6 +4723,151 @@ static void run_mul_mat_id_expert_scale_dispatch_checks() {
     check_case(GGML_TYPE_Q5_1, 2, 128, ExpertScaleDispatchScenario::DifferentGatherIds);
 }
 
+// engine #3741 / upstream PR 28898+33266: a 4-input NVFP4 scaled MUL_MAT_ID (128 experts, [128] f32 per-expert
+// scale) plans the f32-accumulating scaled kernel; scaled MUL_MAT and every other scaled MUL_MAT_ID form have no
+// HRX scale epilogue and must be refused (the scheduler declines the node instead of dropping its scale input).
+static void run_mul_mat_id_scaled_nvfp4_dispatch_checks() {
+    auto schedule = [](ggml_context * ctx, ggml_tensor * output, ggml::hrx::GraphImportResult * out) {
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        REQUIRE(graph != nullptr);
+        ggml_build_forward_expand(graph, output);
+        *out = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(out->valid());
+    };
+
+    {
+        constexpr int64_t token_count = 8;
+        ggml_init_params params = {};
+        params.mem_size = 8 * 1024 * 1024;
+        params.no_alloc = true;
+        ggml_context * ctx = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * weight = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, 256, 64, 128);
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, token_count);
+        ggml_tensor * ids_storage = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 128, token_count);
+        ggml_tensor * ids = ggml_view_2d(ctx, ids_storage, 8, token_count, ids_storage->nb[1], 0);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * output = ggml_mul_mat_id_ext(ctx, weight, input, ids, scale, nullptr);
+        REQUIRE(output != nullptr);
+
+        ggml::hrx::GraphImportResult imported;
+        schedule(ctx, output, &imported);
+        ggml::hrx::DispatchScheduler scheduler;
+        REQUIRE(scheduler.schedule_graph(imported.graph, test_dispatch_target()));
+        const auto & dispatches = scheduler.plan().dispatches;
+        const ggml::hrx::Dispatch * found = nullptr;
+        for (const ggml::hrx::Dispatch & dispatch : dispatches) {
+            if (kernel_name_for_id(dispatch.kernel.kernel_id) ==
+                "loom_libs:ggml_mul_mat_id_scaled_f32_accum_publish_f32") {
+                found = &dispatch;
+                break;
+            }
+        }
+        REQUIRE(found != nullptr);
+        const ggml::hrx::Dispatch & dispatch = *found;
+        REQUIRE(dispatch.bindings.size() == 7);
+        const ggml::hrx::Value * scale_value = imported.graph.values().find_tensor(scale);
+        const ggml::hrx::Value * ids_value = imported.graph.values().find_tensor(ids);
+        const ggml::hrx::Value * output_value = imported.graph.values().find_tensor(output);
+        REQUIRE(scale_value != nullptr && ids_value != nullptr && output_value != nullptr);
+        REQUIRE(dispatch.bindings[4].value == scale_value->id);
+        REQUIRE(dispatch.bindings[4].length == ggml_nbytes(scale));
+        REQUIRE(dispatch.bindings[5].value == ids_value->id);
+        REQUIRE(dispatch.bindings[5].length == ggml_nbytes(ids));
+        REQUIRE(dispatch.bindings[6].value == output_value->id);
+        REQUIRE(dispatch.bindings[6].length == ggml_nbytes(output));
+        require_compile_parameter(dispatch, "ggml.mul_mat_id.scale.route_stride", "128");
+        ggml_free(ctx);
+    }
+
+    auto expect_refused = [&](const char * what, ggml_context * ctx, ggml_tensor * output) {
+        ggml::hrx::GraphImportResult imported;
+        schedule(ctx, output, &imported);
+        ggml::hrx::DispatchScheduler scheduler;
+        const bool scheduled = scheduler.schedule_graph(imported.graph, test_dispatch_target());
+        if (scheduled) {
+            std::fprintf(stderr, "scaled-form refusal failed: %s was scheduled\n", what);
+        }
+        REQUIRE(!scheduled);
+        ggml_free(ctx);
+    };
+
+    {
+        ggml_init_params params = {};
+        params.mem_size = 8 * 1024 * 1024;
+        params.no_alloc = true;
+        ggml_context * ctx = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * weight = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, 256, 64, 64);
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 2);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, 2);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+        expect_refused("NVFP4 MUL_MAT_ID with 64 experts", ctx, ggml_mul_mat_id_ext(ctx, weight, input, ids, scale, nullptr));
+    }
+    {
+        ggml_init_params params = {};
+        params.mem_size = 8 * 1024 * 1024;
+        params.no_alloc = true;
+        ggml_context * ctx = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * weight = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, 256, 64, 128);
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 2);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, 2);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        expect_refused("NVFP4 MUL_MAT_ID with a per-tensor scalar scale", ctx,
+                       ggml_mul_mat_id_ext(ctx, weight, input, ids, scale, nullptr));
+    }
+    {
+        ggml_init_params params = {};
+        params.mem_size = 8 * 1024 * 1024;
+        params.no_alloc = true;
+        ggml_context * ctx = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * weight = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, 256, 64, 128);
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 2);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, 2);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+        ggml_tensor * scale_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        expect_refused("NVFP4 MUL_MAT_ID with scale_b", ctx,
+                       ggml_mul_mat_id_ext(ctx, weight, input, ids, scale, scale_b));
+    }
+    {
+        ggml_init_params params = {};
+        params.mem_size = 8 * 1024 * 1024;
+        params.no_alloc = true;
+        ggml_context * ctx = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * weight = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, 256, 64, 128);
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 2);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, 2);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+        expect_refused("non-NVFP4 MUL_MAT_ID with a scale input", ctx,
+                       ggml_mul_mat_id_ext(ctx, weight, input, ids, scale, nullptr));
+    }
+    {
+        ggml_init_params params = {};
+        params.mem_size = 8 * 1024 * 1024;
+        params.no_alloc = true;
+        ggml_context * ctx = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_NVFP4, 256, 8);
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 2);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        expect_refused("scaled dense NVFP4 MUL_MAT", ctx, ggml_mul_mat_ext(ctx, weight, input, scale, nullptr));
+    }
+    {
+        ggml_init_params params = {};
+        params.mem_size = 8 * 1024 * 1024;
+        params.no_alloc = true;
+        ggml_context * ctx = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 8);
+        ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 2);
+        ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+        expect_refused("scaled dense Q4_K MUL_MAT", ctx, ggml_mul_mat_ext(ctx, weight, input, scale, nullptr));
+    }
+}
+
 static void run_qwen_token_embedding_dispatch_checks() {
     ggml_init_params params = {};
     params.mem_size         = 4 * 1024 * 1024;
@@ -16583,6 +16728,7 @@ int main(int argc, char ** argv) {
         { "scalar_3d_get_rows_dispatch", [] { run_scalar_3d_get_rows_dispatch_checks(); } },
         { "standalone_repeat_get_rows_scalar_3d_dispatch", [] { run_standalone_repeat_get_rows_scalar_3d_dispatch_checks(); } },
         { "mul_mat_id_expert_scale_dispatch", [] { run_mul_mat_id_expert_scale_dispatch_checks(); } },
+        { "mul_mat_id_scaled_nvfp4_dispatch", [] { run_mul_mat_id_scaled_nvfp4_dispatch_checks(); } },
         { "gather_add_dispatch", [] { run_gather_add_dispatch_checks(); } },
         { "qwen_flash_attention_dispatch", [] { run_qwen_flash_attention_dispatch_checks(); } },
         { "qwen_attention_postprocess_dispatch", [] { run_qwen_attention_postprocess_dispatch_checks(); } },
