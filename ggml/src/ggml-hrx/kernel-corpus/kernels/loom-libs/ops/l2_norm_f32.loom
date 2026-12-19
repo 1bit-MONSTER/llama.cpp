@@ -1,0 +1,101 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// Standalone f32 L2_NORM (GGML_OP_L2_NORM): one workgroup per row (ne1*ne2*ne3 rows of ne0
+// elements), each work item sums squares over its columns, a workgroup reduce gives the row sum,
+// and out = x / max(sqrt(sum), eps). Output is packed contiguous; the source is read through its
+// own whole-element strides (any stride0, e.g. a permuted view), so all shape and stride values are
+// launch scalars (one program per eps).
+
+amdgpu.target<gfx11-generic> @ggml_l2_norm_f32_gfx11_wave64 {subgroup_size = 64}
+
+config.decl @ggml.l2_norm_f32.eps : f32
+
+kernel.def target(@ggml_l2_norm_f32_gfx11_wave64) export("ggml_l2_norm_f32") @ggml_l2_norm_f32(%rows: index) {
+  %one = index.constant 1 : index
+  %twofiftysix = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%twofiftysix, %one, %one) : index
+} launch(%rows: index, %elements: index, %ne0: index, %ne1: index, %ne2: index,
+         %stride0: index, %stride1: index, %stride2: index, %stride3: index,
+         %source_span: index, %source: buffer, %output: buffer) {
+  %nrows = index.assume %rows [range(%rows, 1, 1073741824)] : index
+  %count = index.assume %elements [range(%elements, 1, 1073741824)] : index
+  %n0 = index.assume %ne0 [range(%ne0, 1, 1073741824)] : index
+  %n1 = index.assume %ne1 [range(%ne1, 1, 1073741824)] : index
+  %n2 = index.assume %ne2 [range(%ne2, 1, 1073741824)] : index
+  %s0 = index.assume %stride0 [range(%stride0, 1, 1073741824)] : index
+  %s1 = index.assume %stride1 [range(%stride1, 1, 1073741824)] : index
+  %s2 = index.assume %stride2 [range(%stride2, 1, 1073741824)] : index
+  %s3 = index.assume %stride3 [range(%stride3, 1, 1073741824)] : index
+  %span = index.assume %source_span [range(%source_span, 1, 1073741824)] : index
+  %workgroup = kernel.workgroup.id<x> : index
+  %workitem = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %c0_f32 = scalar.constant 0.0 : f32
+  %c1_f32 = scalar.constant 1.0 : f32
+  %zero_offset = index.constant 0 : offset
+  %source_noalias, %output_noalias = buffer.assume.noalias %source, %output : buffer, buffer
+  %source_view = buffer.view %source_noalias[%zero_offset] : buffer -> view<[%span]xf32>
+  %output_view = buffer.view %output_noalias[%zero_offset] : buffer -> view<[%count]xf32>
+  %row = index.assume %workgroup [range(%workgroup, 0, 1073741823)] : index
+  %i1 = index.rem %row, %n1 : index
+  %t0 = index.div %row, %n1 : index
+  %i2 = index.rem %t0, %n2 : index
+  %i3 = index.div %t0, %n2 : index
+  %so1 = index.mul %i1, %s1 : index
+  %so2 = index.mul %i2, %s2 : index
+  %so3 = index.mul %i3, %s3 : index
+  %so12 = index.add %so1, %so2 : index
+  %source_base = index.add %so12, %so3 : index
+  %dout_base = index.mul %row, %n0 : index
+  %partial = scf.for %c = [%workitem to %n0 step %c256](%acc = %c0_f32 : f32) -> (f32) {
+    %col_src = index.mul %c, %s0 : index
+    %src_idx0 = index.add %source_base, %col_src : index
+    %src_idx = index.assume %src_idx0 [range(%src_idx0, 0, 2147483646)] : index
+    %src_ok = index.cmp ult, %src_idx, %span : index
+    %next = scf.if %src_ok -> (f32) {
+      %x = view.load %source_view[%src_idx] : view<[%span]xf32> -> f32
+      %xx = scalar.mulf %x, %x : f32
+      %sum = scalar.addf %acc, %xx : f32
+      scf.yield %sum : f32
+    } else {
+      scf.yield %acc : f32
+    }
+    scf.yield %next : f32
+  }
+  %row_sum = kernel.workgroup.reduce<addf> %partial : f32
+  %eps = config.get @ggml.l2_norm_f32.eps : f32
+  %root = scalar.sqrtf %row_sum : f32
+  %denom = scalar.maxnumf %root, %eps : f32
+  %scale = scalar.divf %c1_f32, %denom : f32
+  scf.for %c = [%workitem to %n0 step %c256] {
+    %col_src2 = index.mul %c, %s0 : index
+    %src_idx2a = index.add %source_base, %col_src2 : index
+    %src_idx2 = index.assume %src_idx2a [range(%src_idx2a, 0, 2147483646)] : index
+    %dst_idx2a = index.add %dout_base, %c : index
+    %dst_idx2 = index.assume %dst_idx2a [range(%dst_idx2a, 0, 2147483646)] : index
+    %src_ok2 = index.cmp ult, %src_idx2, %span : index
+    %dst_ok2 = index.cmp ult, %dst_idx2, %count : index
+    scf.if %src_ok2 {
+      scf.if %dst_ok2 {
+        %x2 = view.load %source_view[%src_idx2] : view<[%span]xf32> -> f32
+        %y2 = scalar.mulf %x2, %scale : f32
+        view.store %y2, %output_view[%dst_idx2] : f32, view<[%count]xf32>
+      }
+    }
+  }
+  kernel.return
+}
