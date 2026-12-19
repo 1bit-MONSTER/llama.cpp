@@ -1986,6 +1986,121 @@ static void run_gemma_scaled_rmsnorm_mul_cpu_reference_case() {
     ggml_backend_free(hrx_backend);
 }
 
+// engine#4641: a SET_ROWS -> VIEW (nonzero view_offs) -> CONT read of a mask whose storage is host-resident
+// (mask leaf allocated on the CPU backend, graph split by the scheduler). The HRX executor stages host
+// bindings per graph VALUE, so an F16 copy that binds the storage root reads the pre-scatter staging copy.
+// Run with writer_on_cpu=false (SET_ROWS on HRX, as hip.set_rows in glm5-next) and true (writer on CPU, as the
+// unmatched set_rows in minimax-m3); fill_variant builds FILL -> VIEW -> SET_ROWS -> read.
+static void run_scheduled_set_rows_view_copy_alias_case(ggml_type type, bool writer_on_cpu, bool fill_variant) {
+    static constexpr int64_t n_cells = 64, rows = 4, r = 8, keep = 32, view_off = 4;
+    REQUIRE(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    REQUIRE(cpu_backend != nullptr);
+
+    ggml_backend_t backends[2] = { hrx_backend, cpu_backend };
+    ggml_backend_buffer_type_t bufts[2] = {
+        ggml_backend_get_default_buffer_type(hrx_backend),
+        ggml_backend_dev_host_buffer_type(ggml_backend_get_device(hrx_backend)),
+    };
+    if (bufts[1] == nullptr) {
+        bufts[1] = ggml_backend_get_default_buffer_type(cpu_backend);
+    }
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    REQUIRE(sched != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size = 1024 * 1024;
+    params.no_alloc = true;
+    ggml_context * ctx = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+
+    ggml_tensor * leaf = ggml_new_tensor_4d(ctx, type, 1, n_cells, rows, 1);
+    ggml_set_name(leaf, "mask_leaf");
+    ggml_tensor * base = leaf;
+    if (fill_variant) {
+        base = ggml_fill(ctx, leaf, -256.0f);
+        ggml_set_name(base, "filled");
+    }
+    ggml_tensor * src = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, r, rows, 1);
+    ggml_set_name(src, "rows");
+    ggml_tensor * ids = ggml_new_tensor_3d(ctx, GGML_TYPE_I64, r, rows, 1);
+    ggml_set_name(ids, "row_idxs");
+    ggml_tensor * scattered = ggml_set_rows(ctx, base, src, ids);
+    ggml_set_name(scattered, "scattered");
+    ggml_tensor * kept = ggml_view_2d(ctx, scattered, keep, rows, scattered->nb[2],
+                                      static_cast<size_t>(view_off) * ggml_type_size(type));
+    ggml_set_name(kept, "kept");
+    ggml_tensor * out = ggml_cont(ctx, kept);
+    ggml_set_name(out, "out");
+
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    REQUIRE(graph != nullptr);
+    ggml_build_forward_expand(graph, out);
+
+    ggml_backend_sched_reset(sched);
+    ggml_backend_sched_set_tensor_backend(sched, leaf, cpu_backend);
+    ggml_backend_sched_set_tensor_backend(sched, src, cpu_backend);
+    ggml_backend_sched_set_tensor_backend(sched, ids, cpu_backend);
+    if (fill_variant) {
+        ggml_backend_sched_set_tensor_backend(sched, base, cpu_backend);
+    }
+    ggml_backend_sched_set_tensor_backend(sched, scattered, writer_on_cpu ? cpu_backend : hrx_backend);
+    ggml_backend_sched_set_tensor_backend(sched, out, hrx_backend);
+    REQUIRE(ggml_backend_sched_alloc_graph(sched, graph));
+    REQUIRE(ggml_backend_sched_get_tensor_backend(sched, scattered) == (writer_on_cpu ? cpu_backend : hrx_backend));
+    REQUIRE(ggml_backend_sched_get_tensor_backend(sched, out) == hrx_backend);
+
+    std::vector<float> expected(static_cast<size_t>(keep * rows), fill_variant ? -256.0f : 5.0f);
+    {
+        std::vector<int64_t> ids_data(static_cast<size_t>(r * rows));
+        std::vector<float>   src_data(static_cast<size_t>(r * rows));
+        for (int64_t b = 0; b < rows; ++b) {
+            for (int64_t i = 0; i < r; ++i) {
+                const int64_t row = (i * 7 + b) % n_cells;
+                ids_data[static_cast<size_t>(i + b * r)] = row;
+                src_data[static_cast<size_t>(i + b * r)] = static_cast<float>(i + 1) * 0.5f + static_cast<float>(b) * 0.125f;
+            }
+        }
+        if (!fill_variant) {
+            std::vector<float> leaf_data(static_cast<size_t>(n_cells * rows), 5.0f);
+            if (type == GGML_TYPE_F32) {
+                set_tensor_bytes(cpu_backend, leaf, leaf_data.data(), leaf_data.size() * sizeof(float));
+            } else {
+                std::vector<ggml_fp16_t> half(leaf_data.size());
+                for (size_t i = 0; i < leaf_data.size(); ++i) {
+                    half[i] = ggml_fp32_to_fp16(leaf_data[i]);
+                }
+                set_tensor_bytes(cpu_backend, leaf, half.data(), half.size() * sizeof(ggml_fp16_t));
+            }
+        }
+        set_tensor_bytes(cpu_backend, src, src_data.data(), src_data.size() * sizeof(float));
+        set_tensor_bytes(cpu_backend, ids, ids_data.data(), ids_data.size() * sizeof(int64_t));
+
+        for (int64_t b = 0; b < rows; ++b) {
+            for (int64_t i = 0; i < r; ++i) {
+                const int64_t row = ids_data[static_cast<size_t>(i + b * r)];
+                const int64_t k   = row - view_off;
+                if (k >= 0 && k < keep) {
+                    expected[static_cast<size_t>(k + b * keep)] = src_data[static_cast<size_t>(i + b * r)];
+                }
+            }
+        }
+    }
+
+    REQUIRE(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_sched_synchronize(sched);
+    const std::vector<float> actual = get_f32_tensor(hrx_backend, out);
+    require_close(actual, expected, 0.0f);
+
+    ggml_free(ctx);
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(hrx_backend);
+    ggml_backend_free(cpu_backend);
+}
+
 static void run_scheduled_hrx_scale_rmsnorm_case() {
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
     ggml_backend_t cpu_backend = init_cpu_backend();
@@ -9401,6 +9516,16 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_external_view_input_rmsnorm_case(); });
     add(suite, "split_local_view_alias_import",
         [=] { run_split_local_view_alias_import_case(); });
+    for (ggml_type alias_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        for (bool writer_on_cpu : { false, true }) {
+            for (bool fill_variant : { false, true }) {
+                const std::string alias_name = std::string("set_rows_view_copy_alias.") + ggml_type_name(alias_type) +
+                                               (writer_on_cpu ? ".writer_cpu" : ".writer_hrx") +
+                                               (fill_variant ? ".fill" : ".set_rows");
+                add(suite, alias_name, [=] { run_scheduled_set_rows_view_copy_alias_case(alias_type, writer_on_cpu, fill_variant); });
+            }
+        }
+    }
     add(suite, "rope_set_rows_cpu_reference",
         [=] { run_rope_set_rows_cpu_reference_case(); });
     add(suite, "attention_postprocess_cpu_reference",
