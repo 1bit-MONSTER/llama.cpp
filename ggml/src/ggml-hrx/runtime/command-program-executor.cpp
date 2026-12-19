@@ -14,6 +14,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
+#include <mutex>
+#include <sys/stat.h>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -1544,19 +1547,61 @@ DispatchLog & dispatch_log() {
 // Research probe (#3849, virtual speedup / Coz method): inject a fixed busy delay before every dispatch (or before the
 // dispatches whose kernel name contains a substring). If the host launch loop is ahead of the device the delay is
 // absorbed (slope 0 ms/token per us); if it is on the critical path each us adds one dispatch's worth of time per
-// token. GGML_HRX_DELAY_DISPATCH_US=<n> (0 = off), GGML_HRX_DELAY_DISPATCH_FILTER=<substring> (optional).
+// token. Config: GGML_HRX_DELAY_DISPATCH_US=<n> / GGML_HRX_DELAY_DISPATCH_FILTER=<substr> (env, read once); or
+// GGML_HRX_DELAY_FILE=<path> whose content "<us> [filter]" is re-read every 256 dispatches (a sweep inside one loaded
+// process). Default 0 = no behaviour change.
 static void delay_injected_dispatch(const CommandProgramExecutionContext & context, const PreparedCommand & command) {
-    static const int64_t delay_us = []() {
+    static const int64_t env_delay_us = []() {
         const char * env = std::getenv("GGML_HRX_DELAY_DISPATCH_US");
         return env != nullptr ? std::atoll(env) : int64_t{ 0 };
     }();
-    if (delay_us <= 0) {
-        return;
-    }
-    static const std::string filter = []() {
+    static const std::string env_filter = []() {
         const char * env = std::getenv("GGML_HRX_DELAY_DISPATCH_FILTER");
         return env != nullptr ? std::string(env) : std::string();
     }();
+    static const char * delay_file = std::getenv("GGML_HRX_DELAY_FILE");
+    int64_t     delay_us = env_delay_us;
+    std::string filter   = env_filter;
+    if (delay_file != nullptr) {
+        static std::mutex        mutex;
+        static int64_t           cached_us     = -1;
+        static std::string       cached_filter;
+        static uint64_t          cached_seq    = 0;
+        static uint64_t          refresh_seq   = 0;
+        static int64_t           reads         = 0;
+        static uint64_t          last_stamp    = 0;
+        static std::string       last_content;
+        std::lock_guard<std::mutex> lock(mutex);
+        bool refresh = (reads++ % 256) == 0;
+        if (!refresh) {
+            struct stat st {};
+            if (stat(delay_file, &st) == 0 && (static_cast<uint64_t>(st.st_mtim.tv_sec) * 1000000000ull +
+                                               static_cast<uint64_t>(st.st_mtim.tv_nsec)) != last_stamp) {
+                refresh = true;
+            }
+        }
+        if (refresh) {
+            std::ifstream in(delay_file);
+            int64_t     v = 0;
+            std::string rest;
+            if (in && (in >> v)) {
+                std::getline(in, rest);
+                size_t b = rest.find_first_not_of(" \t\r\n");
+                size_t e = rest.find_last_not_of(" \t\r\n");
+                std::string f = (b == std::string::npos) ? std::string() : rest.substr(b, e - b + 1);
+                cached_us     = v;
+                cached_filter = f;
+                cached_seq++;
+            }
+        }
+        (void) cached_seq;
+        (void) refresh_seq;
+        delay_us = cached_us > 0 ? cached_us : 0;
+        filter   = cached_filter;
+    }
+    if (delay_us <= 0) {
+        return;
+    }
     if (!filter.empty()) {
         const KernelDefinition * definition =
             context.corpus != nullptr && context.target != nullptr ?
