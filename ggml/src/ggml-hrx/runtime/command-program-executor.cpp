@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -1540,6 +1541,38 @@ DispatchLog & dispatch_log() {
 
 }  // namespace
 
+// Research probe (#3849, virtual speedup / Coz method): inject a fixed busy delay before every dispatch (or before the
+// dispatches whose kernel name contains a substring). If the host launch loop is ahead of the device the delay is
+// absorbed (slope 0 ms/token per us); if it is on the critical path each us adds one dispatch's worth of time per
+// token. GGML_HRX_DELAY_DISPATCH_US=<n> (0 = off), GGML_HRX_DELAY_DISPATCH_FILTER=<substring> (optional).
+static void delay_injected_dispatch(const CommandProgramExecutionContext & context, const PreparedCommand & command) {
+    static const int64_t delay_us = []() {
+        const char * env = std::getenv("GGML_HRX_DELAY_DISPATCH_US");
+        return env != nullptr ? std::atoll(env) : int64_t{ 0 };
+    }();
+    if (delay_us <= 0) {
+        return;
+    }
+    static const std::string filter = []() {
+        const char * env = std::getenv("GGML_HRX_DELAY_DISPATCH_FILTER");
+        return env != nullptr ? std::string(env) : std::string();
+    }();
+    if (!filter.empty()) {
+        const KernelDefinition * definition =
+            context.corpus != nullptr && context.target != nullptr ?
+                resolve_kernel_definition(*context.corpus, context.target, command.kernel.specialization.kernel_id)
+                    .definition :
+                nullptr;
+        const char * name = definition != nullptr ? definition->name : nullptr;
+        if (name == nullptr || std::string(name).find(filter) == std::string::npos) {
+            return;
+        }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us);
+    while (std::chrono::steady_clock::now() < deadline) {
+    }
+}
+
 static bool execute_prepared_kernel_command(const CommandProgramExecutionContext & context,
                                             const PreparedCommand &                command) {
     const std::string command_context = format_prepared_command_context(command);
@@ -1566,6 +1599,7 @@ static bool execute_prepared_kernel_command(const CommandProgramExecutionContext
          command.kernel.launch.workgroup_size[2]  },
         command.kernel.launch.subgroup_size,
     };
+    delay_injected_dispatch(context, command);
     DispatchLog & log_ref = dispatch_log();
     const bool    logged  = log_ref.enabled() && log_ref.ready(context.device) &&
                          hrx_status_is_ok(hrx_event_record(log_ref.start, context.stream));
