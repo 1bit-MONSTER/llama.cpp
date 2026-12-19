@@ -35,6 +35,11 @@ struct CommonMulMatMatch {
     // Set when the activation is a row-padded view that the dispatch has to densify before binding.
     bool                     strided_activation = false;
     bool                     batched_weight   = false;
+    // GQA broadcast: the weight carries fewer planes than the activation and ggml repeats it by division
+    // (i02 = i12 / (ne12/ne02), i03 = i13 / (ne13/ne03)).
+    bool                     broadcast_weight = false;
+    // The weight is not contiguous (a permuted F16 view); the batched builder copies it to a packed transient first.
+    bool                     strided_weight   = false;
     CommonMulMatWeightFormat weight_format    = CommonMulMatWeightFormat::Q4K;
     UnaryKind                output_unary_op  = UnaryKind::Identity;
     size_t                   unary_node_index = 0;
@@ -485,7 +490,8 @@ inline CommonMulMatMatch common_match_mul_mat_any_format(const Graph &     graph
                                                          bool              elementwise_k_tail = false,
                                                          bool              allow_batched = false,
                                                          bool              allow_row_padded_activation = false,
-                                                         bool              allow_token_chunks = false) {
+                                                         bool              allow_token_chunks = false,
+                                                         bool              allow_strided_weight = false) {
     CommonMulMatMatch match;
     if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
         return match;
@@ -495,7 +501,7 @@ inline CommonMulMatMatch common_match_mul_mat_any_format(const Graph &     graph
     const Value * input  = common_graph_value(graph, node->inputs[1]);
     const Value * output = common_graph_value(graph, node->output);
     if (weight == nullptr || input == nullptr || output == nullptr || weight->ne[0] <= 0 || weight->ne[1] <= 0 ||
-        !weight->contiguous ||
+        !(weight->contiguous || (allow_strided_weight && weight->type == GGML_TYPE_F16)) ||
         !(input->contiguous || (allow_row_padded_activation && common_is_row_padded_f32(*input))) ||
         !output->contiguous || input->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32) {
         return {};
@@ -509,9 +515,15 @@ inline CommonMulMatMatch common_match_mul_mat_any_format(const Graph &     graph
     // Pairing follows ggml's (dim 2, dim 3) index order, so the factorisation has to match, not just the product.
     const bool paired_weight = weight->ne[2] == input->ne[2] && weight->ne[3] == input->ne[3] &&
                                weight_plane_count == plane_count;
+    // ggml broadcasts a weight with fewer planes by division (ggml_can_mul_mat: t1->ne[2] % t0->ne[2] == 0 and
+    // t1->ne[3] % t0->ne[3] == 0; the weight plane is i12 / (ne12/ne02), i03 likewise).  nemotron_h's attention
+    // (n_head_kv=2 into n_head=32) is exactly this: the weight planes divide the activation planes.
+    const bool broadcast_weight = allow_batched && !paired_weight && weight_plane_count > 1 &&
+                                  weight->ne[2] > 0 && weight->ne[3] > 0 &&
+                                  input->ne[2] % weight->ne[2] == 0 && input->ne[3] % weight->ne[3] == 0;
     const bool    shaped             = allow_batched ?
                                            (plane_count > 1 &&
-                                            (weight_plane_count == 1 || paired_weight) &&
+                                            (weight_plane_count == 1 || paired_weight || broadcast_weight) &&
                                             output->ne[2] == input->ne[2] && output->ne[3] == input->ne[3]) :
                                            (common_is_2d(*weight) && common_is_2d(*input) && common_is_2d(*output));
     if (!shaped) {
@@ -548,6 +560,8 @@ inline CommonMulMatMatch common_match_mul_mat_any_format(const Graph &     graph
     match.weight_format = format;
     match.plane_count       = allow_batched ? plane_count : 1;
     match.batched_weight    = allow_batched && paired_weight;
+    match.broadcast_weight  = allow_batched && broadcast_weight;
+    match.strided_weight    = !weight->contiguous;
     match.strided_activation = allow_row_padded_activation && !input->contiguous;
     return match;
 }

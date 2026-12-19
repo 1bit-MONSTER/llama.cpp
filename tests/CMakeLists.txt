@@ -1077,6 +1077,14 @@ if (TARGET ggml-hrx AND NOT GGML_BACKEND_DL)
     add_test(NAME test-hrx-decode-stride COMMAND test-hrx-decode-stride)
     set_tests_properties(test-hrx-decode-stride PROPERTIES SKIP_RETURN_CODE 77)
 
+    # batched F16-weight MUL_MAT with GQA broadcast planes and a permuted (strided) K weight: nemotron_h's kqv/kq
+    # (engine#4644); skips without HRX0
+    add_executable(test-hrx-batched-broadcast test-hrx-batched-broadcast.cpp)
+    target_link_libraries(test-hrx-batched-broadcast PRIVATE ggml-hrx ggml hrx::hrx loomc::loomc)
+    target_include_directories(test-hrx-batched-broadcast PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
+    add_test(NAME test-hrx-batched-broadcast COMMAND test-hrx-batched-broadcast)
+    set_tests_properties(test-hrx-batched-broadcast PROPERTIES SKIP_RETURN_CODE 77)
+
     # prefill FLASH_ATTN_EXT through the transposed V at 256+ query tokens: values against the CPU and the launch plan
     # (engine #1989); skips without HRX0
     add_executable(test-hrx-fa-transposed-value test-hrx-fa-transposed-value.cpp)
