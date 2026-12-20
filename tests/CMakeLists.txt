@@ -929,8 +929,10 @@ if (TARGET ggml-hrx AND NOT GGML_BACKEND_DL)
     target_include_directories(test-hrx-transient-arena-charge PRIVATE ../ggml/src/ggml-hrx)
     add_test(NAME test-hrx-transient-arena-charge COMMAND test-hrx-transient-arena-charge)
     # the host staging buffer's charge: the ledger is the only thing under test, no device and no libhrx (engine #1711)
-    add_executable(test-hrx-staging-ledger test-hrx-staging-ledger.cpp
-                   ../ggml/src/ggml-hrx/hrx-1bit-safety.cpp)
+    # engine#4088 follow-up (release-critical at pin cfb4600b7 with -Wl,-Bsymbolic): the ledger lives once in
+    # libggml-hrx (linked through ggml), not in a second copy compiled into this executable -- two copies made
+    # the release from host-memory.cpp decrement the library's ledger while the test read its own.
+    add_executable(test-hrx-staging-ledger test-hrx-staging-ledger.cpp)
     target_include_directories(test-hrx-staging-ledger PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
     target_link_libraries(test-hrx-staging-ledger PRIVATE ggml)
     add_test(NAME test-hrx-staging-ledger COMMAND test-hrx-staging-ledger)
@@ -938,8 +940,7 @@ if (TARGET ggml-hrx AND NOT GGML_BACKEND_DL)
     # engine#1856: the same conservation for the HOST-WEIGHT arena's charge, which had no ledger arm while the staging
     # buffer has had one since #270. Device-free for the same reason: the charge is simulated on the object and the paths
     # that must return it are exercised directly.
-    add_executable(test-hrx-arena-ledger test-hrx-arena-ledger.cpp
-                   ../ggml/src/ggml-hrx/hrx-1bit-safety.cpp)
+    add_executable(test-hrx-arena-ledger test-hrx-arena-ledger.cpp)
     target_include_directories(test-hrx-arena-ledger PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
     target_link_libraries(test-hrx-arena-ledger PRIVATE ggml)
     add_test(NAME test-hrx-arena-ledger COMMAND test-hrx-arena-ledger)
