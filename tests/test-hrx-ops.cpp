@@ -4168,6 +4168,190 @@ static void run_get_rows_strided_f32_cpu_reference_case(int64_t n_lo, int64_t hc
     ggml_backend_free(hrx_backend);
 }
 
+// Upstream gap: GET_ROWS over a 4-D batched F32 source with padded row/batch strides and row-strided I32 ids,
+// and the overlapping-row form the row-strided matcher declines. Must run common.get_rows_general_f32 on HRX
+// and match the CPU bit for bit.
+static void run_get_rows_general_f32_overlap_case() {
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size         = 4 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr);
+    REQUIRE(hrx_ctx != nullptr);
+
+    const int64_t w = 4, s = 8, r = 4;
+    auto build = [&](ggml_context * ctx, ggml_tensor *& wide, ggml_tensor *& ids) {
+        wide        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+        ggml_tensor * src = ggml_view_2d(ctx, wide, w, s, 2 * sizeof(float), 0);
+        ids         = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, r);
+        return ggml_get_rows(ctx, src, ids);
+    };
+    ggml_tensor * cpu_wide = nullptr, * cpu_ids = nullptr, * hrx_wide = nullptr, * hrx_ids = nullptr;
+    ggml_tensor * cpu_output = build(cpu_ctx, cpu_wide, cpu_ids);
+    ggml_tensor * hrx_output = build(hrx_ctx, hrx_wide, hrx_ids);
+
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_output);
+    ggml_build_forward_expand(hrx_graph, hrx_output);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { "loom_libs:ggml_get_rows_general_f32" });
+
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr);
+    REQUIRE(hrx_buffer != nullptr);
+
+    const std::vector<float> wide = make_pattern_f32(64, 11, 0.125f);
+    set_tensor_pair_bytes(cpu_backend, cpu_wide, hrx_backend, hrx_wide, wide.data(), wide.size() * sizeof(float));
+    const std::vector<int32_t> ids = { 5, 0, 3, 1 };
+    set_tensor_pair_bytes(cpu_backend, cpu_ids, hrx_backend, hrx_ids, ids.data(), ids.size() * sizeof(int32_t));
+
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 0.0f);
+
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
+static void run_get_rows_general_f32_4d_case() {
+    ggml_backend_t cpu_backend = init_cpu_backend();
+    ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
+    REQUIRE(hrx_backend != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size         = 4 * 1024 * 1024;
+    params.no_alloc         = true;
+    ggml_context * cpu_ctx  = ggml_init(params);
+    ggml_context * hrx_ctx  = ggml_init(params);
+    REQUIRE(cpu_ctx != nullptr);
+    REQUIRE(hrx_ctx != nullptr);
+
+    const int64_t w = 4, pad_w = 3, s = 5, b = 3, d = 2, r = 3;
+    auto build = [&](ggml_context * ctx, ggml_tensor *& wide, ggml_tensor *& ids_backing) {
+        wide              = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w + pad_w, s, b, d);
+        ggml_tensor * src = ggml_view_4d(ctx, wide, w, s, b, d, wide->nb[1], wide->nb[2], wide->nb[3], 0);
+        ids_backing       = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, r + 1, b, d);
+        ggml_tensor * ids = ggml_view_3d(ctx, ids_backing, r, b, d, ids_backing->nb[1], ids_backing->nb[2], 0);
+        return ggml_get_rows(ctx, src, ids);
+    };
+    ggml_tensor * cpu_wide = nullptr, * cpu_ids = nullptr, * hrx_wide = nullptr, * hrx_ids = nullptr;
+    ggml_tensor * cpu_output = build(cpu_ctx, cpu_wide, cpu_ids);
+    ggml_tensor * hrx_output = build(hrx_ctx, hrx_wide, hrx_ids);
+
+    ggml_cgraph * cpu_graph = ggml_new_graph(cpu_ctx);
+    ggml_cgraph * hrx_graph = ggml_new_graph(hrx_ctx);
+    ggml_build_forward_expand(cpu_graph, cpu_output);
+    ggml_build_forward_expand(hrx_graph, hrx_output);
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { "loom_libs:ggml_get_rows_general_f32" });
+
+    ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
+    ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
+    REQUIRE(cpu_buffer != nullptr);
+    REQUIRE(hrx_buffer != nullptr);
+
+    const std::vector<float> wide = make_pattern_f32(static_cast<size_t>((w + pad_w) * s * b * d), 11, 0.125f);
+    set_tensor_pair_bytes(cpu_backend, cpu_wide, hrx_backend, hrx_wide, wide.data(), wide.size() * sizeof(float));
+    std::vector<int32_t> ids(static_cast<size_t>((r + 1) * b * d), 0);
+    int32_t v = 0;
+    for (int64_t i3 = 0; i3 < d; ++i3) {
+        for (int64_t i2 = 0; i2 < b; ++i2) {
+            for (int64_t i1 = 0; i1 < r; ++i1) {
+                ids[static_cast<size_t>((i3 * b + i2) * (r + 1) + i1)] = (v * 7 + 3) % s;
+                ++v;
+            }
+        }
+    }
+    set_tensor_pair_bytes(cpu_backend, cpu_ids, hrx_backend, hrx_ids, ids.data(), ids.size() * sizeof(int32_t));
+
+    REQUIRE(ggml_backend_graph_compute(cpu_backend, cpu_graph) == GGML_STATUS_SUCCESS);
+    REQUIRE(ggml_backend_graph_compute(hrx_backend, hrx_graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(cpu_backend);
+    ggml_backend_synchronize(hrx_backend);
+    require_close(get_f32_tensor(hrx_backend, hrx_output), get_f32_tensor(cpu_backend, cpu_output), 0.0f);
+
+    ggml_backend_buffer_free(cpu_buffer);
+    ggml_backend_buffer_free(hrx_buffer);
+    ggml_free(cpu_ctx);
+    ggml_free(hrx_ctx);
+    ggml_backend_free(cpu_backend);
+    ggml_backend_free(hrx_backend);
+}
+
+static void run_get_rows_general_schedule_case() {
+    auto schedule_one = [](ggml_tensor * (*build)(ggml_context *), const char * expected_kernel) {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * out = build(ctx);
+        REQUIRE(out != nullptr);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        REQUIRE(graph != nullptr);
+        ggml_build_forward_expand(graph, out);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler           scheduler;
+        ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+        REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics));
+        REQUIRE(scheduler.plan().dispatches.size() == 1);
+        REQUIRE(kernel_name_for_id(scheduler.plan().dispatches[0].kernel.kernel_id) == expected_kernel);
+        ggml_free(ctx);
+    };
+    // 4-D batched source with padded strides: common.get_rows_general_f32 (the upstream-gap route)
+    schedule_one(
+        [](ggml_context * ctx) {
+            ggml_tensor * wide = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 7, 5, 3, 2);
+            ggml_tensor * src  = ggml_view_4d(ctx, wide, 4, 5, 3, 2, wide->nb[1], wide->nb[2], wide->nb[3], 0);
+            ggml_tensor * ids_backing = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 4, 3, 2);
+            ggml_tensor * ids  = ggml_view_3d(ctx, ids_backing, 3, 3, 2, ids_backing->nb[1], ids_backing->nb[2], 0);
+            REQUIRE(wide != nullptr && src != nullptr && ids_backing != nullptr && ids != nullptr);
+            return ggml_get_rows(ctx, src, ids);
+        },
+        "loom_libs:ggml_get_rows_general_f32");
+    // overlapping rows (row stride below the width): also common.get_rows_general_f32
+    schedule_one(
+        [](ggml_context * ctx) {
+            ggml_tensor * wide = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+            ggml_tensor * src  = ggml_view_2d(ctx, wide, 4, 8, 2 * sizeof(float), 0);
+            ggml_tensor * ids  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+            REQUIRE(wide != nullptr && src != nullptr && ids != nullptr);
+            return ggml_get_rows(ctx, src, ids);
+        },
+        "loom_libs:ggml_get_rows_general_f32");
+    // packed source keeps the existing fast route common.get_rows.f32
+    schedule_one(
+        [](ggml_context * ctx) {
+            ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 8);
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+            REQUIRE(src != nullptr && ids != nullptr);
+            return ggml_get_rows(ctx, src, ids);
+        },
+        "loom_libs:ggml_get_rows_f32");
+    // row-strided source (nb0 == 4, non-overlapping, ne3 == 1) keeps common.get_rows_strided_f32
+    schedule_one(
+        [](ggml_context * ctx) {
+            ggml_tensor * wide = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 80, 8);
+            ggml_tensor * src  = ggml_view_2d(ctx, wide, 64, 8, wide->nb[1], 0);
+            ggml_tensor * ids  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+            REQUIRE(wide != nullptr && src != nullptr && ids != nullptr);
+            return ggml_get_rows(ctx, src, ids);
+        },
+        "loom_libs:ggml_get_rows_strided_f32");
+}
+
 static void run_get_rows_f32_cpu_reference_case(ggml_type weight_type,
                                                 int64_t   hidden_size      = kQwenHiddenSize,
                                                 int64_t   vocabulary_count = 64,
@@ -8506,6 +8690,7 @@ static void add_cases(test_runner::Suite & suite) {
     suite.host_case("softmax_mask_sink_f16.schedule", [=] { run_softmax_mask_sink_f16_schedule_case(); });
     suite.host_case("cont_f16.schedule", [=] { run_cont_f16_schedule_case(); });
     suite.host_case("copy_f32_f16_general.schedule", [=] { run_copy_f32_f16_general_schedule_case(); });
+    suite.host_case("get_rows_general.schedule", [=] { run_get_rows_general_schedule_case(); });
     add(suite, "softmax_mask_sink_f16.inkling_shape", [=] { run_softmax_mask_sink_f16_case(256, 1, 24, 0.0883883f); });
     add(suite, "softmax_mask_sink_f16.rows4", [=] { run_softmax_mask_sink_f16_case(128, 4, 8, 0.1f); });
     add(suite, "softmax_mask_sink_f16.inkling_per_head", [=] {
@@ -8573,6 +8758,10 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_get_rows_strided_f32_cpu_reference_case(2048, 4, 9, { 8, 0, 3, 3 }); });
     add(suite, "get_rows.strided_f32.hc_inject_no_outputs",
         [=] { run_get_rows_strided_f32_cpu_reference_case(16, 4, 11, {}); });
+    add(suite, "get_rows.general_f32.overlap",
+        [=] { run_get_rows_general_f32_overlap_case(); });
+    add(suite, "get_rows.general_f32.batched4d",
+        [=] { run_get_rows_general_f32_4d_case(); });
     add(suite, "dense.iq3_xxs.skinny_publish.t3.o47",
         [=] { run_dense_matmul_cpu_reference_case(GGML_TYPE_IQ3_XXS,
                                    "loom_libs:ggml_mul_mat_skinny_input_f32_iq3_xxs_publish_f32",

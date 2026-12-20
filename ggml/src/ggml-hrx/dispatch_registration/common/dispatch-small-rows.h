@@ -20,7 +20,8 @@ namespace ggml::hrx {
 
 // SOFT_MAX (no mask, scale 1), SUM_ROWS, NORM, ARGSORT and narrow GET_ROWS on short F32 rows, such
 // as a MoE router's, CONT of strided F32 views and broadcast REPEAT: ggml_softmax_rows_f32, ggml_sum_rows_f32,
-// ggml_argsort_rows_f32, ggml_norm_rows_f32, ggml_get_rows_small_f32, ggml_get_rows_strided_f32 and ggml_copy_strided_f32.
+// ggml_argsort_rows_f32, ggml_norm_rows_f32, ggml_get_rows_small_f32, ggml_get_rows_strided_f32,
+// ggml_get_rows_general_f32 and ggml_copy_strided_f32.
 void register_small_rows_dispatches(DispatchRegistryBuilder & registry);
 
 // Bounded per-node claim for ARGSORT (engine #1259): the shapes common.argsort_rows_f32 executes, and nothing when that
@@ -29,5 +30,9 @@ bool small_rows_argsort_tensor_supported(const struct ggml_tensor * op);
 
 // engine #3824: claim for GET_ROWS over a row-strided F32 source (common.get_rows_strided_f32); same rule as its matcher.
 bool small_rows_get_rows_strided_tensor_supported(const struct ggml_tensor * op);
+
+// upstream gap: claim for GET_ROWS over an arbitrary element-strided F32 source (common.get_rows_general_f32); same rule
+// as its matcher (get_rows_general_f32_plan in get-rows-general.h).
+bool small_rows_get_rows_general_tensor_supported(const struct ggml_tensor * op);
 
 }  // namespace ggml::hrx
