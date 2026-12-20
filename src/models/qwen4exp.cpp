@@ -887,6 +887,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->tail_idxs);
 
     // set_input fills them all, so keep them allocated even when no op reads them
+    // (k_idxs is unused when the graph has no QSA layer, e.g. an MTP context, but set_input_k_idxs still writes it)
+    ggml_build_forward_expand(gf, inp->k_idxs);
     ggml_build_forward_expand(gf, inp->pool_cells);
     ggml_build_forward_expand(gf, inp->pool_idxs);
     ggml_build_forward_expand(gf, inp->pool_mask);
@@ -906,6 +908,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->new_pool_rep);
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
+    // keep the inputs allocated even when the graph has no QSA layer (MTP context): set_input_kpool still writes them
+    ggml_build_forward_expand(gf, inp->new_pool_idxs);
+    ggml_build_forward_expand(gf, inp->new_pool_rep);
+    ggml_build_forward_expand(gf, inp->new_pool_pos);
 
     // the fused selection mask's all-zero base row, one host input for every QSA layer: a per-layer ggml_fill of it
     // is a node, and a backend without an f16 FILL runs that node on the CPU and splits the graph at every QSA layer
@@ -1589,6 +1595,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;
+    // set_input writes rows even in sidecar mode where no op reads it
+    ggml_build_forward_expand(gf, rows);
 
     if (static_cast<const llama_model_qwen4exp &>(model).uses_ple_sidecar()) {
         // the table is external: the embedding is an input the pager fills, not a gather over model weights

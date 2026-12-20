@@ -433,6 +433,22 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-split-tensor-single-device PROPERTIES FIXTURES_REQUIRED generate-models
         SKIP_RETURN_CODE 77 TIMEOUT 600)  # 77 = no non-CPU device to test the split on
 
+    # engine#3853: qwen4exp graph inputs that set_input() writes even when no op reads them
+    # (--ple-sidecar rows, MTP-context kpool inputs) must be allocated by the scheduler
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if (Python3_Interpreter_FOUND)
+        llama_test_cmd(
+            ${Python3_EXECUTABLE}
+            NAME test-qwen4exp-ple-mtp
+            ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-qwen4exp-ple-mtp.py
+                 ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-server
+                 ${MODEL_DIR}/qwen4exp-moe.gguf
+                 ${PROJECT_SOURCE_DIR}/gguf-py
+        )
+        set_tests_properties(test-qwen4exp-ple-mtp PROPERTIES
+            FIXTURES_REQUIRED generate-models SKIP_RETURN_CODE 77 TIMEOUT 600)
+    endif()
+
 endif()
 
 # test-llama-archs is built in the NOT WIN32 OR NOT BUILD_SHARED_LIBS block above
