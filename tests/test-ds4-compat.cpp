@@ -29,7 +29,7 @@
 #include "gguf.h"
 #include "llama.h"
 #include "../src/llama-ds4-compat.h"
-#include "../src/llama-model.h"
+#include "../src/llama-ext.h"
 
 #include <cmath>
 #include <cstdio>
@@ -417,7 +417,7 @@ static void test_small_model_file(bool use_mmap) {
     if (!model) return;
     for (int il : { 0, 2 }) {
         const std::string n = "blk." + std::to_string(il) + ".ssm_a";
-        const ggml_tensor * a = model->get_tensor(n.c_str());
+        const ggml_tensor * a = llama_model_get_tensor_by_name(model, n.c_str());
         CHECK(a != nullptr, "%s not loaded", n.c_str());
         if (!a) continue;
         float v[2] = { 0, 0 };
@@ -429,7 +429,7 @@ static void test_small_model_file(bool use_mmap) {
         }
     }
     // a renamed tensor that keeps its data: ssm_dt.bias of layer 0 read back as zeros, under its canonical name
-    CHECK(model->get_tensor("blk.0.ssm_dt.bias") != nullptr, "blk.0.ssm_dt.bias not loaded under its canonical name");
+    CHECK(llama_model_get_tensor_by_name(model, "blk.0.ssm_dt.bias") != nullptr, "blk.0.ssm_dt.bias not loaded under its canonical name");
     llama_model_free(model);
 }
 

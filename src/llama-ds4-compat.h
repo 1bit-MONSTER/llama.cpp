@@ -20,12 +20,15 @@
 
 #pragma once
 
+#include "llama.h"
+
 #include <cstdint>
 #include <map>
 #include <set>
 #include <string>
 
 struct gguf_context;
+struct ggml_tensor;
 
 struct llama_ds4_compat {
     bool active = false;                          // the file is a ds4-format GGUF of a mapped architecture
@@ -37,15 +40,15 @@ struct llama_ds4_compat {
 // Detects a ds4-format GGUF of `arch` and rewrites its metadata in place (canonical keys added; MLA key/value
 // lengths moved to their *_mla keys). Tensors are renamed one by one with llama_ds4_compat_rename.
 // Returns .active == false and changes nothing for any other file.
-llama_ds4_compat llama_ds4_compat_apply(gguf_context * meta, const std::string & arch);
+LLAMA_API llama_ds4_compat llama_ds4_compat_apply(gguf_context * meta, const std::string & arch);
 
 // Renames a tensor (blk.N.<ds4 name>) of an active mapping to its canonical name, in `cur` (if not null) and in
 // `name`, and records it (renames, neg_exp). Works per tensor, so split files are covered. Returns true if renamed.
-bool llama_ds4_compat_rename(llama_ds4_compat & compat, struct ggml_tensor * cur, std::string & name);
+LLAMA_API bool llama_ds4_compat_rename(llama_ds4_compat & compat, struct ggml_tensor * cur, std::string & name);
 
 // In-place -exp(x) on F32 values (the ds4 file stores A_log, the model code reads -exp(A_log)).
-void llama_ds4_compat_neg_exp(float * data, size_t n);
+LLAMA_API void llama_ds4_compat_neg_exp(float * data, size_t n);
 
 // A u32 key read from a GGUF that stored it as u64: accepted when the value fits (engine#3849: ds4 writes
 // context_length as u64). Returns false if the key is not u64 or the value does not fit.
-bool llama_gguf_u64_as_u32(const gguf_context * meta, int64_t kid, uint32_t & out);
+LLAMA_API bool llama_gguf_u64_as_u32(const gguf_context * meta, int64_t kid, uint32_t & out);

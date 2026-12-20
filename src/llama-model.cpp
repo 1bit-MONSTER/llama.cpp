@@ -4375,6 +4375,10 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
     return model->tensors_by_name;
 }
 
+const ggml_tensor * llama_model_get_tensor_by_name(const struct llama_model * model, const char * name) {
+    return model->get_tensor(name);
+}
+
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
 }
