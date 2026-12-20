@@ -10914,8 +10914,9 @@ static void run_copy_device_memory_claim_checks() {
     ggml_tensor * cpy_packed_f32  = ggml_cpy(ctx, source, f32_packed);
     REQUIRE(cpy_strided_f16 != nullptr && cpy_strided_f32 != nullptr && cpy_packed_f32 != nullptr);
 
-    // the #690 review shape: before the fix this was claimed on the bare capability and failed the graph
-    REQUIRE(!ggml_backend_supports_op(backend, cpy_strided_f16));
+    // the #690 review shape used to be claimed on the bare capability and fail the graph; with common.copy_f32_f16_general
+    // it is claimed by a registration that executes it.
+    REQUIRE(ggml_backend_supports_op(backend, cpy_strided_f16));
     // the strided F32 destination #690 added common.copy_strided_dest_device_f32 for (glm5-next pending-cache
     // store) is still claimed -- the registry question answers yes for it on the pinned buffer
     REQUIRE(ggml_backend_supports_op(backend, cpy_strided_f32));

@@ -8052,6 +8052,59 @@ static void run_cont_f16_schedule_case() {
     ggml_free(ctx);
 }
 
+static void run_copy_f32_f16_general_schedule_case() {
+    auto schedule_one = [](ggml_tensor * (*build)(ggml_context *, ggml_tensor * &), const char * expected_kernel) {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * out = nullptr;
+        ggml_tensor * cpy = build(ctx, out);
+        REQUIRE(cpy != nullptr);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        REQUIRE(graph != nullptr);
+        ggml_build_forward_expand(graph, cpy);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler           scheduler;
+        ggml::hrx::DispatchScheduleDiagnostics diagnostics;
+        REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151" }, &diagnostics));
+        REQUIRE(scheduler.plan().dispatches.size() == 1);
+        REQUIRE(kernel_name_for_id(scheduler.plan().dispatches[0].kernel.kernel_id) == expected_kernel);
+        ggml_free(ctx);
+    };
+    // strided F16 destination: common.copy_f32_f16_general (the upstream-gap route)
+    schedule_one(
+        [](ggml_context * ctx, ggml_tensor * &) {
+            ggml_tensor * src     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 17, 3);
+            ggml_tensor * backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 32, 3);
+            REQUIRE(src != nullptr && backing != nullptr);
+            ggml_tensor * dst = ggml_view_2d(ctx, backing, 17, 3, backing->nb[1], 0);
+            REQUIRE(dst != nullptr);
+            return ggml_cpy(ctx, src, dst);
+        },
+        "loom_libs:ggml_copy_strided_f32_f16");
+    // different destination shape (same element count): also common.copy_f32_f16_general
+    schedule_one(
+        [](ggml_context * ctx, ggml_tensor * &) {
+            ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 6);
+            ggml_tensor * dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 16, 3);
+            REQUIRE(src != nullptr && dst != nullptr);
+            return ggml_cpy(ctx, src, dst);
+        },
+        "loom_libs:ggml_copy_strided_f32_f16");
+    // packed same-shape destination keeps the fast route common.copy_strided_f32_f16
+    schedule_one(
+        [](ggml_context * ctx, ggml_tensor * &) {
+            ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 4);
+            ggml_tensor * dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 16, 4);
+            REQUIRE(src != nullptr && dst != nullptr);
+            return ggml_cpy(ctx, src, dst);
+        },
+        "loom_libs:ggml_copy_strided_f32_f16");
+}
+
 static void run_softmax_mask_sink_f16_schedule_case() {
     use_loom_softmax_mask_route();
     ggml_init_params params = {};
@@ -8443,6 +8496,7 @@ static void add_cases(test_runner::Suite & suite) {
     suite.host_case("vision_softmax_mask.declines", [=] { run_vision_softmax_mask_declines_case(); });
     suite.host_case("softmax_mask_sink_f16.schedule", [=] { run_softmax_mask_sink_f16_schedule_case(); });
     suite.host_case("cont_f16.schedule", [=] { run_cont_f16_schedule_case(); });
+    suite.host_case("copy_f32_f16_general.schedule", [=] { run_copy_f32_f16_general_schedule_case(); });
     add(suite, "softmax_mask_sink_f16.inkling_shape", [=] { run_softmax_mask_sink_f16_case(256, 1, 24, 0.0883883f); });
     add(suite, "softmax_mask_sink_f16.rows4", [=] { run_softmax_mask_sink_f16_case(128, 4, 8, 0.1f); });
     add(suite, "cont_f16.transposed_view", [=] { run_cont_f16_cpu_reference_case(); });

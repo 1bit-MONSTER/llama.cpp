@@ -2362,10 +2362,11 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
         return eager_capability_declared(op->op);
     }
     // ... except a copy: its registrations are typed (common.copy_f32 / common.copy_strided_dest_f32 /
-    // common.copy_strided_dest_device_f32 take an F32 destination, common.copy_strided_f32_f16 a packed F16 one, and the
-    // arange -> scale -> cast chain is claimed by conv_slot_order_cast_supported above). Claiming every CPY pinned in
-    // device memory on the bare capability passed a non-F32 strided destination that no matcher takes and failed the
-    // graph as "unsupported HRX node" (fork #690 review). A CPY falls through to the registry question below.
+    // common.copy_strided_dest_device_f32 take an F32 destination, common.copy_strided_f32_f16 a packed F16 one,
+    // common.copy_f32_f16_general any F16 destination, and the arange -> scale -> cast chain is claimed by
+    // conv_slot_order_cast_supported above). Claiming every CPY pinned in device memory on the bare capability passed
+    // a non-F32 strided destination that no matcher takes and failed the graph as "unsupported HRX node" (fork #690
+    // review). A CPY falls through to the registry question below.
     // otherwise claim only nodes the dispatcher can execute, so the rest falls back to another backend instead of failing the graph
     // a node that only a fused dispatch executes keeps the per-op claim inside a model graph (fused-context-claim.h)
     // a view of a quantized KV cache is a pure alias: the scheduler resolves it to its storage and the

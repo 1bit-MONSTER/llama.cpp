@@ -536,8 +536,10 @@ kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_clamp_inplace_
   kernel.return
 }
 
-// CPY of an F32 tensor (any element strides) into a packed F16 destination, such as an attention
-// mask converted for flash attention. One workitem per element.
+// CPY of an F32 tensor (any element strides) into an F16 destination (any element strides, any
+// shape with the same element count). common.copy_strided_f32_f16 uses the packed, same-shape
+// destination; common.copy_f32_f16_general uses strided or differently shaped destinations; both
+// share this body so the corpus keeps one f16 narrowing line. One workitem per element.
 kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_copy_strided_f32_f16") @ggml_copy_strided_f32_f16(%ne0: index, %ne1: index, %ne2: index, %ne3: index, %s0: index, %s1: index, %s2: index, %s3: index, %source_extent: index) {
   %one = index.constant 1 : index
   %sixtyfour = index.constant 64 : index
@@ -548,12 +550,19 @@ kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_copy_strided_f
   %rounded = index.add %elements, %rounding : index
   %groups = index.div %rounded, %sixtyfour : index
   kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%sixtyfour, %one, %one) : index
-} launch(%ne0: index, %ne1: index, %ne2: index, %ne3: index, %s0: index, %s1: index, %s2: index, %s3: index, %source_extent: index, %input: buffer, %output: buffer) {
+} launch(%ne0: index, %ne1: index, %ne2: index, %ne3: index, %s0: index, %s1: index, %s2: index, %s3: index, %source_extent: index,
+         %dst_ne0: index, %dst_ne1: index, %dst_ne2: index,
+         %dst_s0: index, %dst_s1: index, %dst_s2: index, %dst_s3: index, %dst_extent: index,
+         %input: buffer, %output: buffer) {
   %n0 = index.assume %ne0 [range(%ne0, 1, 16777216)] : index
   %n1 = index.assume %ne1 [range(%ne1, 1, 16777216)] : index
   %n2 = index.assume %ne2 [range(%ne2, 1, 16777216)] : index
   %n3 = index.assume %ne3 [range(%ne3, 1, 16777216)] : index
   %extent = index.assume %source_extent [range(%source_extent, 1, 268435456)] : index
+  %dn0 = index.assume %dst_ne0 [range(%dst_ne0, 1, 16777216)] : index
+  %dn1 = index.assume %dst_ne1 [range(%dst_ne1, 1, 16777216)] : index
+  %dn2 = index.assume %dst_ne2 [range(%dst_ne2, 1, 16777216)] : index
+  %dext = index.assume %dst_extent [range(%dst_extent, 1, 268435456)] : index
   %c0 = index.constant 0 : index
   %c64 = index.constant 64 : index
   %zero_offset = index.constant 0 : offset
@@ -581,13 +590,30 @@ kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_copy_strided_f
   %source0 = index.add %o01, %o23 : index
   %in_range = index.cmp ult, %source0, %extent : index
   %source = scf.select %in_range, %source0, %c0 : index
+  %di0 = index.rem %linear, %dn0 : index
+  %dq0 = index.div %linear, %dn0 : index
+  %di1 = index.rem %dq0, %dn1 : index
+  %dq1 = index.div %dq0, %dn1 : index
+  %di2 = index.rem %dq1, %dn2 : index
+  %di3 = index.div %dq1, %dn2 : index
+  %do0 = index.mul %di0, %dst_s0 : index
+  %do1 = index.mul %di1, %dst_s1 : index
+  %do2 = index.mul %di2, %dst_s2 : index
+  %do3 = index.mul %di3, %dst_s3 : index
+  %do01 = index.add %do0, %do1 : index
+  %do23 = index.add %do2, %do3 : index
+  %dst_idx0 = index.add %do01, %do23 : index
+  %dst_in_range = index.cmp ult, %dst_idx0, %dext : index
+  %dst_idx = scf.select %dst_in_range, %dst_idx0, %c0 : index
   %input_noalias, %output_noalias = buffer.assume.noalias %input, %output : buffer, buffer
   %input_view = buffer.view %input_noalias[%zero_offset] : buffer -> view<[%extent]xf32>
-  %output_view = buffer.view %output_noalias[%zero_offset] : buffer -> view<[%elements]xf16>
+  %output_view = buffer.view %output_noalias[%zero_offset] : buffer -> view<[%dext]xf16>
   %value = view.load %input_view[%source] : view<[%extent]xf32> -> f32
   %half = scalar.fptrunc %value : f32 to f16
   scf.if %valid {
-    view.store %half, %output_view[%linear] : f16, view<[%elements]xf16>
+    scf.if %dst_in_range {
+      view.store %half, %output_view[%dst_idx] : f16, view<[%dext]xf16>
+    }
   }
   kernel.return
 }

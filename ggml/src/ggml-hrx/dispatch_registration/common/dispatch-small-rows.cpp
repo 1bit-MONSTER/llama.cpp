@@ -705,9 +705,126 @@ static bool match_copy_f32_f16(const DispatchMatchContext & context, DispatchMat
         dispatch.kernel.integer_parameters.emplace(s_names[i], strides[i]);
     }
     dispatch.kernel.integer_parameters.emplace("source_extent", extent);
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (output->nb[i] % sizeof(ggml_fp16_t) != 0) {
+            return false;
+        }
+        const int64_t dst_stride = static_cast<int64_t>(output->nb[i] / sizeof(ggml_fp16_t));
+        if (i < 3) {
+            dispatch.kernel.integer_parameters.emplace(std::string("dst_ne") + std::to_string(i), output->ne[i]);
+        }
+        dispatch.kernel.integer_parameters.emplace(std::string("dst_s") + std::to_string(i), dst_stride);
+    }
+    const int64_t dst_extent = static_cast<int64_t>(output->byte_count / sizeof(ggml_fp16_t));
+    if (dst_extent < 1 || dst_extent > 268435456) {
+        return false;
+    }
+    dispatch.kernel.integer_parameters.emplace("dst_extent", dst_extent);
     dispatch.bindings.push_back({ input->id, 0, input->byte_count });
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });
     finish(context, match, std::move(dispatch));
+    return true;
+}
+
+// General CPY F32 -> F16: any 4-D source/destination shapes with the same element count and any
+// whole-element source/destination strides, including a strided destination and a different
+// destination shape. common.copy_strided_f32_f16 keeps the packed, same-shape fast route; this
+// gap route serves the shapes that matcher declines instead of leaving them to the CPU.
+static bool copy_f32_f16_general_layout(const Value & value, size_t element_size, int64_t & extent,
+                                        int64_t strides[GGML_MAX_DIMS], size_t & span_bytes) {
+    static constexpr int64_t kMaxExtent = int64_t{ 1 } << 28;
+    static constexpr int64_t kMaxDim    = int64_t{ 1 } << 24;
+    if (value.element_count <= 0 || value.element_count >= kMaxExtent) {
+        return false;
+    }
+    uint64_t max_offset = 0;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (value.ne[i] <= 0 || value.ne[i] >= kMaxDim || value.nb[i] % element_size != 0) {
+            return false;
+        }
+        if (value.ne[i] == 1) {
+            strides[i] = 0;
+            continue;
+        }
+        if (value.nb[i] == 0) {
+            return false;
+        }
+        const uint64_t stride = value.nb[i] / element_size;
+        if (stride >= static_cast<uint64_t>(kMaxExtent)) {
+            return false;
+        }
+        strides[i] = static_cast<int64_t>(stride);
+        const uint64_t dimension_extent = static_cast<uint64_t>(value.ne[i] - 1);
+        if (dimension_extent != 0 && stride > static_cast<uint64_t>(kMaxExtent - 1) / dimension_extent) {
+            return false;
+        }
+        const uint64_t dimension_offset = dimension_extent * stride;
+        if (max_offset > static_cast<uint64_t>(kMaxExtent - 1) - dimension_offset) {
+            return false;
+        }
+        max_offset += dimension_offset;
+    }
+    if (max_offset >= static_cast<uint64_t>(kMaxExtent - 1)) {
+        return false;
+    }
+    extent = static_cast<int64_t>(max_offset + 1);
+    span_bytes = static_cast<size_t>(extent) * element_size;
+    if (value.storage_offset > value.storage_byte_count ||
+        span_bytes > value.storage_byte_count - value.storage_offset) {
+        return false;
+    }
+    return true;
+}
+
+static bool match_copy_f32_f16_general(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_CPY || node->inputs.size() != 2) {
+        return false;
+    }
+    const Value * input  = context.graph.values().find(node->inputs[0]);
+    const Value * target = context.graph.values().find(node->inputs[1]);
+    const Value * output = context.graph.values().find(node->output);
+    if (input == nullptr || target == nullptr || output == nullptr || input->type != GGML_TYPE_F32 ||
+        target->type != GGML_TYPE_F16 || output->type != GGML_TYPE_F16 || input->element_count != output->element_count ||
+        !same_shape(*target, *output) || !context.graph.values().same_storage(target->id, output->id) ||
+        input->storage == output->storage) {
+        return false;
+    }
+    int64_t src_strides[GGML_MAX_DIMS];
+    int64_t dst_strides[GGML_MAX_DIMS];
+    int64_t src_extent = 0;
+    int64_t dst_extent = 0;
+    size_t  src_span   = 0;
+    size_t  dst_span   = 0;
+    if (!copy_f32_f16_general_layout(*input, sizeof(float), src_extent, src_strides, src_span) ||
+        !copy_f32_f16_general_layout(*output, sizeof(ggml_fp16_t), dst_extent, dst_strides, dst_span)) {
+        return false;
+    }
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kCopyF32F16Kernel);
+    dispatch.kernel.integer_parameters = {
+        { "ne0", input->ne[0] },
+        { "ne1", input->ne[1] },
+        { "ne2", input->ne[2] },
+        { "ne3", input->ne[3] },
+        { "s0", src_strides[0] },
+        { "s1", src_strides[1] },
+        { "s2", src_strides[2] },
+        { "s3", src_strides[3] },
+        { "source_extent", src_extent },
+        { "dst_ne0", output->ne[0] },
+        { "dst_ne1", output->ne[1] },
+        { "dst_ne2", output->ne[2] },
+        { "dst_s0", dst_strides[0] },
+        { "dst_s1", dst_strides[1] },
+        { "dst_s2", dst_strides[2] },
+        { "dst_s3", dst_strides[3] },
+        { "dst_extent", dst_extent },
+    };
+    dispatch.bindings.push_back({ input->storage_root, input->storage_offset, src_span });
+    dispatch.bindings.push_back({ output->storage_root, output->storage_offset, dst_span });
+    match.covered_nodes.push_back(context.root_index);
+    match.dispatches.push_back(std::move(dispatch));
     return true;
 }
 
@@ -1051,6 +1168,8 @@ void register_small_rows_dispatches(DispatchRegistryBuilder & registry) {
                    DispatchSource::Common, match_attention_strided });
     registry.add({ "common.copy_strided_f32_f16", GGML_OP_CPY, DispatchMatchKind::SingleOp, -10, DispatchSource::Common,
                    match_copy_f32_f16 });
+    registry.add({ "common.copy_f32_f16_general", GGML_OP_CPY, DispatchMatchKind::SingleOp, -20, DispatchSource::Common,
+                   match_copy_f32_f16_general });
     registry.add({ "common.clamp_f32", GGML_OP_CLAMP, DispatchMatchKind::SingleOp, -10, DispatchSource::Common,
                    match_clamp });
     registry.add({ "common.fill_f32", GGML_OP_FILL, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
