@@ -25,19 +25,21 @@ amdgpu.target<gfx11-generic> @ggml_softmax_mask_rows_sink_f16mask_f32_gfx11_wave
 
 config.decl @ggml.softmax_mask_rows_sink_f32.scale : f32
 
-kernel.def target(@ggml_softmax_mask_rows_sink_f16mask_f32_gfx11_wave64) export("ggml_softmax_mask_rows_sink_f16mask_f32") @ggml_softmax_mask_rows_sink_f16mask_f32(%column_count: index, %row_count: index, %q_row_count: index, %mask_stride: index, %mask_span: index) {
+kernel.def target(@ggml_softmax_mask_rows_sink_f16mask_f32_gfx11_wave64) export("ggml_softmax_mask_rows_sink_f16mask_f32") @ggml_softmax_mask_rows_sink_f16mask_f32(%column_count: index, %row_count: index, %q_row_count: index, %mask_stride: index, %mask_span: index, %mask_head_count: index, %mask_head_stride: index) {
   %one = index.constant 1 : index
   %sixtyfour = index.constant 64 : index
   %rounding = index.constant 63 : index
   %rounded = index.add %row_count, %rounding : index
   %groups = index.div %rounded, %sixtyfour : index
   kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%sixtyfour, %one, %one) : index
-} launch(%column_count: index, %row_count: index, %q_row_count: index, %mask_stride: index, %mask_span: index, %input: buffer, %mask: buffer, %sinks: buffer, %output: buffer) {
+} launch(%column_count: index, %row_count: index, %q_row_count: index, %mask_stride: index, %mask_span: index, %mask_head_count: index, %mask_head_stride: index, %input: buffer, %mask: buffer, %sinks: buffer, %output: buffer) {
   %cols = index.assume %column_count [range(%column_count, 1, 65536)] : index
   %rows = index.assume %row_count [range(%row_count, 1, 16777216)] : index
   %q_rows = index.assume %q_row_count [range(%q_row_count, 1, 16777216)] : index
   %m_stride = index.assume %mask_stride [range(%mask_stride, 1, 1073741824)] : index
   %m_span = index.assume %mask_span [range(%mask_span, 1, 1073741824)] : index
+  %m_head_count = index.assume %mask_head_count [range(%mask_head_count, 1, 16777216)] : index
+  %m_head_stride = index.assume %mask_head_stride [range(%mask_head_stride, 1, 1073741824)] : index
   // one sink per head, so the sink view is bounded by the head count (rows / q_rows), not by the row count
   %heads0 = index.div %rows, %q_rows : index
   %c0 = index.constant 0 : index
@@ -66,7 +68,10 @@ kernel.def target(@ggml_softmax_mask_rows_sink_f16mask_f32_gfx11_wave64) export(
     %head = index.assume %head0 [lt(%head0, %heads)] : index
     %sink_view = buffer.view %sinks_noalias[%zero_offset] : buffer -> view<[%heads]xf32>
     %sink = view.load %sink_view[%head] : view<[%heads]xf32> -> f32
-    %mask_row_base = index.mul %q_row, %m_stride : index
+    %head_mod = index.rem %head, %m_head_count : index
+    %mask_head_base = index.mul %head_mod, %m_head_stride : index
+    %q_row_offset = index.mul %q_row, %m_stride : index
+    %mask_row_base = index.add %mask_head_base, %q_row_offset : index
     %maximum_scores = scf.for %column = [%c0 to %cols step %c1](%running = %lowest : f32) -> (f32) {
       %value = view.load %input_view[%row, %column] : view<[%rows]x[%cols]xf32> -> f32
       %m_index0 = index.add %mask_row_base, %column : index

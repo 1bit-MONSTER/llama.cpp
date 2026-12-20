@@ -5071,6 +5071,29 @@ static void run_q6_decode_source_eligibility_case() {
 }
 
 
+// engine #3741 / Inkling-2-Mini: a 4-input ggml_mul_mat_id_ext NVFP4 routed expert node (per-expert
+// [128] f32 scale in src[3], 128 experts, 8 routes) must plan the f32-accumulating scaled Loom kernel
+// (upstream PR 33266: f16 partial sums overflow on NVFP4). Host-tier: plans the synthetic graph; no device.
+static void run_mul_mat_id_scaled_nvfp4_schedule_case(int64_t token_count, const char * expected_kernel) {
+    ggml_init_params params = {};
+    params.mem_size = 8 * 1024 * 1024;
+    params.no_alloc = true;
+    ggml_context * ctx = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+    ggml_tensor * weight = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, 1152, 2304, 128);
+    ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1152, 1, token_count);
+    ggml_tensor * ids_storage = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 128, token_count);
+    ggml_tensor * ids = ggml_view_2d(ctx, ids_storage, 8, token_count, ids_storage->nb[1], 0);
+    ggml_tensor * scale = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+    ggml_tensor * out = ggml_mul_mat_id_ext(ctx, weight, input, ids, scale, nullptr);
+    REQUIRE(out != nullptr);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    REQUIRE(graph != nullptr);
+    ggml_build_forward_expand(graph, out);
+    require_kernel_subsequence(scheduled_kernel_sequence(graph), { expected_kernel });
+    ggml_free(ctx);
+}
+
 static void run_mul_mat_id_expert_scale_case(ggml_type weight_type, int64_t token_count, int64_t route_stride,
                                              bool include_invalid_ids = false, bool expose_matmul = false) {
     constexpr int64_t input_size = 256;
@@ -6613,7 +6636,8 @@ static void run_cont_f16_cpu_reference_case() {
     ggml_backend_free(hrx);
 }
 
-static void run_softmax_mask_sink_f16_cpu_reference_case(int64_t cols, int64_t q_rows, int64_t heads, float scale) {
+static void run_softmax_mask_sink_cpu_reference_case(ggml_type mask_type, int64_t cols, int64_t q_rows, int64_t heads,
+                                                     int64_t mask_heads, float scale) {
     ggml_backend_t cpu = init_cpu_backend();
     ggml_backend_t hrx = ggml_backend_hrx_init(0);
     REQUIRE(hrx != nullptr);
@@ -6631,7 +6655,7 @@ static void run_softmax_mask_sink_f16_cpu_reference_case(int64_t cols, int64_t q
         f.ctx = ggml_init({ 2 * 1024 * 1024, nullptr, true });
         REQUIRE(f.ctx != nullptr);
         f.input = ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, cols, q_rows, heads, 1);
-        f.mask  = ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, cols, q_rows, 1, 1);
+        f.mask  = ggml_new_tensor_4d(f.ctx, mask_type, cols, q_rows, mask_heads, 1);
         f.sinks = ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, heads);
         f.out   = ggml_soft_max_ext(f.ctx, f.input, f.mask, scale, 0.0f);
         ggml_soft_max_add_sinks(f.out, f.sinks);
@@ -6644,18 +6668,28 @@ static void run_softmax_mask_sink_f16_cpu_reference_case(int64_t cols, int64_t q
     fixture c = build(cpu);
     fixture h = build(hrx);
     require_kernel_subsequence(scheduled_kernel_sequence(h.graph),
-                               { "loom_libs:ggml_softmax_mask_rows_sink_f16mask_f32" });
+                               { mask_type == GGML_TYPE_F16 ? "loom_libs:ggml_softmax_mask_rows_sink_f16mask_f32"
+                                                            : "loom_libs:ggml_softmax_mask_rows_sink_f32" });
     const size_t in_count = static_cast<size_t>(ggml_nelements(c.input));
     const size_t mask_count = static_cast<size_t>(ggml_nelements(c.mask));
     const std::vector<float> input = make_pattern_f32(in_count, 83, 0.02f);
     set_tensor_pair_bytes(cpu, c.input, hrx, h.input, input.data(), input.size() * sizeof(float));
-    std::vector<ggml_fp16_t> mask(mask_count);
-    for (size_t i = 0; i < mask_count; ++i) {
-        const int   m = static_cast<int>(i % 13) - 6;
-        const float v = (i % 17 == 0) ? -1.0f : 0.01f * static_cast<float>(m);
-        mask[i] = ggml_fp32_to_fp16(v);
+    if (mask_type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> mask(mask_count);
+        for (size_t i = 0; i < mask_count; ++i) {
+            const int   m = static_cast<int>(i % 13) - 6;
+            const float v = (i % 17 == 0) ? -1.0f : 0.01f * static_cast<float>(m);
+            mask[i] = ggml_fp32_to_fp16(v);
+        }
+        set_tensor_pair_bytes(cpu, c.mask, hrx, h.mask, mask.data(), mask.size() * sizeof(ggml_fp16_t));
+    } else {
+        std::vector<float> mask(mask_count);
+        for (size_t i = 0; i < mask_count; ++i) {
+            const int m = static_cast<int>(i % 13) - 6;
+            mask[i] = (i % 17 == 0) ? -1.0f : 0.01f * static_cast<float>(m);
+        }
+        set_tensor_pair_bytes(cpu, c.mask, hrx, h.mask, mask.data(), mask.size() * sizeof(float));
     }
-    set_tensor_pair_bytes(cpu, c.mask, hrx, h.mask, mask.data(), mask.size() * sizeof(ggml_fp16_t));
     const std::vector<float> sinks = make_pattern_f32(static_cast<size_t>(heads), 89, 0.1f);
     set_tensor_pair_bytes(cpu, c.sinks, hrx, h.sinks, sinks.data(), sinks.size() * sizeof(float));
     REQUIRE(ggml_backend_graph_compute(cpu, c.graph) == GGML_STATUS_SUCCESS);
@@ -11128,10 +11162,16 @@ static void register_basic_ops_cases(Suite & suite) {
     suite.device_case("dynamic_generic_ops.cpu_reference", [] { run_dynamic_generic_ops_cpu_reference_case(); });
     suite.device_case("cont_f16.transposed_view.cpu_reference", [] { run_cont_f16_cpu_reference_case(); });
     suite.device_case("softmax_mask_sink_f16.inkling_shape.cpu_reference", [] {
-        run_softmax_mask_sink_f16_cpu_reference_case(256, 1, 24, 0.0883883f);
+        run_softmax_mask_sink_cpu_reference_case(GGML_TYPE_F16, 256, 1, 24, 1, 0.0883883f);
     });
     suite.device_case("softmax_mask_sink_f16.rows4.cpu_reference", [] {
-        run_softmax_mask_sink_f16_cpu_reference_case(128, 4, 8, 0.1f);
+        run_softmax_mask_sink_cpu_reference_case(GGML_TYPE_F16, 128, 4, 8, 1, 0.1f);
+    });
+    suite.device_case("softmax_mask_sink_f16.inkling_per_head.cpu_reference", [] {
+        run_softmax_mask_sink_cpu_reference_case(GGML_TYPE_F16, 256, 1, 24, 24, 0.0883883f);
+    });
+    suite.device_case("softmax_mask_sink_f32.inkling_per_head.cpu_reference", [] {
+        run_softmax_mask_sink_cpu_reference_case(GGML_TYPE_F32, 256, 1, 24, 24, 0.0883883f);
     });
     // the model's own gate chain (softplus(alpha + dt) * A, sigmoid(beta), L2-normalised q/k): a direct GATED_DELTA_NET
     // with plain gate/beta inputs reaches no HRX matcher, so it has no form to test here
@@ -11924,6 +11964,12 @@ static void register_rmsnorm_and_scheduling_cases(Suite & suite) {
     });
     suite.device_case("standalone_repeat_get_rows_scalar_3d.exposed_repeat", [] {
         run_scalar_3d_get_rows_case(2, 128, ScalarGetRowsScenario::RepeatedExposed);
+    });
+    suite.host_case("mul_mat_id.nvfp4_scaled.decode.skinny.schedule", [] {
+        run_mul_mat_id_scaled_nvfp4_schedule_case(1, "loom_libs:ggml_mul_mat_id_scaled_f32_accum_publish_f32");
+    });
+    suite.host_case("mul_mat_id.nvfp4_scaled.prefill.tiled.schedule", [] {
+        run_mul_mat_id_scaled_nvfp4_schedule_case(8, "loom_libs:ggml_mul_mat_id_scaled_f32_accum_publish_f32");
     });
     for (ggml_type weight_type : { GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         for (int64_t token_count : { 2, 8 }) {

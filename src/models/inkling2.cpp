@@ -314,7 +314,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
     ggml_tensor * history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
-    history = ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
+    // Materialize the snapshot: build_rs returns a view into the recurrent state, and the per-tap
+    // past views below then alias the state root through a nested view rather than this value.
+    // The copy is small (the convolution state of one layer) and keeps the view alias chain one level.
+    history = ggml_cont(ctx0, ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs));
 
     ggml_tensor * inpSA = cur;
 
