@@ -38,7 +38,18 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern char ** environ;
+#else
+#include <process.h>
 #endif
+
+// The fixture path below is built on both platforms: unistd.h's getpid on POSIX, _getpid from process.h on Windows.
+static long test_process_id() {
+#ifdef _WIN32
+    return (long) _getpid();
+#else
+    return (long) getpid();
+#endif
+}
 
 // engine#2444: every architecture runs in its own child process, so an abort marks that row and the table
 // still completes. One abort in one process took every later architecture down with it, and hid the
@@ -1146,7 +1157,13 @@ static const std::string & test_tmp_dir() {
 
 static std::string get_tmp_gguf_path() {
     static size_t id = 0;
-    return (std::filesystem::path(test_tmp_dir()) / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
+    // The pid belongs in the name (like the stderr log above already has it): box-hold locks the GPU, not /var/tmp,
+    // so two lanes can run this test against two binaries at once, and a counter that restarts at 1 in every process
+    // made both runs write /var/tmp/test-llama-archs-1.gguf -- one truncating the file the other was still loading
+    // (seen as 10 failed, 5 crashed, against 3 failed in two runs of the same binary/seed two minutes apart;
+    // hermes-review, fork #735 comment / BACKLOG G-archs-fixture-collision).
+    return (std::filesystem::path(test_tmp_dir()) /
+            ("test-llama-archs-" + std::to_string(test_process_id()) + "-" + std::to_string(++id) + ".gguf")).string();
 }
 
 static llama_model_ptr get_model(
