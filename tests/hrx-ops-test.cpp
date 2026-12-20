@@ -550,6 +550,71 @@ static void run_pad_tail_schedule_checks() {
     REQUIRE(long_input.integer_parameters.at("source_ne2") == 200);
 }
 
+// orchestrator 2026-12-19 (option 1: port the gap ops into our ggml-hrx): common.pad_f32 serves the non-circular f32
+// PAD shapes common.pad_tail_f32 declines - left pads, two padded axes, an inner axis under an outer one, permuted or
+// strided sources - with one program for every shape; tail shapes keep common.pad_tail_f32 (same priority, pad_tail
+// first). Host only: plans are built for gfx1151 without a device.
+static void run_pad_general_schedule_checks() {
+    const auto plan = [](ggml_type type, const std::array<int64_t, 4> & ne, int lp0, int rp0, int lp1, int rp1,
+                         int lp2, int rp2, int lp3, int rp3, bool permute_src, bool circular,
+                         std::vector<std::string> & kernels, ggml::hrx::KernelSpecialization & spec) {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * src = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
+        if (permute_src) {
+            src = ggml_permute(ctx, src, 2, 1, 0, 3);
+        }
+        ggml_tensor * out = circular ? ggml_pad_ext_circular(ctx, src, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3)
+                                     : ggml_pad_ext(ctx, src, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler scheduler;
+        const bool scheduled = scheduler.schedule_graph(imported.graph, { "gfx1151" });
+        kernels.clear();
+        if (scheduled && !scheduler.plan().dispatches.empty()) {
+            for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
+                kernels.push_back(kernel_name_for_id(dispatch.kernel.kernel_id));
+            }
+            if (scheduler.plan().dispatches.size() == 1) {
+                spec = scheduler.plan().dispatches.front().kernel;
+            }
+        }
+        ggml_free(ctx);
+        return scheduled;
+    };
+    const auto one = [](const std::vector<std::string> & kernels, const char * name) {
+        return kernels.size() == 1 && kernels.front() == name;
+    };
+    std::vector<std::string> kernels;
+    ggml::hrx::KernelSpecialization spec;
+    ggml::hrx::KernelSpecialization spec2;
+    // left pad on dim0 + both-side pads on dim1: two padded axes, declined by pad_tail
+    REQUIRE(plan(GGML_TYPE_F32, { 11, 22, 33, 44 }, 1, 2, 3, 4, 0, 0, 0, 0, false, false, kernels, spec));
+    REQUIRE(one(kernels, "loom_libs:ggml_pad_f32"));
+    // left + right pad on an inner axis under an outer axis above 1 (the encoder V shape, both sides)
+    REQUIRE(plan(GGML_TYPE_F32, { 64, 12, 200, 1 }, 0, 0, 0, 0, 1, 55, 0, 0, false, false, kernels, spec2));
+    REQUIRE(one(kernels, "loom_libs:ggml_pad_f32"));
+    // one program for every shape and every left pad: no compile parameters, all shape values are launch scalars
+    REQUIRE(spec.workload_specialization == ggml::hrx::WorkloadSpecialization::Dynamic);
+    REQUIRE(spec.compile_parameters == spec2.compile_parameters);
+    REQUIRE(spec.integer_parameters.at("element_count") != spec2.integer_parameters.at("element_count"));
+    REQUIRE(spec2.integer_parameters.at("left_pad2") == 1);
+    // permuted source (tfrm=2 shape): output dims and strides follow the permuted view
+    REQUIRE(plan(GGML_TYPE_F32, { 11, 22, 33, 44 }, 1, 2, 3, 4, 5, 6, 7, 8, true, false, kernels, spec));
+    REQUIRE(one(kernels, "loom_libs:ggml_pad_f32"));
+    REQUIRE(spec.integer_parameters.at("out_ne0") == 33 + 1 + 2);
+    REQUIRE(spec.integer_parameters.at("stride0") == 11 * 22);
+    REQUIRE(spec.integer_parameters.at("stride2") == 1);
+    // circular wrap is not this route
+    REQUIRE(!plan(GGML_TYPE_F32, { 11, 22, 33, 44 }, 1, 2, 0, 0, 0, 0, 0, 0, false, true, kernels, spec) ||
+            !one(kernels, "loom_libs:ggml_pad_f32"));
+}
+
 // engine#3491: Inkling's MoE SITU activation scales and sigmoids `gate` / `up`, views of the fused gate_up output
 // (1152 of every 2304 columns). common.scale_strided_f32 / common.unary_strided_f32 densify the view and run the packed
 // kernel; a packed input keeps the packed matcher. Host only: the plan is built for gfx1151 without a device.
@@ -11113,6 +11178,7 @@ static void register_basic_ops_cases(Suite & suite) {
     suite.host_case("softmax_rows.scale.schedule", [] { run_softmax_rows_scale_schedule_checks(); });   // engine#3491
     suite.host_case("strided_elementwise.schedule", [] { run_strided_elementwise_schedule_checks(); });   // engine#3491
     suite.host_case("pad_tail.schedule", [] { run_pad_tail_schedule_checks(); });   // engine#3577
+    suite.host_case("pad_general.schedule", [] { run_pad_general_schedule_checks(); });   // orchestrator 2026-12-19
     suite.host_case("rmsnorm.strided.schedule", [] { run_rmsnorm_strided_schedule_checks(); });   // engine#3554
     // engine#3383: the fallback takes an alternate only through a full ordered layout alias, never through a reordering
     // view or a write that reuses the storage.
