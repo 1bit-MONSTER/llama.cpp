@@ -20,6 +20,8 @@ concurrency:
 
 jobs:
   python-check-requirements:
+    # The 1bit fork has no self-hosted CPU fast runner; keep this job for upstream only.
+    if: github.repository == 'ggml-org/llama.cpp'
     runs-on: [self-hosted, CPU, fast]
     name: check-requirements
     steps:
