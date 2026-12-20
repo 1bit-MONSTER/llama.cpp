@@ -5,6 +5,8 @@ on:
 
 jobs:
   linux:
+    # The 1bit fork has no self-hosted CPU runner; keep this job for upstream only.
+    if: github.repository == 'ggml-org/llama.cpp'
     runs-on: [self-hosted, Linux, CPU]
     steps:
       - uses: actions/checkout@v6
