@@ -892,6 +892,9 @@
   },
   {
    "path": "ops/pad_f32.loom"
+  },
+  {
+   "path": "ops/get_rows_general_f32.loom"
   }
  ],
  "exports": [
@@ -16395,6 +16398,95 @@
     "mode": "direct",
     "primary_sources": [
      "ops/pad_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "ggml_get_rows_general_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_get_rows_general_f32",
+   "source": "ops/get_rows_general_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    },
+    {
+     "name": "ne0",
+     "type": "index"
+    },
+    {
+     "name": "ne1",
+     "type": "index"
+    },
+    {
+     "name": "ne2",
+     "type": "index"
+    },
+    {
+     "name": "src_rows",
+     "type": "index"
+    },
+    {
+     "name": "s0",
+     "type": "index"
+    },
+    {
+     "name": "s1",
+     "type": "index"
+    },
+    {
+     "name": "s2",
+     "type": "index"
+    },
+    {
+     "name": "s3",
+     "type": "index"
+    },
+    {
+     "name": "src_span",
+     "type": "index"
+    },
+    {
+     "name": "ids_s0",
+     "type": "index"
+    },
+    {
+     "name": "ids_s1",
+     "type": "index"
+    },
+    {
+     "name": "ids_s2",
+     "type": "index"
+    },
+    {
+     "name": "ids_span",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "src",
+    "ids",
+    "dst"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/get_rows_general_f32.loom"
     ],
     "library_sources": []
    },

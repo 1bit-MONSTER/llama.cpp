@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "dispatch-small-rows.h"
+#include "get-rows-general.h"
 #include "get-rows-strided.h"
 #include "dispatch-mul-mat-common.h"
 
@@ -36,6 +37,7 @@ static constexpr KernelCatalogRef kSumRowsKernel     = GGML_HRX_KERNEL_REF("loom
 static constexpr KernelCatalogRef kArgsortRowsKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_argsort_rows_f32");
 static constexpr KernelCatalogRef kGetRowsSmallKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_get_rows_small_f32");
 static constexpr KernelCatalogRef kGetRowsStridedKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_get_rows_strided_f32");
+static constexpr KernelCatalogRef kGetRowsGeneralKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_get_rows_general_f32");
 static constexpr KernelCatalogRef kCopyStridedKernel  = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_f32");
 static constexpr KernelCatalogRef kNormRowsKernel     = GGML_HRX_KERNEL_REF("loom_libs", "ggml_norm_rows_f32");
 static constexpr KernelCatalogRef kBinaryStridedKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_binary_strided_f32");
@@ -282,6 +284,68 @@ static bool match_get_rows_strided(const DispatchMatchContext & context, Dispatc
     dispatch.bindings.push_back({ source->id, 0, source->byte_count });
     dispatch.bindings.push_back({ ids->id, 0, ids->byte_count });
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    finish(context, match, std::move(dispatch));
+    return true;
+}
+
+// Upstream gap: GET_ROWS of a general 4-D / overlapping-row F32 source (row/batch/depth strides,
+// arbitrary strided I32 ids, nb0 == sizeof(float) per the CPU GET_ROWS contract). Registered below
+// every existing GET_ROWS form (priority -20); packed and row-strided sources keep their registrations.
+static bool match_get_rows_general(const DispatchMatchContext & context, DispatchMatch & match) {
+    const GraphNode * node = context.root_node;
+    if (node == nullptr || node->op != GGML_OP_GET_ROWS || node->inputs.size() != 2) {
+        return false;
+    }
+    const Value * source = context.graph.values().find(node->inputs[0]);
+    const Value * ids    = context.graph.values().find(node->inputs[1]);
+    const Value * output = context.graph.values().find(node->output);
+    if (source == nullptr || ids == nullptr || output == nullptr) {
+        return false;
+    }
+    get_rows_general_facts facts;
+    facts.src_type    = static_cast<int32_t>(source->type);
+    facts.ids_type    = static_cast<int32_t>(ids->type);
+    facts.out_type    = static_cast<int32_t>(output->type);
+    facts.src_bytes   = static_cast<int64_t>(source->byte_count);
+    facts.ids_bytes   = static_cast<int64_t>(ids->byte_count);
+    facts.out_is_view = output->alias_source.value >= 0;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        facts.src_ne[i] = source->ne[i];
+        facts.src_nb[i] = static_cast<int64_t>(source->nb[i]);
+        facts.ids_ne[i] = ids->ne[i];
+        facts.ids_nb[i] = static_cast<int64_t>(ids->nb[i]);
+        facts.out_ne[i] = output->ne[i];
+        facts.out_nb[i] = static_cast<int64_t>(output->nb[i]);
+    }
+    get_rows_general_plan plan;
+    if (!get_rows_general_f32_plan(facts, plan) || source->storage == output->storage) {
+        return false;
+    }
+    int64_t element_count = plan.width;
+    element_count *= plan.id_count;
+    element_count *= plan.batch_count;
+    element_count *= plan.depth_count;
+    Dispatch dispatch;
+    dispatch.kernel = make_kernel_specialization(kGetRowsGeneralKernel);
+    dispatch.kernel.integer_parameters = {
+        { "element_count", element_count },
+        { "ne0", plan.width },
+        { "ne1", plan.id_count },
+        { "ne2", plan.batch_count },
+        { "src_rows", plan.source_rows },
+        { "s0", plan.s0 },
+        { "s1", plan.s1 },
+        { "s2", plan.s2 },
+        { "s3", plan.s3 },
+        { "src_span", plan.source_extent },
+        { "ids_s0", plan.ids_s0 },
+        { "ids_s1", plan.ids_s1 },
+        { "ids_s2", plan.ids_s2 },
+        { "ids_span", plan.ids_extent },
+    };
+    dispatch.bindings.push_back({ source->storage_root, source->storage_offset, source->byte_count });
+    dispatch.bindings.push_back({ ids->storage_root, ids->storage_offset, ids->byte_count });
+    dispatch.bindings.push_back({ output->storage_root, output->storage_offset, output->byte_count });
     finish(context, match, std::move(dispatch));
     return true;
 }
@@ -1147,6 +1211,33 @@ bool small_rows_get_rows_strided_tensor_supported(const struct ggml_tensor * op)
     return get_rows_strided_f32_plan(facts, plan);
 }
 
+bool small_rows_get_rows_general_tensor_supported(const struct ggml_tensor * op) {
+    // Upstream gap: claim for GET_ROWS over a general 4-D / overlapping-row F32 source; same rule as
+    // match_get_rows_general (get_rows_general_f32_plan). Off when the registration is switched off
+    // so a GGML_HRX_DISABLE_DISPATCH measurement falls back to CPU instead of failing the graph.
+    if (dispatch_name_disabled("common.get_rows_general_f32") || op == nullptr || op->op != GGML_OP_GET_ROWS ||
+        op->src[0] == nullptr || op->src[1] == nullptr) {
+        return false;
+    }
+    get_rows_general_facts facts;
+    facts.src_type    = static_cast<int32_t>(op->src[0]->type);
+    facts.ids_type    = static_cast<int32_t>(op->src[1]->type);
+    facts.out_type    = static_cast<int32_t>(op->type);
+    facts.src_bytes   = static_cast<int64_t>(ggml_nbytes(op->src[0]));
+    facts.ids_bytes   = static_cast<int64_t>(ggml_nbytes(op->src[1]));
+    facts.out_is_view = op->view_src != nullptr;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        facts.src_ne[i] = op->src[0]->ne[i];
+        facts.src_nb[i] = static_cast<int64_t>(op->src[0]->nb[i]);
+        facts.ids_ne[i] = op->src[1]->ne[i];
+        facts.ids_nb[i] = static_cast<int64_t>(op->src[1]->nb[i]);
+        facts.out_ne[i] = op->ne[i];
+        facts.out_nb[i] = static_cast<int64_t>(op->nb[i]);
+    }
+    get_rows_general_plan plan;
+    return get_rows_general_f32_plan(facts, plan);
+}
+
 void register_small_rows_dispatches(DispatchRegistryBuilder & registry) {
     registry.add({ "common.softmax_rows_f32", GGML_OP_SOFT_MAX, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
                    match_softmax_rows });
@@ -1190,6 +1281,8 @@ void register_small_rows_dispatches(DispatchRegistryBuilder & registry) {
                    DispatchSource::Common, match_get_rows_small });
     registry.add({ "common.get_rows_strided_f32", GGML_OP_GET_ROWS, DispatchMatchKind::SingleOp, 0,
                    DispatchSource::Common, match_get_rows_strided });
+    registry.add({ "common.get_rows_general_f32", GGML_OP_GET_ROWS, DispatchMatchKind::SingleOp, -20,
+                   DispatchSource::Common, match_get_rows_general });
     registry.add({ "common.copy_strided_f32", GGML_OP_CONT, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
                    match_copy_strided });
     registry.add({ "common.repeat_broadcast_f32", GGML_OP_REPEAT, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,

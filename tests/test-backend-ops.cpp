@@ -2772,6 +2772,55 @@ struct test_get_rows : public test_case {
 
 };
 
+// upstream gap: GET_ROWS over a 4-D batched F32 source with padded row/batch strides and row-strided I32 ids
+// (the general 4-D gather, common.get_rows_general_f32).
+struct test_get_rows_general : public test_case {
+    const int w;   // cols
+    const int pad; // row padding (source row stride = w + pad)
+    const int s;   // source rows
+    const int b;   // batch
+    const int d;   // depth
+    const int r;   // rows to get
+
+    std::string vars() override {
+        return VARS_TO_STR6(w, pad, s, b, d, r);
+    }
+
+    test_get_rows_general(int w = 4, int pad = 3, int s = 5, int b = 3, int d = 2, int r = 3)
+        : w(w), pad(pad), s(s), b(b), d(d), r(r) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * wide = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w + pad, s, b, d);
+        ggml_set_name(wide, "wide");
+        ggml_tensor * src = ggml_view_4d(ctx, wide, w, s, b, d, wide->nb[1], wide->nb[2], wide->nb[3], 0);
+        ggml_set_name(src, "src_view");
+        ggml_tensor * ids_backing = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, r + 1, b, d);
+        ggml_set_name(ids_backing, "ids_backing");
+        ggml_tensor * ids = ggml_view_3d(ctx, ids_backing, r, b, d, ids_backing->nb[1], ids_backing->nb[2], 0);
+        ggml_set_name(ids, "ids_view");
+        ggml_tensor * out = ggml_get_rows(ctx, src, ids);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = rand() % s;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GET_ROWS on a weight also used by GGML_OP_MUL_MAT (tied embeddings)
 // that the preceding mul_mat may have put in the SYCL reorder layout. The
 // mul_mat runs first, so a backend that changes the weight layout in place
@@ -13715,6 +13764,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256, 8, 2, 1, 1, false, true, 3));
+    // upstream gap: general 4-D gather (padded row/batch strides, row-strided ids)
+    test_cases.emplace_back(new test_get_rows_general(4, 3, 5, 3, 2, 3));
+    test_cases.emplace_back(new test_get_rows_general(2, 1, 3, 2, 2, 2));
     // engine#679: f16 rows read through a column-offset view, the layout of the QSA indexer cache's pooled half
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 128, 300, 64, 1, 1, false, true, 128));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 128, 300, 64, 7, 1, true, true, 128));

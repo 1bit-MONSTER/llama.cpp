@@ -2274,7 +2274,7 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
         // zero-element output: it falls through to zero_output_elision_supported below like every other empty producer,
         // and the scheduler elides it (can_elide_zero_output_node). Declining it here kept it on the CPU for nothing.
         if (!ggml::hrx::get_rows_tensor_supported(facts) && !ggml::hrx::small_rows_get_rows_strided_tensor_supported(op) &&
-            !zero_output_elision_supported(op)) {
+            !ggml::hrx::small_rows_get_rows_general_tensor_supported(op) && !zero_output_elision_supported(op)) {
 #if GGML_HRX_HIP_TENSOR_CLAIM
             // engine#679: no fork form reads a strided source (the QSA indexer cache's f16 row views), so an add-on
             // gather that does is asked by its own predicate (hip/hip-capabilities.h) instead of being refused here
