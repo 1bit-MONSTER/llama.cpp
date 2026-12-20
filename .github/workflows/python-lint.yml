@@ -21,6 +21,8 @@ concurrency:
 
 jobs:
   flake8-lint:
+    # The 1bit fork has no self-hosted fast runner; keep this job for upstream only.
+    if: github.repository == 'ggml-org/llama.cpp'
     runs-on: [self-hosted, fast]
     name: Lint
     steps:
