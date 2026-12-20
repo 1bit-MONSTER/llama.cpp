@@ -1808,6 +1808,30 @@ static bool build_batched_mul_mat_dispatch(const DispatchMatchContext & context,
                                                "ggml.mul_mat.weight_format";
     const int64_t weight_format = common_mul_mat_format_config_value(match.weight_format);
 
+    // The weight the planes bind, after a strided F16 view is copied once into a packed transient: nemotron_h's K^T
+    // weight is a permuted cache view (ne [K, M, n_head_kv] with the rows padded to the cache's head stride), and the
+    // WMMA kernel reads packed weight rows.  The copy is one dispatch, not one per plane (engine#4644).
+    ValueId weight_value  = match.weight->id;
+    size_t  weight_bytes  = match.weight->byte_count;
+    size_t  weight_nb2    = match.weight->nb[2];
+    size_t  weight_nb3    = match.weight->nb[3];
+    if (match.strided_weight) {
+        const size_t packed_bytes = static_cast<size_t>(match.weight->element_count) * sizeof(ggml_fp16_t);
+        const ValueId packed(context.next_plan_value.value + static_cast<int32_t>(dispatch_match.transients.size()) +
+                             static_cast<int32_t>(dispatch_match.completion_counter_requests.size()));
+        dispatch_match.transients.push_back({ packed, "common.mul_mat.batched_weight", packed_bytes, 256 });
+        Dispatch copy;
+        if (!append_f16_cont_dispatch(*match.weight, packed, packed_bytes, copy)) {
+            return false;
+        }
+        dispatch_match.dispatches.push_back(std::move(copy));
+        weight_value = packed;
+        weight_bytes = packed_bytes;
+        // Packed contiguous [K, M, planes]: plane (dim 2) stride = M * K * 2 bytes.
+        weight_nb2 = static_cast<size_t>(match.input_size * match.output_size) * sizeof(ggml_fp16_t);
+        weight_nb3 = weight_nb2 * static_cast<size_t>(match.weight->ne[2]);
+    }
+
     for (int64_t plane = 0; plane < match.plane_count; ++plane) {
         Dispatch dispatch;
         dispatch.kernel = make_kernel_specialization(match.kernel);
@@ -1831,10 +1855,25 @@ static bool build_batched_mul_mat_dispatch(const DispatchMatchContext & context,
         }
         const size_t input_offset  = common_plane_offset(*match.input, plane);
         const size_t output_offset = common_plane_offset(*match.output, plane);
-        // ggml pairs the planes when the weight carries them too (a per-plane matrix), otherwise one matrix is shared.
-        const size_t weight_offset = match.batched_weight ? common_plane_offset(*match.weight, plane) : 0;
+        // ggml pairs the planes when the weight carries them too (a per-plane matrix), otherwise one matrix is shared;
+        // a GQA broadcast weight has fewer planes and ggml repeats them by division: i02 = i12 / (ne12/ne02).
+        size_t weight_offset = 0;
+        if (match.batched_weight) {
+            // weight_nb2/weight_nb3, not the view's nb: a strided weight is bound against the packed transient
+            // (its packed plane stride is M*K*2), so the view's own nb[2] underflowed the binding (test-backend-ops
+            // MUL_MAT m_v=5120/16: "transient value binding range overflows", engine#4644 review).
+            weight_offset = static_cast<size_t>(plane % match.weight->ne[2]) * weight_nb2 +
+                            static_cast<size_t>(plane / match.weight->ne[2]) * weight_nb3;
+        } else if (match.broadcast_weight) {
+            const int64_t input_ne2 = match.input->ne[2];
+            const int64_t r2        = input_ne2 / match.weight->ne[2];
+            const int64_t r3        = match.input->ne[3] / match.weight->ne[3];
+            const int64_t i12       = plane % input_ne2;
+            const int64_t i13       = plane / input_ne2;
+            weight_offset = static_cast<size_t>(i12 / r2) * weight_nb2 + static_cast<size_t>(i13 / r3) * weight_nb3;
+        }
         dispatch.bindings.push_back({ match.input->id, input_offset, match.input->byte_count - input_offset });
-        dispatch.bindings.push_back({ match.weight->id, weight_offset, match.weight->byte_count - weight_offset });
+        dispatch.bindings.push_back({ weight_value, weight_offset, weight_bytes - weight_offset });
         dispatch.bindings.push_back({ match.output->id, output_offset, match.output->byte_count - output_offset });
         if (!decode && match.token_count > kMulMatPrefillMaxTokens) {
             // One chunked set per plane: the activation's and the output's rows in dim 1 are the token dimension, so
@@ -1863,8 +1902,12 @@ static bool build_batched_mul_mat_dispatch(const DispatchMatchContext & context,
 }
 
 static bool match_batched_mul_mat_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    // allow_strided_weight: an F16 weight may arrive as a non-contiguous view (nemotron_h's K^T is a permuted cache
+    // view); the builder copies it once into a packed transient before the planes are bound (engine#4644).
+    // allow_broadcast_weight only here: the decode matchers call the same matcher with allow_batched and a
+    // quantized broadcast weight there took the wrong plane (test-backend-ops MUL_MAT bs=[3,1] nr=[2,1] n=1).
     CommonMulMatMatch match = common_match_mul_mat_any_format(context.graph, context.root_node, kMulMatF32F32WmmaKernel,
-                                                              false, true, true, false, true);
+                                                              false, true, true, false, true, true, true);
     if (!match.matched()) {
         return false;
     }
