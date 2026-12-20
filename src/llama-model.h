@@ -9,6 +9,7 @@
 #include "llama-vocab.h"
 
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -1166,6 +1167,9 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // helper: ds4-format GGUFs store some tensors as x where the model reads -exp(x) (engine#3849)
+    void load_tensors_ds4_neg_exp(const std::set<std::string> & names);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

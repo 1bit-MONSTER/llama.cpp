@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-ds4-compat.h"
 
 #include "llama-ciru-old43.h"
 
@@ -172,6 +173,12 @@ namespace GGUFMeta {
             const enum gguf_type kt = gguf_get_kv_type(ctx, k);
 
             if (kt != GKV::gt) {
+                if constexpr (std::is_same<T, uint32_t>::value) {
+                    uint32_t v = 0;
+                    if (llama_gguf_u64_as_u32(ctx, k, v)) {   // engine#3849: ds4 writes some u32 keys as u64
+                        return v;
+                    }
+                }
                 throw std::runtime_error(format("key %s has wrong type %s but expected type %s",
                     gguf_get_key(ctx, k), gguf_type_name(kt), gguf_type_name(GKV::gt)));
             }
@@ -587,6 +594,7 @@ llama_model_loader::llama_model_loader(
 
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+        ds4_compat = llama_ds4_compat_apply(metadata, arch_name);
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
         contexts.emplace_back(ctx);
@@ -622,7 +630,11 @@ llama_model_loader::llama_model_loader(
             }
             n_elements += ggml_nelements(cur);
             n_bytes    += ggml_nbytes(cur);
-            weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
+            llama_tensor_weight weight(files.back().get(), 0, metadata, cur);   // offset found under the file's own name
+            llama_ds4_compat_rename(ds4_compat, cur, tensor_name);
+            if (!weights_map.emplace(tensor_name, weight).second) {
+                throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", tensor_name.c_str()));
+            }
         }
         prepare_rocmfp4_load();
         auto paths = splits;
@@ -748,7 +760,9 @@ llama_model_loader::llama_model_loader(
             // skipped splits are not in files, so idx != file index
             const uint16_t file_idx = files.size() - 1;
             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
-                const std::string tensor_name = cur->name;
+                std::string tensor_name = cur->name;
+                llama_tensor_weight weight(files.back().get(), file_idx, ctx_gguf.get(), cur);   // offset found under the file's own name
+                llama_ds4_compat_rename(ds4_compat, cur, tensor_name);
                 auto it = weights_map.find(tensor_name);
                 if (it != weights_map.end()) {
                     // only override tensors of the model, not of another extra shard
@@ -762,7 +776,7 @@ llama_model_loader::llama_model_loader(
                 }
                 n_elements += ggml_nelements(cur);
                 n_bytes    += ggml_nbytes(cur);
-                weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), file_idx, ctx_gguf.get(), cur));
+                weights_map.emplace(tensor_name, weight);
             }
         }
 
@@ -809,6 +823,7 @@ llama_model_loader::llama_model_loader(
 
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+        ds4_compat = llama_ds4_compat_apply(metadata, arch_name);
 
         files.emplace_back(new llama_file(file));
         contexts.emplace_back(ctx);
@@ -842,7 +857,11 @@ llama_model_loader::llama_model_loader(
             }
             n_elements += ggml_nelements(cur);
             n_bytes    += ggml_nbytes(cur);
-            weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
+            llama_tensor_weight weight(files.back().get(), 0, metadata, cur);   // offset found under the file's own name
+            llama_ds4_compat_rename(ds4_compat, cur, tensor_name);
+            if (!weights_map.emplace(tensor_name, weight).second) {
+                throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", tensor_name.c_str()));
+            }
         }
         prepare_rocmfp4_load();
     } else {

@@ -36,6 +36,7 @@ set(LLAMA_CORE_SOURCES
     llama-memory-recurrent.cpp
     llama-mmap.cpp
     llama-hrx-admission.cpp
+    llama-ds4-compat.cpp
     llama-model-loader.cpp
     llama-model-saver.cpp
     llama-model.cpp

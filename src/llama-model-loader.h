@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-ds4-compat.h"
 
 #include "ggml-cpp.h"
 
@@ -133,6 +134,9 @@ struct llama_model_loader {
     bool   has_rocmfp4 = false;
     size_t rocmfp4_f16_bytes = 0;                   // what the materialised weights will occupy
     size_t rocmfp4_src_bytes = 0;                   // what they occupy in the file
+
+    // engine#3849: a ds4-format GGUF (antirez ds4 engine) mapped onto the convert_hf_to_gguf names
+    llama_ds4_compat ds4_compat;
 
     // run once the tensor index is built: a converted tensor needs its own buffer (never a mapping), and the
     // load is refused when the F16 table would not fit in the memory actually available

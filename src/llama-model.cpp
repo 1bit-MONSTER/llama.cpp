@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-ds4-compat.h"
 #include "llama-hrx-admission.h"
 
 #include "llama-kv-cache.h"
@@ -2274,9 +2275,62 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    load_tensors_ds4_neg_exp(ml.ds4_compat.neg_exp);
+
     load_tensors_hadamard();
 
     return true;
+}
+
+// ds4-format GGUF (engine#3849): the file holds A_log where the model reads -exp(A_log). The values are read back
+// from wherever load_all_data put them and written as -exp(x). A tensor that points into a read-only file mapping
+// is moved to a buffer of its own first; the tensor struct stays, so the model's pointers to it stay valid.
+void llama_model_base::load_tensors_ds4_neg_exp(const std::set<std::string> & names) {
+    if (names.empty() || no_alloc()) {
+        return;
+    }
+    for (const std::string & name : names) {
+        ggml_tensor * t = const_cast<ggml_tensor *>(get_tensor(name.c_str()));
+        if (t == nullptr) {
+            continue; // not loaded (e.g. a skipped MTP layer)
+        }
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->buffer == nullptr) {
+            throw std::runtime_error(format("ds4 GGUF: %s must be a contiguous F32 tensor with a buffer", name.c_str()));
+        }
+        const size_t n = (size_t) ggml_nelements(t);
+        std::vector<float> v(n);
+        ggml_backend_tensor_get(t, v.data(), 0, n * sizeof(float));
+        llama_ds4_compat_neg_exp(v.data(), n);
+
+        bool mapped = false;
+        for (const auto & m : pimpl->mappings) {
+            const uint8_t * base = (const uint8_t *) m->addr();
+            if (base && (const uint8_t *) t->data >= base && (const uint8_t *) t->data < base + m->size()) {
+                mapped = true;
+                break;
+            }
+        }
+        if (mapped) {
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+            ggml_init_params params = { /*.mem_size =*/ ggml_tensor_overhead(), /*.mem_buffer =*/ NULL, /*.no_alloc =*/ true };
+            ggml_context_ptr ctx { ggml_init(params) };
+            ggml_backend_buffer_ptr buf { ggml_backend_buft_alloc_buffer(buft, ggml_nbytes(t)) };
+            if (!ctx || !buf) {
+                throw std::runtime_error(format("ds4 GGUF: unable to allocate a buffer for %s", name.c_str()));
+            }
+            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            t->buffer = nullptr;
+            t->data   = nullptr;
+            if (ggml_backend_tensor_alloc(buf.get(), t, ggml_backend_buffer_get_base(buf.get())) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error(format("ds4 GGUF: unable to place %s", name.c_str()));
+            }
+            std::vector<ggml_backend_buffer_ptr> buffers;
+            buffers.emplace_back(std::move(buf));
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+        }
+        ggml_backend_tensor_set(t, v.data(), 0, n * sizeof(float));
+    }
+    LLAMA_LOG_INFO("%s: %zu ds4 A_log tensors written as -exp(A_log)\n", __func__, names.size());
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
@@ -4319,6 +4373,10 @@ bool llama_model_is_diffusion(const llama_model * model) {
 
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model) {
     return model->tensors_by_name;
+}
+
+const ggml_tensor * llama_model_get_tensor_by_name(const struct llama_model * model, const char * name) {
+    return model->get_tensor(name);
 }
 
 int32_t llama_model_n_expert(const struct llama_model * model) {
