@@ -491,7 +491,8 @@ inline CommonMulMatMatch common_match_mul_mat_any_format(const Graph &     graph
                                                          bool              allow_batched = false,
                                                          bool              allow_row_padded_activation = false,
                                                          bool              allow_token_chunks = false,
-                                                         bool              allow_strided_weight = false) {
+                                                         bool              allow_strided_weight = false,
+                                                         bool              allow_broadcast_weight = false) {
     CommonMulMatMatch match;
     if (node == nullptr || node->op != GGML_OP_MUL_MAT || node->inputs.size() != 2) {
         return match;
@@ -518,7 +519,11 @@ inline CommonMulMatMatch common_match_mul_mat_any_format(const Graph &     graph
     // ggml broadcasts a weight with fewer planes by division (ggml_can_mul_mat: t1->ne[2] % t0->ne[2] == 0 and
     // t1->ne[3] % t0->ne[3] == 0; the weight plane is i12 / (ne12/ne02), i03 likewise).  nemotron_h's attention
     // (n_head_kv=2 into n_head=32) is exactly this: the weight planes divide the activation planes.
-    const bool broadcast_weight = allow_batched && !paired_weight && weight_plane_count > 1 &&
+    // Only the F16 batched matcher opts in: with the flag on every allow_batched caller (the decode matchers
+    // included) claimed these shapes, and a quantized broadcast weight (q8_0, q4_K, ...) then computed wrong values
+    // (test-backend-ops MUL_MAT bs=[3,1] nr=[2,1] n=1: ERR 1.5, engine#4644 review).
+    const bool broadcast_weight = allow_broadcast_weight && allow_batched && weight->type == GGML_TYPE_F16 &&
+                                  !paired_weight && weight_plane_count > 1 &&
                                   weight->ne[2] > 0 && weight->ne[3] > 0 &&
                                   input->ne[2] % weight->ne[2] == 0 && input->ne[3] % weight->ne[3] == 0;
     const bool    shaped             = allow_batched ?

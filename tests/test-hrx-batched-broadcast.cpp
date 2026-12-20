@@ -177,6 +177,9 @@ int main() {
         { "shared-plane", 256, 128, 20, 4, 1, false },
         // control: exactly paired planes (the existing batched route)
         { "paired-planes", 256, 128, 20, 2, 2, false },
+        // paired planes on a permuted (strided) weight: the packed transient's plane stride must be used for the
+        // plane offset, not the view's nb[2] (test-backend-ops MUL_MAT m_v=5120/16: binding range overflow)
+        { "paired-strided", 128, 256, 20, 2, 2, true },
     };
 
     int      failures = 0;

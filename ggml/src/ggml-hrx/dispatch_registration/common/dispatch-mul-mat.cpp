@@ -1859,7 +1859,11 @@ static bool build_batched_mul_mat_dispatch(const DispatchMatchContext & context,
         // a GQA broadcast weight has fewer planes and ggml repeats them by division: i02 = i12 / (ne12/ne02).
         size_t weight_offset = 0;
         if (match.batched_weight) {
-            weight_offset = common_plane_offset(*match.weight, plane);
+            // weight_nb2/weight_nb3, not the view's nb: a strided weight is bound against the packed transient
+            // (its packed plane stride is M*K*2), so the view's own nb[2] underflowed the binding (test-backend-ops
+            // MUL_MAT m_v=5120/16: "transient value binding range overflows", engine#4644 review).
+            weight_offset = static_cast<size_t>(plane % match.weight->ne[2]) * weight_nb2 +
+                            static_cast<size_t>(plane / match.weight->ne[2]) * weight_nb3;
         } else if (match.broadcast_weight) {
             const int64_t input_ne2 = match.input->ne[2];
             const int64_t r2        = input_ne2 / match.weight->ne[2];
@@ -1900,8 +1904,10 @@ static bool build_batched_mul_mat_dispatch(const DispatchMatchContext & context,
 static bool match_batched_mul_mat_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     // allow_strided_weight: an F16 weight may arrive as a non-contiguous view (nemotron_h's K^T is a permuted cache
     // view); the builder copies it once into a packed transient before the planes are bound (engine#4644).
+    // allow_broadcast_weight only here: the decode matchers call the same matcher with allow_batched and a
+    // quantized broadcast weight there took the wrong plane (test-backend-ops MUL_MAT bs=[3,1] nr=[2,1] n=1).
     CommonMulMatMatch match = common_match_mul_mat_any_format(context.graph, context.root_node, kMulMatF32F32WmmaKernel,
-                                                              false, true, true, false, true, true);
+                                                              false, true, true, false, true, true, true);
     if (!match.matched()) {
         return false;
     }
