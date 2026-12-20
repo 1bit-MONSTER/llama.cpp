@@ -724,7 +724,22 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
     const auto & inp_csa = inp_dsv4->get_csa();
     GGML_ASSERT(inp_csa.kq_mask);
 
-    ggml_tensor * top_k = build_lid_top_k(inp_dsv4, qr, cur, inp_pos, il);
+    const int64_t n_csa = inp_csa.kq_mask->ne[0];
+    GGML_ASSERT(n_csa > 0);
+
+    // our own helpers (src/llama-dsv41-compat.h): skip the indexer/top-k/mask when all compressed
+    // rows fit in indexer_top_k (then top_k selects every row and the mask is the base kq_mask).
+    // The first compressed layer of the first graph build takes the full path once so the non-skip
+    // indexer kernels are compiled eagerly instead of inside a later long request.
+    const int64_t n_lid = inp_dsv4->get_lid().kq_mask ? inp_dsv4->get_lid().kq_mask->ne[0] : 0;
+    const bool eager_indexer_warm = dsv41_indexer_eager_warm_once();
+    const bool skip_indexer = dsv41_indexer_skip_enabled() && !eager_indexer_warm &&
+        !dsv41_indexer_needs_top_k(n_lid, n_csa, hparams.indexer_top_k);
+
+    ggml_tensor * top_k = nullptr;
+    if (!skip_indexer) {
+        top_k = build_lid_top_k(inp_dsv4, qr, cur, inp_pos, il);
+    }
 
     ggml_tensor * k_rot = inp_attn->self_k_rot[il];
     if (k_rot) {
@@ -743,8 +758,6 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
     cb(raw_k, "csa_raw_k", il);
 
     ggml_tensor * csa_k = inp_dsv4->mctx->get_csa()->get_k(ctx0, il);
-    const int64_t n_csa = inp_csa.kq_mask->ne[0];
-    GGML_ASSERT(n_csa > 0);
     GGML_ASSERT(n_csa <= csa_k->ne[2]);
 
     csa_k = ggml_view_4d(ctx0, csa_k,
@@ -756,12 +769,14 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
     cb(k_all, "csa_k_all", il);
 
     ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
-    ggml_tensor * csa_mask = build_top_k_mask(inp_csa.kq_mask, top_k, "csa_top_k_mask", il);
+    ggml_tensor * csa_mask = skip_indexer
+        ? inp_csa.kq_mask
+        : build_top_k_mask(inp_csa.kq_mask, top_k, "csa_top_k_mask", il);
 
     ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, csa_mask, 0);
     cb(kq_mask, "csa_lid_kq_mask", il);
 
-    const int64_t n_kv_max = std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + top_k->ne[0];
+    const int64_t n_kv_max = std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + (skip_indexer ? n_csa : top_k->ne[0]);
     ggml_tensor * out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr, n_kv_max, kq_scale, il);
     if (k_rot) {
         out = llama_mul_mat_hadamard(ctx0, out, k_rot);

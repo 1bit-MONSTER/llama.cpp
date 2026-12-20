@@ -25,7 +25,9 @@
 #include "ggml.h"
 #include "llama-batch.h"
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 
 // upstream ASSERT_EMBD_OR_TOKEN(ubatch): a ubatch carries tokens or embeddings, never both.
 // This tree has no mixed ubatches (llama_ubatch has no per-token type array), so the check is the
@@ -38,6 +40,34 @@
 static inline bool dsv41_ubatch_i_is_embd(const llama_ubatch & ubatch, int i) {
     GGML_UNUSED(i);
     return !ubatch.token;
+}
+
+// DeepSeek-V4 (upstream src/models/deepseek4.cpp) builds the lightning indexer and its top-k mask
+// unconditionally. When all compressed rows fit in indexer_top_k, top_k selects every row and the
+// all-rows top-k mask equals the base kq_mask (DeepSeek-V4.1-Flash/DwarfStar skips the indexer there).
+// Keep the predicate in this fork-owned header so the upstream file only gains the branch.
+static inline bool dsv41_indexer_needs_top_k(int64_t n_lid, int64_t n_csa, uint32_t indexer_top_k) {
+    return n_lid != n_csa || n_lid > (int64_t) indexer_top_k;
+}
+
+// Same-binary A/B toggle for the #3849 short-prompt indexer skip row: GGML_HRX_DSV4_SKIP_INDEXER=0
+// disables the skip (base arm), unset/anything else leaves the skip enabled.
+static inline bool dsv41_indexer_skip_enabled() {
+    static const bool enabled = []() {
+        const char * value = std::getenv("GGML_HRX_DSV4_SKIP_INDEXER");
+        return value == nullptr || !(value[0] == '0' && value[1] == '\0');
+    }();
+    return enabled;
+}
+
+// One-shot eager compile of the non-skip indexer path: the skip removes its dispatches, so on the
+// first compressed layer of the first graph build in the process force the full path once. All 21
+// indexer layers share the same kernel compile configs, so this compiles them when the base build
+// does instead of deferring a first-use JIT compile into a later long request that crosses
+// indexer_top_k (the old #3849 skip-indexer prefill FAIL's +18.52% long-first-request cost).
+static inline bool dsv41_indexer_eager_warm_once() {
+    static std::atomic<bool> warmed{false};
+    return !warmed.exchange(true, std::memory_order_relaxed);
 }
 
 // upstream ggml_prec_set_acc(): minimum accumulator precision the implementation may use.
