@@ -2492,6 +2492,1368 @@ func.def inline @ggml_kquant_iq2xxs_grid_fill(%grid: buffer, %chunk: index) {
     %o1_31 = index.constant 252 : index
     vector.store %w1_31, %gv[%o1_31] : vector<4xi32>, view<512xi32>
   }
+  // engine#3849: magnitude bytes (words 256..767) and sign bytes (words 768..1023) for the slot decode
+  %tv = buffer.view %grid[%zero_offset] : buffer -> view<1024xi32>
+  %tk0 = index.constant 0 : index
+  %tis0 = index.cmp eq, %chunk, %tk0 : index
+  scf.if %tis0 {
+    %ts0_0_0 = scalar.constant 16843009 : i32
+    %ts0_0_1 = scalar.constant 16843009 : i32
+    %ts0_0_2 = scalar.constant 16843263 : i32
+    %ts0_0_3 = scalar.constant -16711423 : i32
+    %ts0w_0 = vector.from_elements %ts0_0_0, %ts0_0_1, %ts0_0_2, %ts0_0_3 : vector<4xi32>
+    %ts0o_0 = index.constant 768 : index
+    vector.store %ts0w_0, %tv[%ts0o_0] : vector<4xi32>, view<1024xi32>
+    %ts0_1_0 = scalar.constant 16908033 : i32
+    %ts0_1_1 = scalar.constant -16711423 : i32
+    %ts0_1_2 = scalar.constant 16908287 : i32
+    %ts0_1_3 = scalar.constant 16843009 : i32
+    %ts0w_1 = vector.from_elements %ts0_1_0, %ts0_1_1, %ts0_1_2, %ts0_1_3 : vector<4xi32>
+    %ts0o_1 = index.constant 772 : index
+    vector.store %ts0w_1, %tv[%ts0o_1] : vector<4xi32>, view<1024xi32>
+    %ts0_2_0 = scalar.constant 33489153 : i32
+    %ts0_2_1 = scalar.constant -16711423 : i32
+    %ts0_2_2 = scalar.constant 33489407 : i32
+    %ts0_2_3 = scalar.constant 16843009 : i32
+    %ts0w_2 = vector.from_elements %ts0_2_0, %ts0_2_1, %ts0_2_2, %ts0_2_3 : vector<4xi32>
+    %ts0o_2 = index.constant 776 : index
+    vector.store %ts0w_2, %tv[%ts0o_2] : vector<4xi32>, view<1024xi32>
+    %ts0_3_0 = scalar.constant 33554177 : i32
+    %ts0_3_1 = scalar.constant 16843009 : i32
+    %ts0_3_2 = scalar.constant 33554431 : i32
+    %ts0_3_3 = scalar.constant -16711423 : i32
+    %ts0w_3 = vector.from_elements %ts0_3_0, %ts0_3_1, %ts0_3_2, %ts0_3_3 : vector<4xi32>
+    %ts0o_3 = index.constant 780 : index
+    vector.store %ts0w_3, %tv[%ts0o_3] : vector<4xi32>, view<1024xi32>
+    %ts0_4_0 = scalar.constant -16711423 : i32
+    %ts0_4_1 = scalar.constant -16711423 : i32
+    %ts0_4_2 = scalar.constant -16711169 : i32
+    %ts0_4_3 = scalar.constant 16843009 : i32
+    %ts0w_4 = vector.from_elements %ts0_4_0, %ts0_4_1, %ts0_4_2, %ts0_4_3 : vector<4xi32>
+    %ts0o_4 = index.constant 784 : index
+    vector.store %ts0w_4, %tv[%ts0o_4] : vector<4xi32>, view<1024xi32>
+    %ts0_5_0 = scalar.constant -16646399 : i32
+    %ts0_5_1 = scalar.constant 16843009 : i32
+    %ts0_5_2 = scalar.constant -16646145 : i32
+    %ts0_5_3 = scalar.constant -16711423 : i32
+    %ts0w_5 = vector.from_elements %ts0_5_0, %ts0_5_1, %ts0_5_2, %ts0_5_3 : vector<4xi32>
+    %ts0o_5 = index.constant 788 : index
+    vector.store %ts0w_5, %tv[%ts0o_5] : vector<4xi32>, view<1024xi32>
+    %ts0_6_0 = scalar.constant -65279 : i32
+    %ts0_6_1 = scalar.constant 16843009 : i32
+    %ts0_6_2 = scalar.constant -65025 : i32
+    %ts0_6_3 = scalar.constant -16711423 : i32
+    %ts0w_6 = vector.from_elements %ts0_6_0, %ts0_6_1, %ts0_6_2, %ts0_6_3 : vector<4xi32>
+    %ts0o_6 = index.constant 792 : index
+    vector.store %ts0w_6, %tv[%ts0o_6] : vector<4xi32>, view<1024xi32>
+    %ts0_7_0 = scalar.constant -255 : i32
+    %ts0_7_1 = scalar.constant -16711423 : i32
+    %ts0_7_2 = scalar.constant -1 : i32
+    %ts0_7_3 = scalar.constant 16843009 : i32
+    %ts0w_7 = vector.from_elements %ts0_7_0, %ts0_7_1, %ts0_7_2, %ts0_7_3 : vector<4xi32>
+    %ts0o_7 = index.constant 796 : index
+    vector.store %ts0w_7, %tv[%ts0o_7] : vector<4xi32>, view<1024xi32>
+    %ts0_8_0 = scalar.constant 16843009 : i32
+    %ts0_8_1 = scalar.constant -16711169 : i32
+    %ts0_8_2 = scalar.constant 16843263 : i32
+    %ts0_8_3 = scalar.constant 16843263 : i32
+    %ts0w_8 = vector.from_elements %ts0_8_0, %ts0_8_1, %ts0_8_2, %ts0_8_3 : vector<4xi32>
+    %ts0o_8 = index.constant 800 : index
+    vector.store %ts0w_8, %tv[%ts0o_8] : vector<4xi32>, view<1024xi32>
+    %ts0_9_0 = scalar.constant 16908033 : i32
+    %ts0_9_1 = scalar.constant 16843263 : i32
+    %ts0_9_2 = scalar.constant 16908287 : i32
+    %ts0_9_3 = scalar.constant -16711169 : i32
+    %ts0w_9 = vector.from_elements %ts0_9_0, %ts0_9_1, %ts0_9_2, %ts0_9_3 : vector<4xi32>
+    %ts0o_9 = index.constant 804 : index
+    vector.store %ts0w_9, %tv[%ts0o_9] : vector<4xi32>, view<1024xi32>
+    %ts0_10_0 = scalar.constant 33489153 : i32
+    %ts0_10_1 = scalar.constant 16843263 : i32
+    %ts0_10_2 = scalar.constant 33489407 : i32
+    %ts0_10_3 = scalar.constant -16711169 : i32
+    %ts0w_10 = vector.from_elements %ts0_10_0, %ts0_10_1, %ts0_10_2, %ts0_10_3 : vector<4xi32>
+    %ts0o_10 = index.constant 808 : index
+    vector.store %ts0w_10, %tv[%ts0o_10] : vector<4xi32>, view<1024xi32>
+    %ts0_11_0 = scalar.constant 33554177 : i32
+    %ts0_11_1 = scalar.constant -16711169 : i32
+    %ts0_11_2 = scalar.constant 33554431 : i32
+    %ts0_11_3 = scalar.constant 16843263 : i32
+    %ts0w_11 = vector.from_elements %ts0_11_0, %ts0_11_1, %ts0_11_2, %ts0_11_3 : vector<4xi32>
+    %ts0o_11 = index.constant 812 : index
+    vector.store %ts0w_11, %tv[%ts0o_11] : vector<4xi32>, view<1024xi32>
+    %ts0_12_0 = scalar.constant -16711423 : i32
+    %ts0_12_1 = scalar.constant 16843263 : i32
+    %ts0_12_2 = scalar.constant -16711169 : i32
+    %ts0_12_3 = scalar.constant -16711169 : i32
+    %ts0w_12 = vector.from_elements %ts0_12_0, %ts0_12_1, %ts0_12_2, %ts0_12_3 : vector<4xi32>
+    %ts0o_12 = index.constant 816 : index
+    vector.store %ts0w_12, %tv[%ts0o_12] : vector<4xi32>, view<1024xi32>
+    %ts0_13_0 = scalar.constant -16646399 : i32
+    %ts0_13_1 = scalar.constant -16711169 : i32
+    %ts0_13_2 = scalar.constant -16646145 : i32
+    %ts0_13_3 = scalar.constant 16843263 : i32
+    %ts0w_13 = vector.from_elements %ts0_13_0, %ts0_13_1, %ts0_13_2, %ts0_13_3 : vector<4xi32>
+    %ts0o_13 = index.constant 820 : index
+    vector.store %ts0w_13, %tv[%ts0o_13] : vector<4xi32>, view<1024xi32>
+    %ts0_14_0 = scalar.constant -65279 : i32
+    %ts0_14_1 = scalar.constant -16711169 : i32
+    %ts0_14_2 = scalar.constant -65025 : i32
+    %ts0_14_3 = scalar.constant 16843263 : i32
+    %ts0w_14 = vector.from_elements %ts0_14_0, %ts0_14_1, %ts0_14_2, %ts0_14_3 : vector<4xi32>
+    %ts0o_14 = index.constant 824 : index
+    vector.store %ts0w_14, %tv[%ts0o_14] : vector<4xi32>, view<1024xi32>
+    %ts0_15_0 = scalar.constant -255 : i32
+    %ts0_15_1 = scalar.constant 16843263 : i32
+    %ts0_15_2 = scalar.constant -1 : i32
+    %ts0_15_3 = scalar.constant -16711169 : i32
+    %ts0w_15 = vector.from_elements %ts0_15_0, %ts0_15_1, %ts0_15_2, %ts0_15_3 : vector<4xi32>
+    %ts0o_15 = index.constant 828 : index
+    vector.store %ts0w_15, %tv[%ts0o_15] : vector<4xi32>, view<1024xi32>
+    %ts0_16_0 = scalar.constant 16843009 : i32
+    %ts0_16_1 = scalar.constant -16646399 : i32
+    %ts0_16_2 = scalar.constant 16843263 : i32
+    %ts0_16_3 = scalar.constant 16908033 : i32
+    %ts0w_16 = vector.from_elements %ts0_16_0, %ts0_16_1, %ts0_16_2, %ts0_16_3 : vector<4xi32>
+    %ts0o_16 = index.constant 832 : index
+    vector.store %ts0w_16, %tv[%ts0o_16] : vector<4xi32>, view<1024xi32>
+    %ts0_17_0 = scalar.constant 16908033 : i32
+    %ts0_17_1 = scalar.constant 16908033 : i32
+    %ts0_17_2 = scalar.constant 16908287 : i32
+    %ts0_17_3 = scalar.constant -16646399 : i32
+    %ts0w_17 = vector.from_elements %ts0_17_0, %ts0_17_1, %ts0_17_2, %ts0_17_3 : vector<4xi32>
+    %ts0o_17 = index.constant 836 : index
+    vector.store %ts0w_17, %tv[%ts0o_17] : vector<4xi32>, view<1024xi32>
+    %ts0_18_0 = scalar.constant 33489153 : i32
+    %ts0_18_1 = scalar.constant 16908033 : i32
+    %ts0_18_2 = scalar.constant 33489407 : i32
+    %ts0_18_3 = scalar.constant -16646399 : i32
+    %ts0w_18 = vector.from_elements %ts0_18_0, %ts0_18_1, %ts0_18_2, %ts0_18_3 : vector<4xi32>
+    %ts0o_18 = index.constant 840 : index
+    vector.store %ts0w_18, %tv[%ts0o_18] : vector<4xi32>, view<1024xi32>
+    %ts0_19_0 = scalar.constant 33554177 : i32
+    %ts0_19_1 = scalar.constant -16646399 : i32
+    %ts0_19_2 = scalar.constant 33554431 : i32
+    %ts0_19_3 = scalar.constant 16908033 : i32
+    %ts0w_19 = vector.from_elements %ts0_19_0, %ts0_19_1, %ts0_19_2, %ts0_19_3 : vector<4xi32>
+    %ts0o_19 = index.constant 844 : index
+    vector.store %ts0w_19, %tv[%ts0o_19] : vector<4xi32>, view<1024xi32>
+    %ts0_20_0 = scalar.constant -16711423 : i32
+    %ts0_20_1 = scalar.constant 16908033 : i32
+    %ts0_20_2 = scalar.constant -16711169 : i32
+    %ts0_20_3 = scalar.constant -16646399 : i32
+    %ts0w_20 = vector.from_elements %ts0_20_0, %ts0_20_1, %ts0_20_2, %ts0_20_3 : vector<4xi32>
+    %ts0o_20 = index.constant 848 : index
+    vector.store %ts0w_20, %tv[%ts0o_20] : vector<4xi32>, view<1024xi32>
+    %ts0_21_0 = scalar.constant -16646399 : i32
+    %ts0_21_1 = scalar.constant -16646399 : i32
+    %ts0_21_2 = scalar.constant -16646145 : i32
+    %ts0_21_3 = scalar.constant 16908033 : i32
+    %ts0w_21 = vector.from_elements %ts0_21_0, %ts0_21_1, %ts0_21_2, %ts0_21_3 : vector<4xi32>
+    %ts0o_21 = index.constant 852 : index
+    vector.store %ts0w_21, %tv[%ts0o_21] : vector<4xi32>, view<1024xi32>
+    %ts0_22_0 = scalar.constant -65279 : i32
+    %ts0_22_1 = scalar.constant -16646399 : i32
+    %ts0_22_2 = scalar.constant -65025 : i32
+    %ts0_22_3 = scalar.constant 16908033 : i32
+    %ts0w_22 = vector.from_elements %ts0_22_0, %ts0_22_1, %ts0_22_2, %ts0_22_3 : vector<4xi32>
+    %ts0o_22 = index.constant 856 : index
+    vector.store %ts0w_22, %tv[%ts0o_22] : vector<4xi32>, view<1024xi32>
+    %ts0_23_0 = scalar.constant -255 : i32
+    %ts0_23_1 = scalar.constant 16908033 : i32
+    %ts0_23_2 = scalar.constant -1 : i32
+    %ts0_23_3 = scalar.constant -16646399 : i32
+    %ts0w_23 = vector.from_elements %ts0_23_0, %ts0_23_1, %ts0_23_2, %ts0_23_3 : vector<4xi32>
+    %ts0o_23 = index.constant 860 : index
+    vector.store %ts0w_23, %tv[%ts0o_23] : vector<4xi32>, view<1024xi32>
+    %ts0_24_0 = scalar.constant 16843009 : i32
+    %ts0_24_1 = scalar.constant 16908287 : i32
+    %ts0_24_2 = scalar.constant 16843263 : i32
+    %ts0_24_3 = scalar.constant -16646145 : i32
+    %ts0w_24 = vector.from_elements %ts0_24_0, %ts0_24_1, %ts0_24_2, %ts0_24_3 : vector<4xi32>
+    %ts0o_24 = index.constant 864 : index
+    vector.store %ts0w_24, %tv[%ts0o_24] : vector<4xi32>, view<1024xi32>
+    %ts0_25_0 = scalar.constant 16908033 : i32
+    %ts0_25_1 = scalar.constant -16646145 : i32
+    %ts0_25_2 = scalar.constant 16908287 : i32
+    %ts0_25_3 = scalar.constant 16908287 : i32
+    %ts0w_25 = vector.from_elements %ts0_25_0, %ts0_25_1, %ts0_25_2, %ts0_25_3 : vector<4xi32>
+    %ts0o_25 = index.constant 868 : index
+    vector.store %ts0w_25, %tv[%ts0o_25] : vector<4xi32>, view<1024xi32>
+    %ts0_26_0 = scalar.constant 33489153 : i32
+    %ts0_26_1 = scalar.constant -16646145 : i32
+    %ts0_26_2 = scalar.constant 33489407 : i32
+    %ts0_26_3 = scalar.constant 16908287 : i32
+    %ts0w_26 = vector.from_elements %ts0_26_0, %ts0_26_1, %ts0_26_2, %ts0_26_3 : vector<4xi32>
+    %ts0o_26 = index.constant 872 : index
+    vector.store %ts0w_26, %tv[%ts0o_26] : vector<4xi32>, view<1024xi32>
+    %ts0_27_0 = scalar.constant 33554177 : i32
+    %ts0_27_1 = scalar.constant 16908287 : i32
+    %ts0_27_2 = scalar.constant 33554431 : i32
+    %ts0_27_3 = scalar.constant -16646145 : i32
+    %ts0w_27 = vector.from_elements %ts0_27_0, %ts0_27_1, %ts0_27_2, %ts0_27_3 : vector<4xi32>
+    %ts0o_27 = index.constant 876 : index
+    vector.store %ts0w_27, %tv[%ts0o_27] : vector<4xi32>, view<1024xi32>
+    %ts0_28_0 = scalar.constant -16711423 : i32
+    %ts0_28_1 = scalar.constant -16646145 : i32
+    %ts0_28_2 = scalar.constant -16711169 : i32
+    %ts0_28_3 = scalar.constant 16908287 : i32
+    %ts0w_28 = vector.from_elements %ts0_28_0, %ts0_28_1, %ts0_28_2, %ts0_28_3 : vector<4xi32>
+    %ts0o_28 = index.constant 880 : index
+    vector.store %ts0w_28, %tv[%ts0o_28] : vector<4xi32>, view<1024xi32>
+    %ts0_29_0 = scalar.constant -16646399 : i32
+    %ts0_29_1 = scalar.constant 16908287 : i32
+    %ts0_29_2 = scalar.constant -16646145 : i32
+    %ts0_29_3 = scalar.constant -16646145 : i32
+    %ts0w_29 = vector.from_elements %ts0_29_0, %ts0_29_1, %ts0_29_2, %ts0_29_3 : vector<4xi32>
+    %ts0o_29 = index.constant 884 : index
+    vector.store %ts0w_29, %tv[%ts0o_29] : vector<4xi32>, view<1024xi32>
+    %ts0_30_0 = scalar.constant -65279 : i32
+    %ts0_30_1 = scalar.constant 16908287 : i32
+    %ts0_30_2 = scalar.constant -65025 : i32
+    %ts0_30_3 = scalar.constant -16646145 : i32
+    %ts0w_30 = vector.from_elements %ts0_30_0, %ts0_30_1, %ts0_30_2, %ts0_30_3 : vector<4xi32>
+    %ts0o_30 = index.constant 888 : index
+    vector.store %ts0w_30, %tv[%ts0o_30] : vector<4xi32>, view<1024xi32>
+    %ts0_31_0 = scalar.constant -255 : i32
+    %ts0_31_1 = scalar.constant -16646145 : i32
+    %ts0_31_2 = scalar.constant -1 : i32
+    %ts0_31_3 = scalar.constant 16908287 : i32
+    %ts0w_31 = vector.from_elements %ts0_31_0, %ts0_31_1, %ts0_31_2, %ts0_31_3 : vector<4xi32>
+    %ts0o_31 = index.constant 892 : index
+    vector.store %ts0w_31, %tv[%ts0o_31] : vector<4xi32>, view<1024xi32>
+  }
+  %tk1 = index.constant 1 : index
+  %tis1 = index.cmp eq, %chunk, %tk1 : index
+  scf.if %tis1 {
+    %ts1_0_0 = scalar.constant 16843009 : i32
+    %ts1_0_1 = scalar.constant -65279 : i32
+    %ts1_0_2 = scalar.constant 16843263 : i32
+    %ts1_0_3 = scalar.constant 33489153 : i32
+    %ts1w_0 = vector.from_elements %ts1_0_0, %ts1_0_1, %ts1_0_2, %ts1_0_3 : vector<4xi32>
+    %ts1o_0 = index.constant 896 : index
+    vector.store %ts1w_0, %tv[%ts1o_0] : vector<4xi32>, view<1024xi32>
+    %ts1_1_0 = scalar.constant 16908033 : i32
+    %ts1_1_1 = scalar.constant 33489153 : i32
+    %ts1_1_2 = scalar.constant 16908287 : i32
+    %ts1_1_3 = scalar.constant -65279 : i32
+    %ts1w_1 = vector.from_elements %ts1_1_0, %ts1_1_1, %ts1_1_2, %ts1_1_3 : vector<4xi32>
+    %ts1o_1 = index.constant 900 : index
+    vector.store %ts1w_1, %tv[%ts1o_1] : vector<4xi32>, view<1024xi32>
+    %ts1_2_0 = scalar.constant 33489153 : i32
+    %ts1_2_1 = scalar.constant 33489153 : i32
+    %ts1_2_2 = scalar.constant 33489407 : i32
+    %ts1_2_3 = scalar.constant -65279 : i32
+    %ts1w_2 = vector.from_elements %ts1_2_0, %ts1_2_1, %ts1_2_2, %ts1_2_3 : vector<4xi32>
+    %ts1o_2 = index.constant 904 : index
+    vector.store %ts1w_2, %tv[%ts1o_2] : vector<4xi32>, view<1024xi32>
+    %ts1_3_0 = scalar.constant 33554177 : i32
+    %ts1_3_1 = scalar.constant -65279 : i32
+    %ts1_3_2 = scalar.constant 33554431 : i32
+    %ts1_3_3 = scalar.constant 33489153 : i32
+    %ts1w_3 = vector.from_elements %ts1_3_0, %ts1_3_1, %ts1_3_2, %ts1_3_3 : vector<4xi32>
+    %ts1o_3 = index.constant 908 : index
+    vector.store %ts1w_3, %tv[%ts1o_3] : vector<4xi32>, view<1024xi32>
+    %ts1_4_0 = scalar.constant -16711423 : i32
+    %ts1_4_1 = scalar.constant 33489153 : i32
+    %ts1_4_2 = scalar.constant -16711169 : i32
+    %ts1_4_3 = scalar.constant -65279 : i32
+    %ts1w_4 = vector.from_elements %ts1_4_0, %ts1_4_1, %ts1_4_2, %ts1_4_3 : vector<4xi32>
+    %ts1o_4 = index.constant 912 : index
+    vector.store %ts1w_4, %tv[%ts1o_4] : vector<4xi32>, view<1024xi32>
+    %ts1_5_0 = scalar.constant -16646399 : i32
+    %ts1_5_1 = scalar.constant -65279 : i32
+    %ts1_5_2 = scalar.constant -16646145 : i32
+    %ts1_5_3 = scalar.constant 33489153 : i32
+    %ts1w_5 = vector.from_elements %ts1_5_0, %ts1_5_1, %ts1_5_2, %ts1_5_3 : vector<4xi32>
+    %ts1o_5 = index.constant 916 : index
+    vector.store %ts1w_5, %tv[%ts1o_5] : vector<4xi32>, view<1024xi32>
+    %ts1_6_0 = scalar.constant -65279 : i32
+    %ts1_6_1 = scalar.constant -65279 : i32
+    %ts1_6_2 = scalar.constant -65025 : i32
+    %ts1_6_3 = scalar.constant 33489153 : i32
+    %ts1w_6 = vector.from_elements %ts1_6_0, %ts1_6_1, %ts1_6_2, %ts1_6_3 : vector<4xi32>
+    %ts1o_6 = index.constant 920 : index
+    vector.store %ts1w_6, %tv[%ts1o_6] : vector<4xi32>, view<1024xi32>
+    %ts1_7_0 = scalar.constant -255 : i32
+    %ts1_7_1 = scalar.constant 33489153 : i32
+    %ts1_7_2 = scalar.constant -1 : i32
+    %ts1_7_3 = scalar.constant -65279 : i32
+    %ts1w_7 = vector.from_elements %ts1_7_0, %ts1_7_1, %ts1_7_2, %ts1_7_3 : vector<4xi32>
+    %ts1o_7 = index.constant 924 : index
+    vector.store %ts1w_7, %tv[%ts1o_7] : vector<4xi32>, view<1024xi32>
+    %ts1_8_0 = scalar.constant 16843009 : i32
+    %ts1_8_1 = scalar.constant 33489407 : i32
+    %ts1_8_2 = scalar.constant 16843263 : i32
+    %ts1_8_3 = scalar.constant -65025 : i32
+    %ts1w_8 = vector.from_elements %ts1_8_0, %ts1_8_1, %ts1_8_2, %ts1_8_3 : vector<4xi32>
+    %ts1o_8 = index.constant 928 : index
+    vector.store %ts1w_8, %tv[%ts1o_8] : vector<4xi32>, view<1024xi32>
+    %ts1_9_0 = scalar.constant 16908033 : i32
+    %ts1_9_1 = scalar.constant -65025 : i32
+    %ts1_9_2 = scalar.constant 16908287 : i32
+    %ts1_9_3 = scalar.constant 33489407 : i32
+    %ts1w_9 = vector.from_elements %ts1_9_0, %ts1_9_1, %ts1_9_2, %ts1_9_3 : vector<4xi32>
+    %ts1o_9 = index.constant 932 : index
+    vector.store %ts1w_9, %tv[%ts1o_9] : vector<4xi32>, view<1024xi32>
+    %ts1_10_0 = scalar.constant 33489153 : i32
+    %ts1_10_1 = scalar.constant -65025 : i32
+    %ts1_10_2 = scalar.constant 33489407 : i32
+    %ts1_10_3 = scalar.constant 33489407 : i32
+    %ts1w_10 = vector.from_elements %ts1_10_0, %ts1_10_1, %ts1_10_2, %ts1_10_3 : vector<4xi32>
+    %ts1o_10 = index.constant 936 : index
+    vector.store %ts1w_10, %tv[%ts1o_10] : vector<4xi32>, view<1024xi32>
+    %ts1_11_0 = scalar.constant 33554177 : i32
+    %ts1_11_1 = scalar.constant 33489407 : i32
+    %ts1_11_2 = scalar.constant 33554431 : i32
+    %ts1_11_3 = scalar.constant -65025 : i32
+    %ts1w_11 = vector.from_elements %ts1_11_0, %ts1_11_1, %ts1_11_2, %ts1_11_3 : vector<4xi32>
+    %ts1o_11 = index.constant 940 : index
+    vector.store %ts1w_11, %tv[%ts1o_11] : vector<4xi32>, view<1024xi32>
+    %ts1_12_0 = scalar.constant -16711423 : i32
+    %ts1_12_1 = scalar.constant -65025 : i32
+    %ts1_12_2 = scalar.constant -16711169 : i32
+    %ts1_12_3 = scalar.constant 33489407 : i32
+    %ts1w_12 = vector.from_elements %ts1_12_0, %ts1_12_1, %ts1_12_2, %ts1_12_3 : vector<4xi32>
+    %ts1o_12 = index.constant 944 : index
+    vector.store %ts1w_12, %tv[%ts1o_12] : vector<4xi32>, view<1024xi32>
+    %ts1_13_0 = scalar.constant -16646399 : i32
+    %ts1_13_1 = scalar.constant 33489407 : i32
+    %ts1_13_2 = scalar.constant -16646145 : i32
+    %ts1_13_3 = scalar.constant -65025 : i32
+    %ts1w_13 = vector.from_elements %ts1_13_0, %ts1_13_1, %ts1_13_2, %ts1_13_3 : vector<4xi32>
+    %ts1o_13 = index.constant 948 : index
+    vector.store %ts1w_13, %tv[%ts1o_13] : vector<4xi32>, view<1024xi32>
+    %ts1_14_0 = scalar.constant -65279 : i32
+    %ts1_14_1 = scalar.constant 33489407 : i32
+    %ts1_14_2 = scalar.constant -65025 : i32
+    %ts1_14_3 = scalar.constant -65025 : i32
+    %ts1w_14 = vector.from_elements %ts1_14_0, %ts1_14_1, %ts1_14_2, %ts1_14_3 : vector<4xi32>
+    %ts1o_14 = index.constant 952 : index
+    vector.store %ts1w_14, %tv[%ts1o_14] : vector<4xi32>, view<1024xi32>
+    %ts1_15_0 = scalar.constant -255 : i32
+    %ts1_15_1 = scalar.constant -65025 : i32
+    %ts1_15_2 = scalar.constant -1 : i32
+    %ts1_15_3 = scalar.constant 33489407 : i32
+    %ts1w_15 = vector.from_elements %ts1_15_0, %ts1_15_1, %ts1_15_2, %ts1_15_3 : vector<4xi32>
+    %ts1o_15 = index.constant 956 : index
+    vector.store %ts1w_15, %tv[%ts1o_15] : vector<4xi32>, view<1024xi32>
+    %ts1_16_0 = scalar.constant 16843009 : i32
+    %ts1_16_1 = scalar.constant 33554177 : i32
+    %ts1_16_2 = scalar.constant 16843263 : i32
+    %ts1_16_3 = scalar.constant -255 : i32
+    %ts1w_16 = vector.from_elements %ts1_16_0, %ts1_16_1, %ts1_16_2, %ts1_16_3 : vector<4xi32>
+    %ts1o_16 = index.constant 960 : index
+    vector.store %ts1w_16, %tv[%ts1o_16] : vector<4xi32>, view<1024xi32>
+    %ts1_17_0 = scalar.constant 16908033 : i32
+    %ts1_17_1 = scalar.constant -255 : i32
+    %ts1_17_2 = scalar.constant 16908287 : i32
+    %ts1_17_3 = scalar.constant 33554177 : i32
+    %ts1w_17 = vector.from_elements %ts1_17_0, %ts1_17_1, %ts1_17_2, %ts1_17_3 : vector<4xi32>
+    %ts1o_17 = index.constant 964 : index
+    vector.store %ts1w_17, %tv[%ts1o_17] : vector<4xi32>, view<1024xi32>
+    %ts1_18_0 = scalar.constant 33489153 : i32
+    %ts1_18_1 = scalar.constant -255 : i32
+    %ts1_18_2 = scalar.constant 33489407 : i32
+    %ts1_18_3 = scalar.constant 33554177 : i32
+    %ts1w_18 = vector.from_elements %ts1_18_0, %ts1_18_1, %ts1_18_2, %ts1_18_3 : vector<4xi32>
+    %ts1o_18 = index.constant 968 : index
+    vector.store %ts1w_18, %tv[%ts1o_18] : vector<4xi32>, view<1024xi32>
+    %ts1_19_0 = scalar.constant 33554177 : i32
+    %ts1_19_1 = scalar.constant 33554177 : i32
+    %ts1_19_2 = scalar.constant 33554431 : i32
+    %ts1_19_3 = scalar.constant -255 : i32
+    %ts1w_19 = vector.from_elements %ts1_19_0, %ts1_19_1, %ts1_19_2, %ts1_19_3 : vector<4xi32>
+    %ts1o_19 = index.constant 972 : index
+    vector.store %ts1w_19, %tv[%ts1o_19] : vector<4xi32>, view<1024xi32>
+    %ts1_20_0 = scalar.constant -16711423 : i32
+    %ts1_20_1 = scalar.constant -255 : i32
+    %ts1_20_2 = scalar.constant -16711169 : i32
+    %ts1_20_3 = scalar.constant 33554177 : i32
+    %ts1w_20 = vector.from_elements %ts1_20_0, %ts1_20_1, %ts1_20_2, %ts1_20_3 : vector<4xi32>
+    %ts1o_20 = index.constant 976 : index
+    vector.store %ts1w_20, %tv[%ts1o_20] : vector<4xi32>, view<1024xi32>
+    %ts1_21_0 = scalar.constant -16646399 : i32
+    %ts1_21_1 = scalar.constant 33554177 : i32
+    %ts1_21_2 = scalar.constant -16646145 : i32
+    %ts1_21_3 = scalar.constant -255 : i32
+    %ts1w_21 = vector.from_elements %ts1_21_0, %ts1_21_1, %ts1_21_2, %ts1_21_3 : vector<4xi32>
+    %ts1o_21 = index.constant 980 : index
+    vector.store %ts1w_21, %tv[%ts1o_21] : vector<4xi32>, view<1024xi32>
+    %ts1_22_0 = scalar.constant -65279 : i32
+    %ts1_22_1 = scalar.constant 33554177 : i32
+    %ts1_22_2 = scalar.constant -65025 : i32
+    %ts1_22_3 = scalar.constant -255 : i32
+    %ts1w_22 = vector.from_elements %ts1_22_0, %ts1_22_1, %ts1_22_2, %ts1_22_3 : vector<4xi32>
+    %ts1o_22 = index.constant 984 : index
+    vector.store %ts1w_22, %tv[%ts1o_22] : vector<4xi32>, view<1024xi32>
+    %ts1_23_0 = scalar.constant -255 : i32
+    %ts1_23_1 = scalar.constant -255 : i32
+    %ts1_23_2 = scalar.constant -1 : i32
+    %ts1_23_3 = scalar.constant 33554177 : i32
+    %ts1w_23 = vector.from_elements %ts1_23_0, %ts1_23_1, %ts1_23_2, %ts1_23_3 : vector<4xi32>
+    %ts1o_23 = index.constant 988 : index
+    vector.store %ts1w_23, %tv[%ts1o_23] : vector<4xi32>, view<1024xi32>
+    %ts1_24_0 = scalar.constant 16843009 : i32
+    %ts1_24_1 = scalar.constant -1 : i32
+    %ts1_24_2 = scalar.constant 16843263 : i32
+    %ts1_24_3 = scalar.constant 33554431 : i32
+    %ts1w_24 = vector.from_elements %ts1_24_0, %ts1_24_1, %ts1_24_2, %ts1_24_3 : vector<4xi32>
+    %ts1o_24 = index.constant 992 : index
+    vector.store %ts1w_24, %tv[%ts1o_24] : vector<4xi32>, view<1024xi32>
+    %ts1_25_0 = scalar.constant 16908033 : i32
+    %ts1_25_1 = scalar.constant 33554431 : i32
+    %ts1_25_2 = scalar.constant 16908287 : i32
+    %ts1_25_3 = scalar.constant -1 : i32
+    %ts1w_25 = vector.from_elements %ts1_25_0, %ts1_25_1, %ts1_25_2, %ts1_25_3 : vector<4xi32>
+    %ts1o_25 = index.constant 996 : index
+    vector.store %ts1w_25, %tv[%ts1o_25] : vector<4xi32>, view<1024xi32>
+    %ts1_26_0 = scalar.constant 33489153 : i32
+    %ts1_26_1 = scalar.constant 33554431 : i32
+    %ts1_26_2 = scalar.constant 33489407 : i32
+    %ts1_26_3 = scalar.constant -1 : i32
+    %ts1w_26 = vector.from_elements %ts1_26_0, %ts1_26_1, %ts1_26_2, %ts1_26_3 : vector<4xi32>
+    %ts1o_26 = index.constant 1000 : index
+    vector.store %ts1w_26, %tv[%ts1o_26] : vector<4xi32>, view<1024xi32>
+    %ts1_27_0 = scalar.constant 33554177 : i32
+    %ts1_27_1 = scalar.constant -1 : i32
+    %ts1_27_2 = scalar.constant 33554431 : i32
+    %ts1_27_3 = scalar.constant 33554431 : i32
+    %ts1w_27 = vector.from_elements %ts1_27_0, %ts1_27_1, %ts1_27_2, %ts1_27_3 : vector<4xi32>
+    %ts1o_27 = index.constant 1004 : index
+    vector.store %ts1w_27, %tv[%ts1o_27] : vector<4xi32>, view<1024xi32>
+    %ts1_28_0 = scalar.constant -16711423 : i32
+    %ts1_28_1 = scalar.constant 33554431 : i32
+    %ts1_28_2 = scalar.constant -16711169 : i32
+    %ts1_28_3 = scalar.constant -1 : i32
+    %ts1w_28 = vector.from_elements %ts1_28_0, %ts1_28_1, %ts1_28_2, %ts1_28_3 : vector<4xi32>
+    %ts1o_28 = index.constant 1008 : index
+    vector.store %ts1w_28, %tv[%ts1o_28] : vector<4xi32>, view<1024xi32>
+    %ts1_29_0 = scalar.constant -16646399 : i32
+    %ts1_29_1 = scalar.constant -1 : i32
+    %ts1_29_2 = scalar.constant -16646145 : i32
+    %ts1_29_3 = scalar.constant 33554431 : i32
+    %ts1w_29 = vector.from_elements %ts1_29_0, %ts1_29_1, %ts1_29_2, %ts1_29_3 : vector<4xi32>
+    %ts1o_29 = index.constant 1012 : index
+    vector.store %ts1w_29, %tv[%ts1o_29] : vector<4xi32>, view<1024xi32>
+    %ts1_30_0 = scalar.constant -65279 : i32
+    %ts1_30_1 = scalar.constant -1 : i32
+    %ts1_30_2 = scalar.constant -65025 : i32
+    %ts1_30_3 = scalar.constant 33554431 : i32
+    %ts1w_30 = vector.from_elements %ts1_30_0, %ts1_30_1, %ts1_30_2, %ts1_30_3 : vector<4xi32>
+    %ts1o_30 = index.constant 1016 : index
+    vector.store %ts1w_30, %tv[%ts1o_30] : vector<4xi32>, view<1024xi32>
+    %ts1_31_0 = scalar.constant -255 : i32
+    %ts1_31_1 = scalar.constant 33554431 : i32
+    %ts1_31_2 = scalar.constant -1 : i32
+    %ts1_31_3 = scalar.constant -1 : i32
+    %ts1w_31 = vector.from_elements %ts1_31_0, %ts1_31_1, %ts1_31_2, %ts1_31_3 : vector<4xi32>
+    %ts1o_31 = index.constant 1020 : index
+    vector.store %ts1w_31, %tv[%ts1o_31] : vector<4xi32>, view<1024xi32>
+  }
+  %tk2 = index.constant 2 : index
+  %tis2 = index.cmp eq, %chunk, %tk2 : index
+  scf.if %tis2 {
+    %tm2_0_0 = scalar.constant 134744072 : i32
+    %tm2_0_1 = scalar.constant 134744072 : i32
+    %tm2_0_2 = scalar.constant 134744107 : i32
+    %tm2_0_3 = scalar.constant 134744072 : i32
+    %tm2w_0 = vector.from_elements %tm2_0_0, %tm2_0_1, %tm2_0_2, %tm2_0_3 : vector<4xi32>
+    %tm2o_0 = index.constant 256 : index
+    vector.store %tm2w_0, %tv[%tm2o_0] : vector<4xi32>, view<1024xi32>
+    %tm2_1_0 = scalar.constant 134748441 : i32
+    %tm2_1_1 = scalar.constant 134744072 : i32
+    %tm2_1_2 = scalar.constant 134753032 : i32
+    %tm2_1_3 = scalar.constant 134744072 : i32
+    %tm2w_1 = vector.from_elements %tm2_1_0, %tm2_1_1, %tm2_1_2, %tm2_1_3 : vector<4xi32>
+    %tm2o_1 = index.constant 260 : index
+    vector.store %tm2w_1, %tv[%tm2o_1] : vector<4xi32>, view<1024xi32>
+    %tm2_2_0 = scalar.constant 134753067 : i32
+    %tm2_2_1 = scalar.constant 134744072 : i32
+    %tm2_2_2 = scalar.constant 135858201 : i32
+    %tm2_2_3 = scalar.constant 134744072 : i32
+    %tm2w_2 = vector.from_elements %tm2_2_0, %tm2_2_1, %tm2_2_2, %tm2_2_3 : vector<4xi32>
+    %tm2o_2 = index.constant 264 : index
+    vector.store %tm2w_2, %tv[%tm2o_2] : vector<4xi32>, view<1024xi32>
+    %tm2_3_0 = scalar.constant 135862536 : i32
+    %tm2_3_1 = scalar.constant 134744072 : i32
+    %tm2_3_2 = scalar.constant 137037832 : i32
+    %tm2_3_3 = scalar.constant 134744072 : i32
+    %tm2w_3 = vector.from_elements %tm2_3_0, %tm2_3_1, %tm2_3_2, %tm2_3_3 : vector<4xi32>
+    %tm2o_3 = index.constant 268 : index
+    vector.store %tm2w_3, %tv[%tm2o_3] : vector<4xi32>, view<1024xi32>
+    %tm2_4_0 = scalar.constant 137037867 : i32
+    %tm2_4_1 = scalar.constant 134744072 : i32
+    %tm2_4_2 = scalar.constant 137046792 : i32
+    %tm2_4_3 = scalar.constant 134744072 : i32
+    %tm2w_4 = vector.from_elements %tm2_4_0, %tm2_4_1, %tm2_4_2, %tm2_4_3 : vector<4xi32>
+    %tm2o_4 = index.constant 272 : index
+    vector.store %tm2w_4, %tv[%tm2o_4] : vector<4xi32>, view<1024xi32>
+    %tm2_5_0 = scalar.constant 137046827 : i32
+    %tm2_5_1 = scalar.constant 134744072 : i32
+    %tm2_5_2 = scalar.constant 419956761 : i32
+    %tm2_5_3 = scalar.constant 134744072 : i32
+    %tm2w_5 = vector.from_elements %tm2_5_0, %tm2_5_1, %tm2_5_2, %tm2_5_3 : vector<4xi32>
+    %tm2o_5 = index.constant 276 : index
+    vector.store %tm2w_5, %tv[%tm2o_5] : vector<4xi32>, view<1024xi32>
+    %tm2_6_0 = scalar.constant 419961096 : i32
+    %tm2_6_1 = scalar.constant 134744072 : i32
+    %tm2_6_2 = scalar.constant 421070856 : i32
+    %tm2_6_3 = scalar.constant 134744072 : i32
+    %tm2w_6 = vector.from_elements %tm2_6_0, %tm2_6_1, %tm2_6_2, %tm2_6_3 : vector<4xi32>
+    %tm2o_6 = index.constant 280 : index
+    vector.store %tm2w_6, %tv[%tm2o_6] : vector<4xi32>, view<1024xi32>
+    %tm2_7_0 = scalar.constant 421079816 : i32
+    %tm2_7_1 = scalar.constant 134744072 : i32
+    %tm2_7_2 = scalar.constant 422250521 : i32
+    %tm2_7_3 = scalar.constant 134744072 : i32
+    %tm2w_7 = vector.from_elements %tm2_7_0, %tm2_7_1, %tm2_7_2, %tm2_7_3 : vector<4xi32>
+    %tm2o_7 = index.constant 284 : index
+    vector.store %tm2w_7, %tv[%tm2o_7] : vector<4xi32>, view<1024xi32>
+    %tm2_8_0 = scalar.constant 422254856 : i32
+    %tm2_8_1 = scalar.constant 134744072 : i32
+    %tm2_8_2 = scalar.constant 721946632 : i32
+    %tm2_8_3 = scalar.constant 134744072 : i32
+    %tm2w_8 = vector.from_elements %tm2_8_0, %tm2_8_1, %tm2_8_2, %tm2_8_3 : vector<4xi32>
+    %tm2o_8 = index.constant 288 : index
+    vector.store %tm2w_8, %tv[%tm2o_8] : vector<4xi32>, view<1024xi32>
+    %tm2_9_0 = scalar.constant 721946667 : i32
+    %tm2_9_1 = scalar.constant 134744072 : i32
+    %tm2_9_2 = scalar.constant 721955627 : i32
+    %tm2_9_3 = scalar.constant 134744072 : i32
+    %tm2w_9 = vector.from_elements %tm2_9_0, %tm2_9_1, %tm2_9_2, %tm2_9_3 : vector<4xi32>
+    %tm2o_9 = index.constant 292 : index
+    vector.store %tm2w_9, %tv[%tm2o_9] : vector<4xi32>, view<1024xi32>
+    %tm2_10_0 = scalar.constant 724240427 : i32
+    %tm2_10_1 = scalar.constant 134744072 : i32
+    %tm2_10_2 = scalar.constant 134744089 : i32
+    %tm2_10_3 = scalar.constant 134744089 : i32
+    %tm2w_10 = vector.from_elements %tm2_10_0, %tm2_10_1, %tm2_10_2, %tm2_10_3 : vector<4xi32>
+    %tm2o_10 = index.constant 296 : index
+    vector.store %tm2w_10, %tv[%tm2o_10] : vector<4xi32>, view<1024xi32>
+    %tm2_11_0 = scalar.constant 134748424 : i32
+    %tm2_11_1 = scalar.constant 134744089 : i32
+    %tm2_11_2 = scalar.constant 135858184 : i32
+    %tm2_11_3 = scalar.constant 134744089 : i32
+    %tm2w_11 = vector.from_elements %tm2_11_0, %tm2_11_1, %tm2_11_2, %tm2_11_3 : vector<4xi32>
+    %tm2o_11 = index.constant 300 : index
+    vector.store %tm2w_11, %tv[%tm2o_11] : vector<4xi32>, view<1024xi32>
+    %tm2_12_0 = scalar.constant 135862553 : i32
+    %tm2_12_1 = scalar.constant 134744089 : i32
+    %tm2_12_2 = scalar.constant 419956744 : i32
+    %tm2_12_3 = scalar.constant 134744089 : i32
+    %tm2w_12 = vector.from_elements %tm2_12_0, %tm2_12_1, %tm2_12_2, %tm2_12_3 : vector<4xi32>
+    %tm2o_12 = index.constant 304 : index
+    vector.store %tm2w_12, %tv[%tm2o_12] : vector<4xi32>, view<1024xi32>
+    %tm2_13_0 = scalar.constant 721950984 : i32
+    %tm2_13_1 = scalar.constant 134744089 : i32
+    %tm2_13_2 = scalar.constant 723069704 : i32
+    %tm2_13_3 = scalar.constant 134744089 : i32
+    %tm2w_13 = vector.from_elements %tm2_13_0, %tm2_13_1, %tm2_13_2, %tm2_13_3 : vector<4xi32>
+    %tm2o_13 = index.constant 308 : index
+    vector.store %tm2w_13, %tv[%tm2o_13] : vector<4xi32>, view<1024xi32>
+    %tm2_14_0 = scalar.constant 134744072 : i32
+    %tm2_14_1 = scalar.constant 134744107 : i32
+    %tm2_14_2 = scalar.constant 134744107 : i32
+    %tm2_14_3 = scalar.constant 134744107 : i32
+    %tm2w_14 = vector.from_elements %tm2_14_0, %tm2_14_1, %tm2_14_2, %tm2_14_3 : vector<4xi32>
+    %tm2o_14 = index.constant 312 : index
+    vector.store %tm2w_14, %tv[%tm2o_14] : vector<4xi32>, view<1024xi32>
+    %tm2_15_0 = scalar.constant 137037867 : i32
+    %tm2_15_1 = scalar.constant 134744107 : i32
+    %tm2_15_2 = scalar.constant 721946667 : i32
+    %tm2_15_3 = scalar.constant 134744107 : i32
+    %tm2w_15 = vector.from_elements %tm2_15_0, %tm2_15_1, %tm2_15_2, %tm2_15_3 : vector<4xi32>
+    %tm2o_15 = index.constant 316 : index
+    vector.store %tm2w_15, %tv[%tm2o_15] : vector<4xi32>, view<1024xi32>
+    %tm2_16_0 = scalar.constant 134744089 : i32
+    %tm2_16_1 = scalar.constant 134748424 : i32
+    %tm2_16_2 = scalar.constant 134748424 : i32
+    %tm2_16_3 = scalar.constant 134748424 : i32
+    %tm2w_16 = vector.from_elements %tm2_16_0, %tm2_16_1, %tm2_16_2, %tm2_16_3 : vector<4xi32>
+    %tm2o_16 = index.constant 320 : index
+    vector.store %tm2w_16, %tv[%tm2o_16] : vector<4xi32>, view<1024xi32>
+    %tm2_17_0 = scalar.constant 135858184 : i32
+    %tm2_17_1 = scalar.constant 134748424 : i32
+    %tm2_17_2 = scalar.constant 137037849 : i32
+    %tm2_17_3 = scalar.constant 134748424 : i32
+    %tm2w_17 = vector.from_elements %tm2_17_0, %tm2_17_1, %tm2_17_2, %tm2_17_3 : vector<4xi32>
+    %tm2o_17 = index.constant 324 : index
+    vector.store %tm2w_17, %tv[%tm2o_17] : vector<4xi32>, view<1024xi32>
+    %tm2_18_0 = scalar.constant 137042184 : i32
+    %tm2_18_1 = scalar.constant 134748424 : i32
+    %tm2_18_2 = scalar.constant 419956744 : i32
+    %tm2_18_3 = scalar.constant 134748424 : i32
+    %tm2w_18 = vector.from_elements %tm2_18_0, %tm2_18_1, %tm2_18_2, %tm2_18_3 : vector<4xi32>
+    %tm2o_18 = index.constant 328 : index
+    vector.store %tm2w_18, %tv[%tm2o_18] : vector<4xi32>, view<1024xi32>
+    %tm2_19_0 = scalar.constant 419956779 : i32
+    %tm2_19_1 = scalar.constant 134748424 : i32
+    %tm2_19_2 = scalar.constant 419965704 : i32
+    %tm2_19_3 = scalar.constant 134748424 : i32
+    %tm2w_19 = vector.from_elements %tm2_19_0, %tm2_19_1, %tm2_19_2, %tm2_19_3 : vector<4xi32>
+    %tm2o_19 = index.constant 332 : index
+    vector.store %tm2w_19, %tv[%tm2o_19] : vector<4xi32>, view<1024xi32>
+    %tm2_20_0 = scalar.constant 422250504 : i32
+    %tm2_20_1 = scalar.constant 134748424 : i32
+    %tm2_20_2 = scalar.constant 721946649 : i32
+    %tm2_20_3 = scalar.constant 134748424 : i32
+    %tm2w_20 = vector.from_elements %tm2_20_0, %tm2_20_1, %tm2_20_2, %tm2_20_3 : vector<4xi32>
+    %tm2o_20 = index.constant 336 : index
+    vector.store %tm2w_20, %tv[%tm2o_20] : vector<4xi32>, view<1024xi32>
+    %tm2_21_0 = scalar.constant 721950984 : i32
+    %tm2_21_1 = scalar.constant 134748424 : i32
+    %tm2_21_2 = scalar.constant 723060744 : i32
+    %tm2_21_3 = scalar.constant 134748424 : i32
+    %tm2w_21 = vector.from_elements %tm2_21_0, %tm2_21_1, %tm2_21_2, %tm2_21_3 : vector<4xi32>
+    %tm2o_21 = index.constant 340 : index
+    vector.store %tm2w_21, %tv[%tm2o_21] : vector<4xi32>, view<1024xi32>
+    %tm2_22_0 = scalar.constant 724244744 : i32
+    %tm2_22_1 = scalar.constant 134748424 : i32
+    %tm2_22_2 = scalar.constant 134744072 : i32
+    %tm2_22_3 = scalar.constant 134748441 : i32
+    %tm2w_22 = vector.from_elements %tm2_22_0, %tm2_22_1, %tm2_22_2, %tm2_22_3 : vector<4xi32>
+    %tm2o_22 = index.constant 344 : index
+    vector.store %tm2w_22, %tv[%tm2o_22] : vector<4xi32>, view<1024xi32>
+    %tm2_23_0 = scalar.constant 134744107 : i32
+    %tm2_23_1 = scalar.constant 134748441 : i32
+    %tm2_23_2 = scalar.constant 134753032 : i32
+    %tm2_23_3 = scalar.constant 134748441 : i32
+    %tm2w_23 = vector.from_elements %tm2_23_0, %tm2_23_1, %tm2_23_2, %tm2_23_3 : vector<4xi32>
+    %tm2o_23 = index.constant 348 : index
+    vector.store %tm2w_23, %tv[%tm2o_23] : vector<4xi32>, view<1024xi32>
+    %tm2_24_0 = scalar.constant 137037832 : i32
+    %tm2_24_1 = scalar.constant 134748441 : i32
+    %tm2_24_2 = scalar.constant 419961131 : i32
+    %tm2_24_3 = scalar.constant 134748441 : i32
+    %tm2w_24 = vector.from_elements %tm2_24_0, %tm2_24_1, %tm2_24_2, %tm2_24_3 : vector<4xi32>
+    %tm2o_24 = index.constant 352 : index
+    vector.store %tm2w_24, %tv[%tm2o_24] : vector<4xi32>, view<1024xi32>
+    %tm2_25_0 = scalar.constant 422259481 : i32
+    %tm2_25_1 = scalar.constant 134748441 : i32
+    %tm2_25_2 = scalar.constant 721946632 : i32
+    %tm2_25_3 = scalar.constant 134748441 : i32
+    %tm2w_25 = vector.from_elements %tm2_25_0, %tm2_25_1, %tm2_25_2, %tm2_25_3 : vector<4xi32>
+    %tm2o_25 = index.constant 356 : index
+    vector.store %tm2w_25, %tv[%tm2o_25] : vector<4xi32>, view<1024xi32>
+    %tm2_26_0 = scalar.constant 723060761 : i32
+    %tm2_26_1 = scalar.constant 134748441 : i32
+    %tm2_26_2 = scalar.constant 134753049 : i32
+    %tm2_26_3 = scalar.constant 134748459 : i32
+    %tm2w_26 = vector.from_elements %tm2_26_0, %tm2_26_1, %tm2_26_2, %tm2_26_3 : vector<4xi32>
+    %tm2o_26 = index.constant 360 : index
+    vector.store %tm2w_26, %tv[%tm2o_26] : vector<4xi32>, view<1024xi32>
+    %tm2_27_0 = scalar.constant 135858184 : i32
+    %tm2_27_1 = scalar.constant 134748459 : i32
+    %tm2_27_2 = scalar.constant 419956744 : i32
+    %tm2_27_3 = scalar.constant 134748459 : i32
+    %tm2w_27 = vector.from_elements %tm2_27_0, %tm2_27_1, %tm2_27_2, %tm2_27_3 : vector<4xi32>
+    %tm2o_27 = index.constant 364 : index
+    vector.store %tm2w_27, %tv[%tm2o_27] : vector<4xi32>, view<1024xi32>
+    %tm2_28_0 = scalar.constant 721950984 : i32
+    %tm2_28_1 = scalar.constant 134748459 : i32
+    %tm2_28_2 = scalar.constant 724244744 : i32
+    %tm2_28_3 = scalar.constant 134748459 : i32
+    %tm2w_28 = vector.from_elements %tm2_28_0, %tm2_28_1, %tm2_28_2, %tm2_28_3 : vector<4xi32>
+    %tm2o_28 = index.constant 368 : index
+    vector.store %tm2w_28, %tv[%tm2o_28] : vector<4xi32>, view<1024xi32>
+    %tm2_29_0 = scalar.constant 134744072 : i32
+    %tm2_29_1 = scalar.constant 134753032 : i32
+    %tm2_29_2 = scalar.constant 134748441 : i32
+    %tm2_29_3 = scalar.constant 134753032 : i32
+    %tm2w_29 = vector.from_elements %tm2_29_0, %tm2_29_1, %tm2_29_2, %tm2_29_3 : vector<4xi32>
+    %tm2o_29 = index.constant 372 : index
+    vector.store %tm2w_29, %tv[%tm2o_29] : vector<4xi32>, view<1024xi32>
+    %tm2_30_0 = scalar.constant 134753032 : i32
+    %tm2_30_1 = scalar.constant 134753032 : i32
+    %tm2_30_2 = scalar.constant 135862536 : i32
+    %tm2_30_3 = scalar.constant 134753032 : i32
+    %tm2w_30 = vector.from_elements %tm2_30_0, %tm2_30_1, %tm2_30_2, %tm2_30_3 : vector<4xi32>
+    %tm2o_30 = index.constant 376 : index
+    vector.store %tm2w_30, %tv[%tm2o_30] : vector<4xi32>, view<1024xi32>
+    %tm2_31_0 = scalar.constant 137046792 : i32
+    %tm2_31_1 = scalar.constant 134753032 : i32
+    %tm2_31_2 = scalar.constant 419956761 : i32
+    %tm2_31_3 = scalar.constant 134753032 : i32
+    %tm2w_31 = vector.from_elements %tm2_31_0, %tm2_31_1, %tm2_31_2, %tm2_31_3 : vector<4xi32>
+    %tm2o_31 = index.constant 380 : index
+    vector.store %tm2w_31, %tv[%tm2o_31] : vector<4xi32>, view<1024xi32>
+    %tm2_32_0 = scalar.constant 419961096 : i32
+    %tm2_32_1 = scalar.constant 134753032 : i32
+    %tm2_32_2 = scalar.constant 421070856 : i32
+    %tm2_32_3 = scalar.constant 134753032 : i32
+    %tm2w_32 = vector.from_elements %tm2_32_0, %tm2_32_1, %tm2_32_2, %tm2_32_3 : vector<4xi32>
+    %tm2o_32 = index.constant 384 : index
+    vector.store %tm2w_32, %tv[%tm2o_32] : vector<4xi32>, view<1024xi32>
+    %tm2_33_0 = scalar.constant 421070891 : i32
+    %tm2_33_1 = scalar.constant 134753032 : i32
+    %tm2_33_2 = scalar.constant 721955592 : i32
+    %tm2_33_3 = scalar.constant 134753032 : i32
+    %tm2w_33 = vector.from_elements %tm2_33_0, %tm2_33_1, %tm2_33_2, %tm2_33_3 : vector<4xi32>
+    %tm2o_33 = index.constant 388 : index
+    vector.store %tm2w_33, %tv[%tm2o_33] : vector<4xi32>, view<1024xi32>
+    %tm2_34_0 = scalar.constant 134748424 : i32
+    %tm2_34_1 = scalar.constant 134753049 : i32
+    %tm2_34_2 = scalar.constant 419956744 : i32
+    %tm2_34_3 = scalar.constant 134753049 : i32
+    %tm2w_34 = vector.from_elements %tm2_34_0, %tm2_34_1, %tm2_34_2, %tm2_34_3 : vector<4xi32>
+    %tm2o_34 = index.constant 392 : index
+    vector.store %tm2w_34, %tv[%tm2o_34] : vector<4xi32>, view<1024xi32>
+    %tm2_35_0 = scalar.constant 134744107 : i32
+    %tm2_35_1 = scalar.constant 134753067 : i32
+    %tm2_35_2 = scalar.constant 135862536 : i32
+    %tm2_35_3 = scalar.constant 134753067 : i32
+    %tm2w_35 = vector.from_elements %tm2_35_0, %tm2_35_1, %tm2_35_2, %tm2_35_3 : vector<4xi32>
+    %tm2o_35 = index.constant 396 : index
+    vector.store %tm2w_35, %tv[%tm2o_35] : vector<4xi32>, view<1024xi32>
+    %tm2_36_0 = scalar.constant 134744089 : i32
+    %tm2_36_1 = scalar.constant 135858184 : i32
+    %tm2_36_2 = scalar.constant 134748424 : i32
+    %tm2_36_3 = scalar.constant 135858184 : i32
+    %tm2w_36 = vector.from_elements %tm2_36_0, %tm2_36_1, %tm2_36_2, %tm2_36_3 : vector<4xi32>
+    %tm2o_36 = index.constant 400 : index
+    vector.store %tm2w_36, %tv[%tm2o_36] : vector<4xi32>, view<1024xi32>
+    %tm2_37_0 = scalar.constant 135858184 : i32
+    %tm2_37_1 = scalar.constant 135858184 : i32
+    %tm2_37_2 = scalar.constant 137037849 : i32
+    %tm2_37_3 = scalar.constant 135858184 : i32
+    %tm2w_37 = vector.from_elements %tm2_37_0, %tm2_37_1, %tm2_37_2, %tm2_37_3 : vector<4xi32>
+    %tm2o_37 = index.constant 404 : index
+    vector.store %tm2w_37, %tv[%tm2o_37] : vector<4xi32>, view<1024xi32>
+    %tm2_38_0 = scalar.constant 419956744 : i32
+    %tm2_38_1 = scalar.constant 135858184 : i32
+    %tm2_38_2 = scalar.constant 422250504 : i32
+    %tm2_38_3 = scalar.constant 135858184 : i32
+    %tm2w_38 = vector.from_elements %tm2_38_0, %tm2_38_1, %tm2_38_2, %tm2_38_3 : vector<4xi32>
+    %tm2o_38 = index.constant 408 : index
+    vector.store %tm2w_38, %tv[%tm2o_38] : vector<4xi32>, view<1024xi32>
+    %tm2_39_0 = scalar.constant 721950984 : i32
+    %tm2_39_1 = scalar.constant 135858184 : i32
+    %tm2_39_2 = scalar.constant 723060744 : i32
+    %tm2_39_3 = scalar.constant 135858184 : i32
+    %tm2w_39 = vector.from_elements %tm2_39_0, %tm2_39_1, %tm2_39_2, %tm2_39_3 : vector<4xi32>
+    %tm2o_39 = index.constant 412 : index
+    vector.store %tm2w_39, %tv[%tm2o_39] : vector<4xi32>, view<1024xi32>
+    %tm2_40_0 = scalar.constant 723065113 : i32
+    %tm2_40_1 = scalar.constant 135858184 : i32
+    %tm2_40_2 = scalar.constant 134744072 : i32
+    %tm2_40_3 = scalar.constant 135858201 : i32
+    %tm2w_40 = vector.from_elements %tm2_40_0, %tm2_40_1, %tm2_40_2, %tm2_40_3 : vector<4xi32>
+    %tm2o_40 = index.constant 416 : index
+    vector.store %tm2w_40, %tv[%tm2o_40] : vector<4xi32>, view<1024xi32>
+    %tm2_41_0 = scalar.constant 134753032 : i32
+    %tm2_41_1 = scalar.constant 135858201 : i32
+    %tm2_41_2 = scalar.constant 137037832 : i32
+    %tm2_41_3 = scalar.constant 135858201 : i32
+    %tm2w_41 = vector.from_elements %tm2_41_0, %tm2_41_1, %tm2_41_2, %tm2_41_3 : vector<4xi32>
+    %tm2o_41 = index.constant 420 : index
+    vector.store %tm2w_41, %tv[%tm2o_41] : vector<4xi32>, view<1024xi32>
+    %tm2_42_0 = scalar.constant 421070856 : i32
+    %tm2_42_1 = scalar.constant 135858201 : i32
+    %tm2_42_2 = scalar.constant 421079851 : i32
+    %tm2_42_3 = scalar.constant 135858201 : i32
+    %tm2w_42 = vector.from_elements %tm2_42_0, %tm2_42_1, %tm2_42_2, %tm2_42_3 : vector<4xi32>
+    %tm2o_42 = index.constant 424 : index
+    vector.store %tm2w_42, %tv[%tm2o_42] : vector<4xi32>, view<1024xi32>
+    %tm2_43_0 = scalar.constant 721946632 : i32
+    %tm2_43_1 = scalar.constant 135858201 : i32
+    %tm2_43_2 = scalar.constant 137042184 : i32
+    %tm2_43_3 = scalar.constant 135858219 : i32
+    %tm2w_43 = vector.from_elements %tm2_43_0, %tm2_43_1, %tm2_43_2, %tm2_43_3 : vector<4xi32>
+    %tm2o_43 = index.constant 428 : index
+    vector.store %tm2w_43, %tv[%tm2o_43] : vector<4xi32>, view<1024xi32>
+    %tm2_44_0 = scalar.constant 419961113 : i32
+    %tm2_44_1 = scalar.constant 135858219 : i32
+    %tm2_44_2 = scalar.constant 134744072 : i32
+    %tm2_44_3 = scalar.constant 135862536 : i32
+    %tm2w_44 = vector.from_elements %tm2_44_0, %tm2_44_1, %tm2_44_2, %tm2_44_3 : vector<4xi32>
+    %tm2o_44 = index.constant 432 : index
+    vector.store %tm2w_44, %tv[%tm2o_44] : vector<4xi32>, view<1024xi32>
+    %tm2_45_0 = scalar.constant 134753032 : i32
+    %tm2_45_1 = scalar.constant 135862536 : i32
+    %tm2_45_2 = scalar.constant 137037832 : i32
+    %tm2_45_3 = scalar.constant 135862536 : i32
+    %tm2w_45 = vector.from_elements %tm2_45_0, %tm2_45_1, %tm2_45_2, %tm2_45_3 : vector<4xi32>
+    %tm2o_45 = index.constant 436 : index
+    vector.store %tm2w_45, %tv[%tm2o_45] : vector<4xi32>, view<1024xi32>
+    %tm2_46_0 = scalar.constant 137042201 : i32
+    %tm2_46_1 = scalar.constant 135862536 : i32
+    %tm2_46_2 = scalar.constant 419965721 : i32
+    %tm2_46_3 = scalar.constant 135862536 : i32
+    %tm2w_46 = vector.from_elements %tm2_46_0, %tm2_46_1, %tm2_46_2, %tm2_46_3 : vector<4xi32>
+    %tm2o_46 = index.constant 440 : index
+    vector.store %tm2w_46, %tv[%tm2o_46] : vector<4xi32>, view<1024xi32>
+    %tm2_47_0 = scalar.constant 721946632 : i32
+    %tm2_47_1 = scalar.constant 135862536 : i32
+    %tm2_47_2 = scalar.constant 135867144 : i32
+    %tm2_47_3 = scalar.constant 135862553 : i32
+    %tm2w_47 = vector.from_elements %tm2_47_0, %tm2_47_1, %tm2_47_2, %tm2_47_3 : vector<4xi32>
+    %tm2o_47 = index.constant 444 : index
+    vector.store %tm2w_47, %tv[%tm2o_47] : vector<4xi32>, view<1024xi32>
+    %tm2_48_0 = scalar.constant 422250539 : i32
+    %tm2_48_1 = scalar.constant 135862553 : i32
+    %tm2_48_2 = scalar.constant 134744072 : i32
+    %tm2_48_3 = scalar.constant 135862571 : i32
+    %tm2w_48 = vector.from_elements %tm2_48_0, %tm2_48_1, %tm2_48_2, %tm2_48_3 : vector<4xi32>
+    %tm2o_48 = index.constant 448 : index
+    vector.store %tm2w_48, %tv[%tm2o_48] : vector<4xi32>, view<1024xi32>
+    %tm2_49_0 = scalar.constant 135862571 : i32
+    %tm2_49_1 = scalar.constant 135862571 : i32
+    %tm2_49_2 = scalar.constant 134744089 : i32
+    %tm2_49_3 = scalar.constant 135867144 : i32
+    %tm2w_49 = vector.from_elements %tm2_49_0, %tm2_49_1, %tm2_49_2, %tm2_49_3 : vector<4xi32>
+    %tm2o_49 = index.constant 452 : index
+    vector.store %tm2w_49, %tv[%tm2o_49] : vector<4xi32>, view<1024xi32>
+    %tm2_50_0 = scalar.constant 134748424 : i32
+    %tm2_50_1 = scalar.constant 135867144 : i32
+    %tm2_50_2 = scalar.constant 135858184 : i32
+    %tm2_50_3 = scalar.constant 135867144 : i32
+    %tm2w_50 = vector.from_elements %tm2_50_0, %tm2_50_1, %tm2_50_2, %tm2_50_3 : vector<4xi32>
+    %tm2o_50 = index.constant 456 : index
+    vector.store %tm2w_50, %tv[%tm2o_50] : vector<4xi32>, view<1024xi32>
+    %tm2_51_0 = scalar.constant 419956744 : i32
+    %tm2_51_1 = scalar.constant 135867144 : i32
+    %tm2_51_2 = scalar.constant 721946649 : i32
+    %tm2_51_3 = scalar.constant 135867144 : i32
+    %tm2w_51 = vector.from_elements %tm2_51_0, %tm2_51_1, %tm2_51_2, %tm2_51_3 : vector<4xi32>
+    %tm2o_51 = index.constant 460 : index
+    vector.store %tm2w_51, %tv[%tm2o_51] : vector<4xi32>, view<1024xi32>
+    %tm2_52_0 = scalar.constant 134744072 : i32
+    %tm2_52_1 = scalar.constant 135867161 : i32
+    %tm2_52_2 = scalar.constant 134748441 : i32
+    %tm2_52_3 = scalar.constant 135867161 : i32
+    %tm2w_52 = vector.from_elements %tm2_52_0, %tm2_52_1, %tm2_52_2, %tm2_52_3 : vector<4xi32>
+    %tm2o_52 = index.constant 464 : index
+    vector.store %tm2w_52, %tv[%tm2o_52] : vector<4xi32>, view<1024xi32>
+    %tm2_53_0 = scalar.constant 724240392 : i32
+    %tm2_53_1 = scalar.constant 135867161 : i32
+    %tm2_53_2 = scalar.constant 421070873 : i32
+    %tm2_53_3 = scalar.constant 135867179 : i32
+    %tm2w_53 = vector.from_elements %tm2_53_0, %tm2_53_1, %tm2_53_2, %tm2_53_3 : vector<4xi32>
+    %tm2o_53 = index.constant 468 : index
+    vector.store %tm2w_53, %tv[%tm2o_53] : vector<4xi32>, view<1024xi32>
+    %tm2_54_0 = scalar.constant 134744072 : i32
+    %tm2_54_1 = scalar.constant 137037832 : i32
+    %tm2_54_2 = scalar.constant 134744107 : i32
+    %tm2_54_3 = scalar.constant 137037832 : i32
+    %tm2w_54 = vector.from_elements %tm2_54_0, %tm2_54_1, %tm2_54_2, %tm2_54_3 : vector<4xi32>
+    %tm2o_54 = index.constant 472 : index
+    vector.store %tm2w_54, %tv[%tm2o_54] : vector<4xi32>, view<1024xi32>
+    %tm2_55_0 = scalar.constant 134753067 : i32
+    %tm2_55_1 = scalar.constant 137037832 : i32
+    %tm2_55_2 = scalar.constant 419961096 : i32
+    %tm2_55_3 = scalar.constant 137037832 : i32
+    %tm2w_55 = vector.from_elements %tm2_55_0, %tm2_55_1, %tm2_55_2, %tm2_55_3 : vector<4xi32>
+    %tm2o_55 = index.constant 476 : index
+    vector.store %tm2w_55, %tv[%tm2o_55] : vector<4xi32>, view<1024xi32>
+    %tm2_56_0 = scalar.constant 422250521 : i32
+    %tm2_56_1 = scalar.constant 137037832 : i32
+    %tm2_56_2 = scalar.constant 721946632 : i32
+    %tm2_56_3 = scalar.constant 137037832 : i32
+    %tm2w_56 = vector.from_elements %tm2_56_0, %tm2_56_1, %tm2_56_2, %tm2_56_3 : vector<4xi32>
+    %tm2o_56 = index.constant 480 : index
+    vector.store %tm2w_56, %tv[%tm2o_56] : vector<4xi32>, view<1024xi32>
+    %tm2_57_0 = scalar.constant 721946667 : i32
+    %tm2_57_1 = scalar.constant 137037832 : i32
+    %tm2_57_2 = scalar.constant 137046809 : i32
+    %tm2_57_3 = scalar.constant 137037849 : i32
+    %tm2w_57 = vector.from_elements %tm2_57_0, %tm2_57_1, %tm2_57_2, %tm2_57_3 : vector<4xi32>
+    %tm2o_57 = index.constant 484 : index
+    vector.store %tm2w_57, %tv[%tm2o_57] : vector<4xi32>, view<1024xi32>
+    %tm2_58_0 = scalar.constant 419965704 : i32
+    %tm2_58_1 = scalar.constant 137037849 : i32
+    %tm2_58_2 = scalar.constant 134744072 : i32
+    %tm2_58_3 = scalar.constant 137037867 : i32
+    %tm2w_58 = vector.from_elements %tm2_58_0, %tm2_58_1, %tm2_58_2, %tm2_58_3 : vector<4xi32>
+    %tm2o_58 = index.constant 488 : index
+    vector.store %tm2w_58, %tv[%tm2o_58] : vector<4xi32>, view<1024xi32>
+    %tm2_59_0 = scalar.constant 134744107 : i32
+    %tm2_59_1 = scalar.constant 137037867 : i32
+    %tm2_59_2 = scalar.constant 134744089 : i32
+    %tm2_59_3 = scalar.constant 137042184 : i32
+    %tm2w_59 = vector.from_elements %tm2_59_0, %tm2_59_1, %tm2_59_2, %tm2_59_3 : vector<4xi32>
+    %tm2o_59 = index.constant 492 : index
+    vector.store %tm2w_59, %tv[%tm2o_59] : vector<4xi32>, view<1024xi32>
+    %tm2_60_0 = scalar.constant 134748424 : i32
+    %tm2_60_1 = scalar.constant 137042184 : i32
+    %tm2_60_2 = scalar.constant 135858184 : i32
+    %tm2_60_3 = scalar.constant 137042184 : i32
+    %tm2w_60 = vector.from_elements %tm2_60_0, %tm2_60_1, %tm2_60_2, %tm2_60_3 : vector<4xi32>
+    %tm2o_60 = index.constant 496 : index
+    vector.store %tm2w_60, %tv[%tm2o_60] : vector<4xi32>, view<1024xi32>
+    %tm2_61_0 = scalar.constant 419956744 : i32
+    %tm2_61_1 = scalar.constant 137042184 : i32
+    %tm2_61_2 = scalar.constant 421075243 : i32
+    %tm2_61_3 = scalar.constant 137042184 : i32
+    %tm2w_61 = vector.from_elements %tm2_61_0, %tm2_61_1, %tm2_61_2, %tm2_61_3 : vector<4xi32>
+    %tm2o_61 = index.constant 500 : index
+    vector.store %tm2w_61, %tv[%tm2o_61] : vector<4xi32>, view<1024xi32>
+    %tm2_62_0 = scalar.constant 134744072 : i32
+    %tm2_62_1 = scalar.constant 137042201 : i32
+    %tm2_62_2 = scalar.constant 419956761 : i32
+    %tm2_62_3 = scalar.constant 137042201 : i32
+    %tm2w_62 = vector.from_elements %tm2_62_0, %tm2_62_1, %tm2_62_2, %tm2_62_3 : vector<4xi32>
+    %tm2o_62 = index.constant 504 : index
+    vector.store %tm2w_62, %tv[%tm2o_62] : vector<4xi32>, view<1024xi32>
+    %tm2_63_0 = scalar.constant 422254856 : i32
+    %tm2_63_1 = scalar.constant 137042201 : i32
+    %tm2_63_2 = scalar.constant 723060744 : i32
+    %tm2_63_3 = scalar.constant 137042219 : i32
+    %tm2w_63 = vector.from_elements %tm2_63_0, %tm2_63_1, %tm2_63_2, %tm2_63_3 : vector<4xi32>
+    %tm2o_63 = index.constant 508 : index
+    vector.store %tm2w_63, %tv[%tm2o_63] : vector<4xi32>, view<1024xi32>
+  }
+  %tk3 = index.constant 3 : index
+  %tis3 = index.cmp eq, %chunk, %tk3 : index
+  scf.if %tis3 {
+    %tm3_0_0 = scalar.constant 134753032 : i32
+    %tm3_0_1 = scalar.constant 137046792 : i32
+    %tm3_0_2 = scalar.constant 137037832 : i32
+    %tm3_0_3 = scalar.constant 137046792 : i32
+    %tm3w_0 = vector.from_elements %tm3_0_0, %tm3_0_1, %tm3_0_2, %tm3_0_3 : vector<4xi32>
+    %tm3o_0 = index.constant 512 : index
+    vector.store %tm3w_0, %tv[%tm3o_0] : vector<4xi32>, view<1024xi32>
+    %tm3_1_0 = scalar.constant 723065096 : i32
+    %tm3_1_1 = scalar.constant 137046792 : i32
+    %tm3_1_2 = scalar.constant 419961096 : i32
+    %tm3_1_3 = scalar.constant 137046827 : i32
+    %tm3w_1 = vector.from_elements %tm3_1_0, %tm3_1_1, %tm3_1_2, %tm3_1_3 : vector<4xi32>
+    %tm3o_1 = index.constant 516 : index
+    vector.store %tm3w_1, %tv[%tm3o_1] : vector<4xi32>, view<1024xi32>
+    %tm3_2_0 = scalar.constant 134744089 : i32
+    %tm3_2_1 = scalar.constant 419956744 : i32
+    %tm3_2_2 = scalar.constant 134748424 : i32
+    %tm3_2_3 = scalar.constant 419956744 : i32
+    %tm3w_2 = vector.from_elements %tm3_2_0, %tm3_2_1, %tm3_2_2, %tm3_2_3 : vector<4xi32>
+    %tm3o_2 = index.constant 520 : index
+    vector.store %tm3w_2, %tv[%tm3o_2] : vector<4xi32>, view<1024xi32>
+    %tm3_3_0 = scalar.constant 135858184 : i32
+    %tm3_3_1 = scalar.constant 419956744 : i32
+    %tm3_3_2 = scalar.constant 135867144 : i32
+    %tm3_3_3 = scalar.constant 419956744 : i32
+    %tm3w_3 = vector.from_elements %tm3_3_0, %tm3_3_1, %tm3_3_2, %tm3_3_3 : vector<4xi32>
+    %tm3o_3 = index.constant 524 : index
+    vector.store %tm3w_3, %tv[%tm3o_3] : vector<4xi32>, view<1024xi32>
+    %tm3_4_0 = scalar.constant 137037849 : i32
+    %tm3_4_1 = scalar.constant 419956744 : i32
+    %tm3_4_2 = scalar.constant 137042184 : i32
+    %tm3_4_3 = scalar.constant 419956744 : i32
+    %tm3w_4 = vector.from_elements %tm3_4_0, %tm3_4_1, %tm3_4_2, %tm3_4_3 : vector<4xi32>
+    %tm3o_4 = index.constant 528 : index
+    vector.store %tm3w_4, %tv[%tm3o_4] : vector<4xi32>, view<1024xi32>
+    %tm3_5_0 = scalar.constant 419956744 : i32
+    %tm3_5_1 = scalar.constant 419956744 : i32
+    %tm3_5_2 = scalar.constant 419965704 : i32
+    %tm3_5_3 = scalar.constant 419956744 : i32
+    %tm3w_5 = vector.from_elements %tm3_5_0, %tm3_5_1, %tm3_5_2, %tm3_5_3 : vector<4xi32>
+    %tm3o_5 = index.constant 532 : index
+    vector.store %tm3w_5, %tv[%tm3o_5] : vector<4xi32>, view<1024xi32>
+    %tm3_6_0 = scalar.constant 421075243 : i32
+    %tm3_6_1 = scalar.constant 419956744 : i32
+    %tm3_6_2 = scalar.constant 422250504 : i32
+    %tm3_6_3 = scalar.constant 419956744 : i32
+    %tm3w_6 = vector.from_elements %tm3_6_0, %tm3_6_1, %tm3_6_2, %tm3_6_3 : vector<4xi32>
+    %tm3o_6 = index.constant 536 : index
+    vector.store %tm3w_6, %tv[%tm3o_6] : vector<4xi32>, view<1024xi32>
+    %tm3_7_0 = scalar.constant 721946649 : i32
+    %tm3_7_1 = scalar.constant 419956744 : i32
+    %tm3_7_2 = scalar.constant 721950984 : i32
+    %tm3_7_3 = scalar.constant 419956744 : i32
+    %tm3w_7 = vector.from_elements %tm3_7_0, %tm3_7_1, %tm3_7_2, %tm3_7_3 : vector<4xi32>
+    %tm3o_7 = index.constant 540 : index
+    vector.store %tm3w_7, %tv[%tm3o_7] : vector<4xi32>, view<1024xi32>
+    %tm3_8_0 = scalar.constant 723060744 : i32
+    %tm3_8_1 = scalar.constant 419956744 : i32
+    %tm3_8_2 = scalar.constant 134744072 : i32
+    %tm3_8_3 = scalar.constant 419956761 : i32
+    %tm3w_8 = vector.from_elements %tm3_8_0, %tm3_8_1, %tm3_8_2, %tm3_8_3 : vector<4xi32>
+    %tm3o_8 = index.constant 544 : index
+    vector.store %tm3w_8, %tv[%tm3o_8] : vector<4xi32>, view<1024xi32>
+    %tm3_9_0 = scalar.constant 137037832 : i32
+    %tm3_9_1 = scalar.constant 419956761 : i32
+    %tm3_9_2 = scalar.constant 422250521 : i32
+    %tm3_9_3 = scalar.constant 419956761 : i32
+    %tm3w_9 = vector.from_elements %tm3_9_0, %tm3_9_1, %tm3_9_2, %tm3_9_3 : vector<4xi32>
+    %tm3o_9 = index.constant 548 : index
+    vector.store %tm3w_9, %tv[%tm3o_9] : vector<4xi32>, view<1024xi32>
+    %tm3_10_0 = scalar.constant 721946632 : i32
+    %tm3_10_1 = scalar.constant 419956761 : i32
+    %tm3_10_2 = scalar.constant 721951001 : i32
+    %tm3_10_3 = scalar.constant 419956761 : i32
+    %tm3w_10 = vector.from_elements %tm3_10_0, %tm3_10_1, %tm3_10_2, %tm3_10_3 : vector<4xi32>
+    %tm3o_10 = index.constant 552 : index
+    vector.store %tm3w_10, %tv[%tm3o_10] : vector<4xi32>, view<1024xi32>
+    %tm3_11_0 = scalar.constant 134744089 : i32
+    %tm3_11_1 = scalar.constant 419956779 : i32
+    %tm3_11_2 = scalar.constant 135858184 : i32
+    %tm3_11_3 = scalar.constant 419956779 : i32
+    %tm3w_11 = vector.from_elements %tm3_11_0, %tm3_11_1, %tm3_11_2, %tm3_11_3 : vector<4xi32>
+    %tm3o_11 = index.constant 556 : index
+    vector.store %tm3w_11, %tv[%tm3o_11] : vector<4xi32>, view<1024xi32>
+    %tm3_12_0 = scalar.constant 419965704 : i32
+    %tm3_12_1 = scalar.constant 419956779 : i32
+    %tm3_12_2 = scalar.constant 421075243 : i32
+    %tm3_12_3 = scalar.constant 419956779 : i32
+    %tm3w_12 = vector.from_elements %tm3_12_0, %tm3_12_1, %tm3_12_2, %tm3_12_3 : vector<4xi32>
+    %tm3o_12 = index.constant 560 : index
+    vector.store %tm3w_12, %tv[%tm3o_12] : vector<4xi32>, view<1024xi32>
+    %tm3_13_0 = scalar.constant 422259464 : i32
+    %tm3_13_1 = scalar.constant 419956779 : i32
+    %tm3_13_2 = scalar.constant 134744072 : i32
+    %tm3_13_3 = scalar.constant 419961096 : i32
+    %tm3w_13 = vector.from_elements %tm3_13_0, %tm3_13_1, %tm3_13_2, %tm3_13_3 : vector<4xi32>
+    %tm3o_13 = index.constant 564 : index
+    vector.store %tm3w_13, %tv[%tm3o_13] : vector<4xi32>, view<1024xi32>
+    %tm3_14_0 = scalar.constant 134753032 : i32
+    %tm3_14_1 = scalar.constant 419961096 : i32
+    %tm3_14_2 = scalar.constant 137037832 : i32
+    %tm3_14_3 = scalar.constant 419961096 : i32
+    %tm3w_14 = vector.from_elements %tm3_14_0, %tm3_14_1, %tm3_14_2, %tm3_14_3 : vector<4xi32>
+    %tm3o_14 = index.constant 568 : index
+    vector.store %tm3w_14, %tv[%tm3o_14] : vector<4xi32>, view<1024xi32>
+    %tm3_15_0 = scalar.constant 721946632 : i32
+    %tm3_15_1 = scalar.constant 419961096 : i32
+    %tm3_15_2 = scalar.constant 723069721 : i32
+    %tm3_15_3 = scalar.constant 419961096 : i32
+    %tm3w_15 = vector.from_elements %tm3_15_0, %tm3_15_1, %tm3_15_2, %tm3_15_3 : vector<4xi32>
+    %tm3o_15 = index.constant 572 : index
+    vector.store %tm3w_15, %tv[%tm3o_15] : vector<4xi32>, view<1024xi32>
+    %tm3_16_0 = scalar.constant 135858219 : i32
+    %tm3_16_1 = scalar.constant 419961113 : i32
+    %tm3_16_2 = scalar.constant 137042184 : i32
+    %tm3_16_3 = scalar.constant 419961113 : i32
+    %tm3w_16 = vector.from_elements %tm3_16_0, %tm3_16_1, %tm3_16_2, %tm3_16_3 : vector<4xi32>
+    %tm3o_16 = index.constant 576 : index
+    vector.store %tm3w_16, %tv[%tm3o_16] : vector<4xi32>, view<1024xi32>
+    %tm3_17_0 = scalar.constant 134744072 : i32
+    %tm3_17_1 = scalar.constant 419961131 : i32
+    %tm3_17_2 = scalar.constant 134744089 : i32
+    %tm3_17_3 = scalar.constant 419965704 : i32
+    %tm3w_17 = vector.from_elements %tm3_17_0, %tm3_17_1, %tm3_17_2, %tm3_17_3 : vector<4xi32>
+    %tm3o_17 = index.constant 580 : index
+    vector.store %tm3w_17, %tv[%tm3o_17] : vector<4xi32>, view<1024xi32>
+    %tm3_18_0 = scalar.constant 134748424 : i32
+    %tm3_18_1 = scalar.constant 419965704 : i32
+    %tm3_18_2 = scalar.constant 135858184 : i32
+    %tm3_18_3 = scalar.constant 419965704 : i32
+    %tm3w_18 = vector.from_elements %tm3_18_0, %tm3_18_1, %tm3_18_2, %tm3_18_3 : vector<4xi32>
+    %tm3o_18 = index.constant 584 : index
+    vector.store %tm3w_18, %tv[%tm3o_18] : vector<4xi32>, view<1024xi32>
+    %tm3_19_0 = scalar.constant 419956744 : i32
+    %tm3_19_1 = scalar.constant 419965704 : i32
+    %tm3_19_2 = scalar.constant 419961113 : i32
+    %tm3_19_3 = scalar.constant 419965704 : i32
+    %tm3w_19 = vector.from_elements %tm3_19_0, %tm3_19_1, %tm3_19_2, %tm3_19_3 : vector<4xi32>
+    %tm3o_19 = index.constant 588 : index
+    vector.store %tm3w_19, %tv[%tm3o_19] : vector<4xi32>, view<1024xi32>
+    %tm3_20_0 = scalar.constant 134744072 : i32
+    %tm3_20_1 = scalar.constant 419965721 : i32
+    %tm3_20_2 = scalar.constant 421079816 : i32
+    %tm3_20_3 = scalar.constant 419965721 : i32
+    %tm3w_20 = vector.from_elements %tm3_20_0, %tm3_20_1, %tm3_20_2, %tm3_20_3 : vector<4xi32>
+    %tm3o_20 = index.constant 592 : index
+    vector.store %tm3w_20, %tv[%tm3o_20] : vector<4xi32>, view<1024xi32>
+    %tm3_21_0 = scalar.constant 422250521 : i32
+    %tm3_21_1 = scalar.constant 419965721 : i32
+    %tm3_21_2 = scalar.constant 721946667 : i32
+    %tm3_21_3 = scalar.constant 419965721 : i32
+    %tm3w_21 = vector.from_elements %tm3_21_0, %tm3_21_1, %tm3_21_2, %tm3_21_3 : vector<4xi32>
+    %tm3o_21 = index.constant 596 : index
+    vector.store %tm3w_21, %tv[%tm3o_21] : vector<4xi32>, view<1024xi32>
+    %tm3_22_0 = scalar.constant 419961113 : i32
+    %tm3_22_1 = scalar.constant 419965739 : i32
+    %tm3_22_2 = scalar.constant 723060744 : i32
+    %tm3_22_3 = scalar.constant 419965739 : i32
+    %tm3w_22 = vector.from_elements %tm3_22_0, %tm3_22_1, %tm3_22_2, %tm3_22_3 : vector<4xi32>
+    %tm3o_22 = index.constant 600 : index
+    vector.store %tm3w_22, %tv[%tm3o_22] : vector<4xi32>, view<1024xi32>
+    %tm3_23_0 = scalar.constant 134744072 : i32
+    %tm3_23_1 = scalar.constant 421070856 : i32
+    %tm3_23_2 = scalar.constant 134753032 : i32
+    %tm3_23_3 = scalar.constant 421070856 : i32
+    %tm3w_23 = vector.from_elements %tm3_23_0, %tm3_23_1, %tm3_23_2, %tm3_23_3 : vector<4xi32>
+    %tm3o_23 = index.constant 604 : index
+    vector.store %tm3w_23, %tv[%tm3o_23] : vector<4xi32>, view<1024xi32>
+    %tm3_24_0 = scalar.constant 135858201 : i32
+    %tm3_24_1 = scalar.constant 421070856 : i32
+    %tm3_24_2 = scalar.constant 135867161 : i32
+    %tm3_24_3 = scalar.constant 421070856 : i32
+    %tm3w_24 = vector.from_elements %tm3_24_0, %tm3_24_1, %tm3_24_2, %tm3_24_3 : vector<4xi32>
+    %tm3o_24 = index.constant 608 : index
+    vector.store %tm3w_24, %tv[%tm3o_24] : vector<4xi32>, view<1024xi32>
+    %tm3_25_0 = scalar.constant 137037832 : i32
+    %tm3_25_1 = scalar.constant 421070856 : i32
+    %tm3_25_2 = scalar.constant 721946632 : i32
+    %tm3_25_3 = scalar.constant 421070856 : i32
+    %tm3w_25 = vector.from_elements %tm3_25_0, %tm3_25_1, %tm3_25_2, %tm3_25_3 : vector<4xi32>
+    %tm3o_25 = index.constant 612 : index
+    vector.store %tm3w_25, %tv[%tm3o_25] : vector<4xi32>, view<1024xi32>
+    %tm3_26_0 = scalar.constant 721955592 : i32
+    %tm3_26_1 = scalar.constant 421070856 : i32
+    %tm3_26_2 = scalar.constant 134748424 : i32
+    %tm3_26_3 = scalar.constant 421070873 : i32
+    %tm3w_26 = vector.from_elements %tm3_26_0, %tm3_26_1, %tm3_26_2, %tm3_26_3 : vector<4xi32>
+    %tm3o_26 = index.constant 616 : index
+    vector.store %tm3w_26, %tv[%tm3o_26] : vector<4xi32>, view<1024xi32>
+    %tm3_27_0 = scalar.constant 419956779 : i32
+    %tm3_27_1 = scalar.constant 421070873 : i32
+    %tm3_27_2 = scalar.constant 724244744 : i32
+    %tm3_27_3 = scalar.constant 421070873 : i32
+    %tm3w_27 = vector.from_elements %tm3_27_0, %tm3_27_1, %tm3_27_2, %tm3_27_3 : vector<4xi32>
+    %tm3o_27 = index.constant 620 : index
+    vector.store %tm3w_27, %tv[%tm3o_27] : vector<4xi32>, view<1024xi32>
+    %tm3_28_0 = scalar.constant 723060761 : i32
+    %tm3_28_1 = scalar.constant 421070891 : i32
+    %tm3_28_2 = scalar.constant 723060744 : i32
+    %tm3_28_3 = scalar.constant 421075208 : i32
+    %tm3w_28 = vector.from_elements %tm3_28_0, %tm3_28_1, %tm3_28_2, %tm3_28_3 : vector<4xi32>
+    %tm3o_28 = index.constant 624 : index
+    vector.store %tm3w_28, %tv[%tm3o_28] : vector<4xi32>, view<1024xi32>
+    %tm3_29_0 = scalar.constant 723060779 : i32
+    %tm3_29_1 = scalar.constant 421075208 : i32
+    %tm3_29_2 = scalar.constant 134753067 : i32
+    %tm3_29_3 = scalar.constant 421075225 : i32
+    %tm3w_29 = vector.from_elements %tm3_29_0, %tm3_29_1, %tm3_29_2, %tm3_29_3 : vector<4xi32>
+    %tm3o_29 = index.constant 628 : index
+    vector.store %tm3w_29, %tv[%tm3o_29] : vector<4xi32>, view<1024xi32>
+    %tm3_30_0 = scalar.constant 134744089 : i32
+    %tm3_30_1 = scalar.constant 421075243 : i32
+    %tm3_30_2 = scalar.constant 421075208 : i32
+    %tm3_30_3 = scalar.constant 421075243 : i32
+    %tm3w_30 = vector.from_elements %tm3_30_0, %tm3_30_1, %tm3_30_2, %tm3_30_3 : vector<4xi32>
+    %tm3o_30 = index.constant 632 : index
+    vector.store %tm3w_30, %tv[%tm3o_30] : vector<4xi32>, view<1024xi32>
+    %tm3_31_0 = scalar.constant 134744072 : i32
+    %tm3_31_1 = scalar.constant 421079816 : i32
+    %tm3_31_2 = scalar.constant 135858201 : i32
+    %tm3_31_3 = scalar.constant 421079816 : i32
+    %tm3w_31 = vector.from_elements %tm3_31_0, %tm3_31_1, %tm3_31_2, %tm3_31_3 : vector<4xi32>
+    %tm3o_31 = index.constant 636 : index
+    vector.store %tm3w_31, %tv[%tm3o_31] : vector<4xi32>, view<1024xi32>
+    %tm3_32_0 = scalar.constant 135867161 : i32
+    %tm3_32_1 = scalar.constant 421079816 : i32
+    %tm3_32_2 = scalar.constant 422254856 : i32
+    %tm3_32_3 = scalar.constant 421079816 : i32
+    %tm3w_32 = vector.from_elements %tm3_32_0, %tm3_32_1, %tm3_32_2, %tm3_32_3 : vector<4xi32>
+    %tm3o_32 = index.constant 640 : index
+    vector.store %tm3w_32, %tv[%tm3o_32] : vector<4xi32>, view<1024xi32>
+    %tm3_33_0 = scalar.constant 419956744 : i32
+    %tm3_33_1 = scalar.constant 421079833 : i32
+    %tm3_33_2 = scalar.constant 134753032 : i32
+    %tm3_33_3 = scalar.constant 421079851 : i32
+    %tm3w_33 = vector.from_elements %tm3_33_0, %tm3_33_1, %tm3_33_2, %tm3_33_3 : vector<4xi32>
+    %tm3o_33 = index.constant 644 : index
+    vector.store %tm3w_33, %tv[%tm3o_33] : vector<4xi32>, view<1024xi32>
+    %tm3_34_0 = scalar.constant 134748424 : i32
+    %tm3_34_1 = scalar.constant 422250504 : i32
+    %tm3_34_2 = scalar.constant 135858184 : i32
+    %tm3_34_3 = scalar.constant 422250504 : i32
+    %tm3w_34 = vector.from_elements %tm3_34_0, %tm3_34_1, %tm3_34_2, %tm3_34_3 : vector<4xi32>
+    %tm3o_34 = index.constant 648 : index
+    vector.store %tm3w_34, %tv[%tm3o_34] : vector<4xi32>, view<1024xi32>
+    %tm3_35_0 = scalar.constant 419956744 : i32
+    %tm3_35_1 = scalar.constant 422250504 : i32
+    %tm3_35_2 = scalar.constant 422259464 : i32
+    %tm3_35_3 = scalar.constant 422250504 : i32
+    %tm3w_35 = vector.from_elements %tm3_35_0, %tm3_35_1, %tm3_35_2, %tm3_35_3 : vector<4xi32>
+    %tm3o_35 = index.constant 652 : index
+    vector.store %tm3w_35, %tv[%tm3o_35] : vector<4xi32>, view<1024xi32>
+    %tm3_36_0 = scalar.constant 134744072 : i32
+    %tm3_36_1 = scalar.constant 422250521 : i32
+    %tm3_36_2 = scalar.constant 421075225 : i32
+    %tm3_36_3 = scalar.constant 422250521 : i32
+    %tm3w_36 = vector.from_elements %tm3_36_0, %tm3_36_1, %tm3_36_2, %tm3_36_3 : vector<4xi32>
+    %tm3o_36 = index.constant 656 : index
+    vector.store %tm3w_36, %tv[%tm3o_36] : vector<4xi32>, view<1024xi32>
+    %tm3_37_0 = scalar.constant 135867144 : i32
+    %tm3_37_1 = scalar.constant 422250539 : i32
+    %tm3_37_2 = scalar.constant 422250504 : i32
+    %tm3_37_3 = scalar.constant 422250539 : i32
+    %tm3w_37 = vector.from_elements %tm3_37_0, %tm3_37_1, %tm3_37_2, %tm3_37_3 : vector<4xi32>
+    %tm3o_37 = index.constant 660 : index
+    vector.store %tm3w_37, %tv[%tm3o_37] : vector<4xi32>, view<1024xi32>
+    %tm3_38_0 = scalar.constant 134744072 : i32
+    %tm3_38_1 = scalar.constant 422254856 : i32
+    %tm3_38_2 = scalar.constant 134748441 : i32
+    %tm3_38_3 = scalar.constant 422254856 : i32
+    %tm3w_38 = vector.from_elements %tm3_38_0, %tm3_38_1, %tm3_38_2, %tm3_38_3 : vector<4xi32>
+    %tm3o_38 = index.constant 664 : index
+    vector.store %tm3w_38, %tv[%tm3o_38] : vector<4xi32>, view<1024xi32>
+    %tm3_39_0 = scalar.constant 135858184 : i32
+    %tm3_39_1 = scalar.constant 422254873 : i32
+    %tm3_39_2 = scalar.constant 135858219 : i32
+    %tm3_39_3 = scalar.constant 422254873 : i32
+    %tm3w_39 = vector.from_elements %tm3_39_0, %tm3_39_1, %tm3_39_2, %tm3_39_3 : vector<4xi32>
+    %tm3o_39 = index.constant 668 : index
+    vector.store %tm3w_39, %tv[%tm3o_39] : vector<4xi32>, view<1024xi32>
+    %tm3_40_0 = scalar.constant 721950984 : i32
+    %tm3_40_1 = scalar.constant 422254873 : i32
+    %tm3_40_2 = scalar.constant 419956779 : i32
+    %tm3_40_3 = scalar.constant 422259464 : i32
+    %tm3w_40 = vector.from_elements %tm3_40_0, %tm3_40_1, %tm3_40_2, %tm3_40_3 : vector<4xi32>
+    %tm3o_40 = index.constant 672 : index
+    vector.store %tm3w_40, %tv[%tm3o_40] : vector<4xi32>, view<1024xi32>
+    %tm3_41_0 = scalar.constant 134744072 : i32
+    %tm3_41_1 = scalar.constant 721946632 : i32
+    %tm3_41_2 = scalar.constant 134744107 : i32
+    %tm3_41_3 = scalar.constant 721946632 : i32
+    %tm3w_41 = vector.from_elements %tm3_41_0, %tm3_41_1, %tm3_41_2, %tm3_41_3 : vector<4xi32>
+    %tm3o_41 = index.constant 676 : index
+    vector.store %tm3w_41, %tv[%tm3o_41] : vector<4xi32>, view<1024xi32>
+    %tm3_42_0 = scalar.constant 134753067 : i32
+    %tm3_42_1 = scalar.constant 721946632 : i32
+    %tm3_42_2 = scalar.constant 419956761 : i32
+    %tm3_42_3 = scalar.constant 721946632 : i32
+    %tm3w_42 = vector.from_elements %tm3_42_0, %tm3_42_1, %tm3_42_2, %tm3_42_3 : vector<4xi32>
+    %tm3o_42 = index.constant 680 : index
+    vector.store %tm3w_42, %tv[%tm3o_42] : vector<4xi32>, view<1024xi32>
+    %tm3_43_0 = scalar.constant 721946667 : i32
+    %tm3_43_1 = scalar.constant 721946632 : i32
+    %tm3_43_2 = scalar.constant 134748424 : i32
+    %tm3_43_3 = scalar.constant 721946649 : i32
+    %tm3w_43 = vector.from_elements %tm3_43_0, %tm3_43_1, %tm3_43_2, %tm3_43_3 : vector<4xi32>
+    %tm3o_43 = index.constant 684 : index
+    vector.store %tm3w_43, %tv[%tm3o_43] : vector<4xi32>, view<1024xi32>
+    %tm3_44_0 = scalar.constant 135867144 : i32
+    %tm3_44_1 = scalar.constant 721946649 : i32
+    %tm3_44_2 = scalar.constant 419956744 : i32
+    %tm3_44_3 = scalar.constant 721946649 : i32
+    %tm3w_44 = vector.from_elements %tm3_44_0, %tm3_44_1, %tm3_44_2, %tm3_44_3 : vector<4xi32>
+    %tm3o_44 = index.constant 688 : index
+    vector.store %tm3w_44, %tv[%tm3o_44] : vector<4xi32>, view<1024xi32>
+    %tm3_45_0 = scalar.constant 135858201 : i32
+    %tm3_45_1 = scalar.constant 721946667 : i32
+    %tm3_45_2 = scalar.constant 134744089 : i32
+    %tm3_45_3 = scalar.constant 721950984 : i32
+    %tm3w_45 = vector.from_elements %tm3_45_0, %tm3_45_1, %tm3_45_2, %tm3_45_3 : vector<4xi32>
+    %tm3o_45 = index.constant 692 : index
+    vector.store %tm3w_45, %tv[%tm3o_45] : vector<4xi32>, view<1024xi32>
+    %tm3_46_0 = scalar.constant 134748424 : i32
+    %tm3_46_1 = scalar.constant 721950984 : i32
+    %tm3_46_2 = scalar.constant 135858184 : i32
+    %tm3_46_3 = scalar.constant 721950984 : i32
+    %tm3w_46 = vector.from_elements %tm3_46_0, %tm3_46_1, %tm3_46_2, %tm3_46_3 : vector<4xi32>
+    %tm3o_46 = index.constant 696 : index
+    vector.store %tm3w_46, %tv[%tm3o_46] : vector<4xi32>, view<1024xi32>
+    %tm3_47_0 = scalar.constant 135862553 : i32
+    %tm3_47_1 = scalar.constant 721950984 : i32
+    %tm3_47_2 = scalar.constant 419956744 : i32
+    %tm3_47_3 = scalar.constant 721950984 : i32
+    %tm3w_47 = vector.from_elements %tm3_47_0, %tm3_47_1, %tm3_47_2, %tm3_47_3 : vector<4xi32>
+    %tm3o_47 = index.constant 700 : index
+    vector.store %tm3w_47, %tv[%tm3o_47] : vector<4xi32>, view<1024xi32>
+    %tm3_48_0 = scalar.constant 422250504 : i32
+    %tm3_48_1 = scalar.constant 721950984 : i32
+    %tm3_48_2 = scalar.constant 134744072 : i32
+    %tm3_48_3 = scalar.constant 721951001 : i32
+    %tm3w_48 = vector.from_elements %tm3_48_0, %tm3_48_1, %tm3_48_2, %tm3_48_3 : vector<4xi32>
+    %tm3o_48 = index.constant 704 : index
+    vector.store %tm3w_48, %tv[%tm3o_48] : vector<4xi32>, view<1024xi32>
+    %tm3_49_0 = scalar.constant 419961131 : i32
+    %tm3_49_1 = scalar.constant 721951001 : i32
+    %tm3_49_2 = scalar.constant 723065096 : i32
+    %tm3_49_3 = scalar.constant 721951001 : i32
+    %tm3w_49 = vector.from_elements %tm3_49_0, %tm3_49_1, %tm3_49_2, %tm3_49_3 : vector<4xi32>
+    %tm3o_49 = index.constant 708 : index
+    vector.store %tm3w_49, %tv[%tm3o_49] : vector<4xi32>, view<1024xi32>
+    %tm3_50_0 = scalar.constant 134753049 : i32
+    %tm3_50_1 = scalar.constant 721951019 : i32
+    %tm3_50_2 = scalar.constant 419956744 : i32
+    %tm3_50_3 = scalar.constant 721951019 : i32
+    %tm3w_50 = vector.from_elements %tm3_50_0, %tm3_50_1, %tm3_50_2, %tm3_50_3 : vector<4xi32>
+    %tm3o_50 = index.constant 712 : index
+    vector.store %tm3w_50, %tv[%tm3o_50] : vector<4xi32>, view<1024xi32>
+    %tm3_51_0 = scalar.constant 422250504 : i32
+    %tm3_51_1 = scalar.constant 721951019 : i32
+    %tm3_51_2 = scalar.constant 134744107 : i32
+    %tm3_51_3 = scalar.constant 721955592 : i32
+    %tm3w_51 = vector.from_elements %tm3_51_0, %tm3_51_1, %tm3_51_2, %tm3_51_3 : vector<4xi32>
+    %tm3o_51 = index.constant 716 : index
+    vector.store %tm3w_51, %tv[%tm3o_51] : vector<4xi32>, view<1024xi32>
+    %tm3_52_0 = scalar.constant 134748424 : i32
+    %tm3_52_1 = scalar.constant 721955609 : i32
+    %tm3_52_2 = scalar.constant 135858201 : i32
+    %tm3_52_3 = scalar.constant 721955627 : i32
+    %tm3w_52 = vector.from_elements %tm3_52_0, %tm3_52_1, %tm3_52_2, %tm3_52_3 : vector<4xi32>
+    %tm3o_52 = index.constant 720 : index
+    vector.store %tm3w_52, %tv[%tm3o_52] : vector<4xi32>, view<1024xi32>
+    %tm3_53_0 = scalar.constant 134748424 : i32
+    %tm3_53_1 = scalar.constant 723060744 : i32
+    %tm3_53_2 = scalar.constant 135858184 : i32
+    %tm3_53_3 = scalar.constant 723060744 : i32
+    %tm3w_53 = vector.from_elements %tm3_53_0, %tm3_53_1, %tm3_53_2, %tm3_53_3 : vector<4xi32>
+    %tm3o_53 = index.constant 724 : index
+    vector.store %tm3w_53, %tv[%tm3o_53] : vector<4xi32>, view<1024xi32>
+    %tm3_54_0 = scalar.constant 137042184 : i32
+    %tm3_54_1 = scalar.constant 723060744 : i32
+    %tm3_54_2 = scalar.constant 419956744 : i32
+    %tm3_54_3 = scalar.constant 723060744 : i32
+    %tm3w_54 = vector.from_elements %tm3_54_0, %tm3_54_1, %tm3_54_2, %tm3_54_3 : vector<4xi32>
+    %tm3o_54 = index.constant 728 : index
+    vector.store %tm3w_54, %tv[%tm3o_54] : vector<4xi32>, view<1024xi32>
+    %tm3_55_0 = scalar.constant 724240409 : i32
+    %tm3_55_1 = scalar.constant 723060744 : i32
+    %tm3_55_2 = scalar.constant 135862571 : i32
+    %tm3_55_3 = scalar.constant 723060761 : i32
+    %tm3w_55 = vector.from_elements %tm3_55_0, %tm3_55_1, %tm3_55_2, %tm3_55_3 : vector<4xi32>
+    %tm3o_55 = index.constant 732 : index
+    vector.store %tm3w_55, %tv[%tm3o_55] : vector<4xi32>, view<1024xi32>
+    %tm3_56_0 = scalar.constant 721946632 : i32
+    %tm3_56_1 = scalar.constant 723060761 : i32
+    %tm3_56_2 = scalar.constant 419961113 : i32
+    %tm3_56_3 = scalar.constant 723060779 : i32
+    %tm3w_56 = vector.from_elements %tm3_56_0, %tm3_56_1, %tm3_56_2, %tm3_56_3 : vector<4xi32>
+    %tm3o_56 = index.constant 736 : index
+    vector.store %tm3w_56, %tv[%tm3o_56] : vector<4xi32>, view<1024xi32>
+    %tm3_57_0 = scalar.constant 134744072 : i32
+    %tm3_57_1 = scalar.constant 723065096 : i32
+    %tm3_57_2 = scalar.constant 137037867 : i32
+    %tm3_57_3 = scalar.constant 723065096 : i32
+    %tm3w_57 = vector.from_elements %tm3_57_0, %tm3_57_1, %tm3_57_2, %tm3_57_3 : vector<4xi32>
+    %tm3o_57 = index.constant 740 : index
+    vector.store %tm3w_57, %tv[%tm3o_57] : vector<4xi32>, view<1024xi32>
+    %tm3_58_0 = scalar.constant 419961096 : i32
+    %tm3_58_1 = scalar.constant 723065096 : i32
+    %tm3_58_2 = scalar.constant 421070873 : i32
+    %tm3_58_3 = scalar.constant 723065113 : i32
+    %tm3w_58 = vector.from_elements %tm3_58_0, %tm3_58_1, %tm3_58_2, %tm3_58_3 : vector<4xi32>
+    %tm3o_58 = index.constant 744 : index
+    vector.store %tm3w_58, %tv[%tm3o_58] : vector<4xi32>, view<1024xi32>
+    %tm3_59_0 = scalar.constant 721946649 : i32
+    %tm3_59_1 = scalar.constant 723069704 : i32
+    %tm3_59_2 = scalar.constant 137037832 : i32
+    %tm3_59_3 = scalar.constant 723069721 : i32
+    %tm3w_59 = vector.from_elements %tm3_59_0, %tm3_59_1, %tm3_59_2, %tm3_59_3 : vector<4xi32>
+    %tm3o_59 = index.constant 748 : index
+    vector.store %tm3w_59, %tv[%tm3o_59] : vector<4xi32>, view<1024xi32>
+    %tm3_60_0 = scalar.constant 134744107 : i32
+    %tm3_60_1 = scalar.constant 724240392 : i32
+    %tm3_60_2 = scalar.constant 421070856 : i32
+    %tm3_60_3 = scalar.constant 724240392 : i32
+    %tm3w_60 = vector.from_elements %tm3_60_0, %tm3_60_1, %tm3_60_2, %tm3_60_3 : vector<4xi32>
+    %tm3o_60 = index.constant 752 : index
+    vector.store %tm3w_60, %tv[%tm3o_60] : vector<4xi32>, view<1024xi32>
+    %tm3_61_0 = scalar.constant 721951001 : i32
+    %tm3_61_1 = scalar.constant 724240392 : i32
+    %tm3_61_2 = scalar.constant 134753049 : i32
+    %tm3_61_3 = scalar.constant 724240409 : i32
+    %tm3w_61 = vector.from_elements %tm3_61_0, %tm3_61_1, %tm3_61_2, %tm3_61_3 : vector<4xi32>
+    %tm3o_61 = index.constant 756 : index
+    vector.store %tm3w_61, %tv[%tm3o_61] : vector<4xi32>, view<1024xi32>
+    %tm3_62_0 = scalar.constant 134744072 : i32
+    %tm3_62_1 = scalar.constant 724240427 : i32
+    %tm3_62_2 = scalar.constant 135867144 : i32
+    %tm3_62_3 = scalar.constant 724244744 : i32
+    %tm3w_62 = vector.from_elements %tm3_62_0, %tm3_62_1, %tm3_62_2, %tm3_62_3 : vector<4xi32>
+    %tm3o_62 = index.constant 760 : index
+    vector.store %tm3w_62, %tv[%tm3o_62] : vector<4xi32>, view<1024xi32>
+    %tm3_63_0 = scalar.constant 421070856 : i32
+    %tm3_63_1 = scalar.constant 724249352 : i32
+    %tm3_63_2 = scalar.constant 134748424 : i32
+    %tm3_63_3 = scalar.constant 724249369 : i32
+    %tm3w_63 = vector.from_elements %tm3_63_0, %tm3_63_1, %tm3_63_2, %tm3_63_3 : vector<4xi32>
+    %tm3o_63 = index.constant 764 : index
+    vector.store %tm3w_63, %tv[%tm3o_63] : vector<4xi32>, view<1024xi32>
+  }
   func.return
 }
 func.def inline @ggml_kquant_iq2xs_grid_fill(%grid: buffer, %chunk: index) {
@@ -3493,7 +4855,6 @@ func.def inline @ggml_kquant_iq2xxs_lane_parts(%grid: buffer, %weight: buffer, %
   %hv = buffer.view %weight[%block_base] : buffer -> view<33xf16>
   %wv = buffer.view %weight[%block_base] : buffer -> view<33xi16>
   %bv = buffer.view %weight[%block_base] : buffer -> view<66xi8>
-  %gv = buffer.view %grid[%zero_offset] : buffer -> view<512xi32>
   %d_f16 = view.load %hv[%c0] : view<33xf16> -> f16
   %d = scalar.extf %d_f16 : f16 to f32
   %g8 = index.mul %g, %c8 : index
@@ -3508,8 +4869,6 @@ func.def inline @ggml_kquant_iq2xxs_lane_parts(%grid: buffer, %weight: buffer, %
   %gb_x = index.cast %gb : i32 to index
   %ga_b = index.assume %ga_x [range(%ga_x, 0, 255)] : index
   %gb_b = index.assume %gb_x [range(%gb_x, 0, 255)] : index
-  %code_a = view.load %gv[%ga_b] : view<512xi32> -> i32
-  %code_b = view.load %gv[%gb_b] : view<512xi32> -> i32
   %g4 = index.mul %g, %c4 : index
   %w0_at = index.add %g4, %c3 : index
   %w1_at = index.add %g4, %c4 : index
@@ -3532,9 +4891,40 @@ func.def inline @ggml_kquant_iq2xxs_lane_parts(%grid: buffer, %weight: buffer, %
   %sb0 = scalar.shrui %aux, %shb : i32
   %sa = scalar.andi %sa0, %c127_i32 : i32
   %sb = scalar.andi %sb0, %c127_i32 : i32
-  %va = func.call @ggml_kquant_iq2_slot_values(%code_a, %sa) : (i32, i32) -> (vector<8xf32>)
-  %vb = func.call @ggml_kquant_iq2_slot_values(%code_b, %sb) : (i32, i32) -> (vector<8xf32>)
-  %v = func.call @ggml_kquant_iq2_join16(%va, %vb) : (vector<8xf32>, vector<8xf32>) -> (vector<16xf32>)
+  %tv = buffer.view %grid[%zero_offset] : buffer -> view<1024xi32>
+  %c256 = index.constant 256 : index
+  %c768 = index.constant 768 : index
+  %ga2 = index.mul %ga_b, %c2 : index
+  %gb2 = index.mul %gb_b, %c2 : index
+  %ma_at0 = index.add %ga2, %c256 : index
+  %mb_at0 = index.add %gb2, %c256 : index
+  %ma_at = index.assume %ma_at0 [range(%ma_at0, 256, 766)] : index
+  %mb_at = index.assume %mb_at0 [range(%mb_at0, 256, 766)] : index
+  %sa_x = index.cast %sa : i32 to index
+  %sb_x = index.cast %sb : i32 to index
+  %sa_b = index.assume %sa_x [range(%sa_x, 0, 127)] : index
+  %sb_b = index.assume %sb_x [range(%sb_x, 0, 127)] : index
+  %sa2 = index.mul %sa_b, %c2 : index
+  %sb2 = index.mul %sb_b, %c2 : index
+  %sa_at0 = index.add %sa2, %c768 : index
+  %sb_at0 = index.add %sb2, %c768 : index
+  %sa_at = index.assume %sa_at0 [range(%sa_at0, 768, 1022)] : index
+  %sb_at = index.assume %sb_at0 [range(%sb_at0, 768, 1022)] : index
+  %ma_w = vector.load %tv[%ma_at] : view<1024xi32> -> vector<2xi32>
+  %mb_w = vector.load %tv[%mb_at] : view<1024xi32> -> vector<2xi32>
+  %sa_w = vector.load %tv[%sa_at] : view<1024xi32> -> vector<2xi32>
+  %sb_w = vector.load %tv[%sb_at] : view<1024xi32> -> vector<2xi32>
+  %ma_8 = vector.bitcast %ma_w : vector<2xi32> to vector<8xi8>
+  %mb_8 = vector.bitcast %mb_w : vector<2xi32> to vector<8xi8>
+  %sa_8 = vector.bitcast %sa_w : vector<2xi32> to vector<8xi8>
+  %sb_8 = vector.bitcast %sb_w : vector<2xi32> to vector<8xi8>
+  %ma_f = vector.uitofp %ma_8 : vector<8xi8> to vector<8xf32>
+  %mb_f = vector.uitofp %mb_8 : vector<8xi8> to vector<8xf32>
+  %sa_f = vector.sitofp %sa_8 : vector<8xi8> to vector<8xf32>
+  %sb_f = vector.sitofp %sb_8 : vector<8xi8> to vector<8xf32>
+  %va = vector.mulf %ma_f, %sa_f : vector<8xf32>
+  %vb = vector.mulf %mb_f, %sb_f : vector<8xf32>
+  %v = vector.concat<0> %va, %vb : vector<8xf32>, vector<8xf32> -> vector<16xf32>
   %g32 = index.mul %g, %c32 : index
   %h16 = index.mul %h, %c16 : index
   %p0 = index.add %g32, %h16 : index
@@ -8198,6 +9588,71 @@ func.def inline @ggml_kquant_token_fma(%shape: index, %w: vector<16xf32>, %p0: i
   func.return %a3 : vector<4xf32>
 }
 
+// engine#3849 routed_moe: one activation read for the gate and up dots of a token/block (same format -> same p).
+func.def inline @ggml_kquant_token_fma2(%shape: index, %wg: vector<16xf32>, %p0: index, %p1: index, %p2: index, %p3: index, %wu: vector<16xf32>, %input: buffer, %t: index, %blocks: index, %block: index, %accg: vector<4xf32>, %accu: vector<4xf32>) -> (vector<4xf32>, vector<4xf32>) {
+  %s1 = index.constant 1 : index
+  %s2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c12 = index.constant 12 : index
+  %x_block_bytes = index.constant 1024 : offset
+  %row_blocks = index.mul %t, %blocks : index
+  %x_block = index.add %row_blocks, %block : index
+  %x_base = index.scale %x_block, %x_block_bytes : index, offset -> offset
+  %xv = buffer.view %input[%x_base] : buffer -> view<256xf32>
+  %is_run16 = index.cmp eq, %shape, %s2 : index
+  %is_run8 = index.cmp eq, %shape, %s1 : index
+  %xa, %xb, %xc, %xd = scf.if %is_run16 -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+    %q0 = index.assume %p0 [range(%p0, 0, 240)] : index
+    %x = vector.load %xv[%q0] : view<256xf32> -> vector<16xf32>
+    %x0 = vector.slice %x[0] : vector<16xf32> -> vector<4xf32>
+    %x1 = vector.slice %x[4] : vector<16xf32> -> vector<4xf32>
+    %x2 = vector.slice %x[8] : vector<16xf32> -> vector<4xf32>
+    %x3 = vector.slice %x[12] : vector<16xf32> -> vector<4xf32>
+    scf.yield %x0, %x1, %x2, %x3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+  } else {
+    %y0, %y1, %y2, %y3 = scf.if %is_run8 -> (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>) {
+      %q0 = index.assume %p0 [range(%p0, 0, 248)] : index
+      %q2 = index.assume %p2 [range(%p2, 0, 248)] : index
+      %xl = vector.load %xv[%q0] : view<256xf32> -> vector<8xf32>
+      %xh = vector.load %xv[%q2] : view<256xf32> -> vector<8xf32>
+      %x0 = vector.slice %xl[0] : vector<8xf32> -> vector<4xf32>
+      %x1 = vector.slice %xl[4] : vector<8xf32> -> vector<4xf32>
+      %x2 = vector.slice %xh[0] : vector<8xf32> -> vector<4xf32>
+      %x3 = vector.slice %xh[4] : vector<8xf32> -> vector<4xf32>
+      scf.yield %x0, %x1, %x2, %x3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+    } else {
+      %q0 = index.assume %p0 [range(%p0, 0, 252)] : index
+      %q1 = index.assume %p1 [range(%p1, 0, 252)] : index
+      %q2 = index.assume %p2 [range(%p2, 0, 252)] : index
+      %q3 = index.assume %p3 [range(%p3, 0, 252)] : index
+      %x0 = vector.load %xv[%q0] : view<256xf32> -> vector<4xf32>
+      %x1 = vector.load %xv[%q1] : view<256xf32> -> vector<4xf32>
+      %x2 = vector.load %xv[%q2] : view<256xf32> -> vector<4xf32>
+      %x3 = vector.load %xv[%q3] : view<256xf32> -> vector<4xf32>
+      scf.yield %x0, %x1, %x2, %x3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+    }
+    scf.yield %y0, %y1, %y2, %y3 : vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>
+  }
+  %g0 = vector.slice %wg[0] : vector<16xf32> -> vector<4xf32>
+  %g1 = vector.slice %wg[4] : vector<16xf32> -> vector<4xf32>
+  %g2 = vector.slice %wg[8] : vector<16xf32> -> vector<4xf32>
+  %g3 = vector.slice %wg[12] : vector<16xf32> -> vector<4xf32>
+  %u0 = vector.slice %wu[0] : vector<16xf32> -> vector<4xf32>
+  %u1 = vector.slice %wu[4] : vector<16xf32> -> vector<4xf32>
+  %u2 = vector.slice %wu[8] : vector<16xf32> -> vector<4xf32>
+  %u3 = vector.slice %wu[12] : vector<16xf32> -> vector<4xf32>
+  %ga0 = vector.fmaf %g0, %xa, %accg : vector<4xf32>
+  %ga1 = vector.fmaf %g1, %xb, %ga0 : vector<4xf32>
+  %ga2 = vector.fmaf %g2, %xc, %ga1 : vector<4xf32>
+  %ga3 = vector.fmaf %g3, %xd, %ga2 : vector<4xf32>
+  %ua0 = vector.fmaf %u0, %xa, %accu : vector<4xf32>
+  %ua1 = vector.fmaf %u1, %xb, %ua0 : vector<4xf32>
+  %ua2 = vector.fmaf %u2, %xc, %ua1 : vector<4xf32>
+  %ua3 = vector.fmaf %u3, %xd, %ua2 : vector<4xf32>
+  func.return %ga3, %ua3 : vector<4xf32>, vector<4xf32>
+}
+
 // Run shape of a format's lane weights, for ggml_kquant_token_fma.
 func.def pure inline @ggml_kquant_run_shape(%format: index) -> (index) {
   %f6 = index.constant 6 : index
@@ -8398,9 +9853,15 @@ kernel.def target(@ggml_kquant_decode_gfx11_wave64) export("ggml_kquant_swiglu_d
         scf.yield %uwo, %upo0, %upo1, %upo2, %upo3 : vector<16xf32>, index, index, index, index
       }
       %g0_next, %u0_next = scf.if %tv0 -> (vector<4xf32>, vector<4xf32>) {
-        %g0_s = func.call @ggml_kquant_token_fma(%gshape, %gw, %gp0, %gp1, %gp2, %gp3, %input, %c0t, %blocks, %block, %g0_acc) : (index, vector<16xf32>, index, index, index, index, buffer, index, index, index, vector<4xf32>) -> (vector<4xf32>)
-        %u0_s = func.call @ggml_kquant_token_fma(%ushape, %uw, %up0, %up1, %up2, %up3, %input, %c0t, %blocks, %block, %u0_acc) : (index, vector<16xf32>, index, index, index, index, buffer, index, index, index, vector<4xf32>) -> (vector<4xf32>)
-        scf.yield %g0_s, %u0_s : vector<4xf32>, vector<4xf32>
+        %g0_f, %u0_f = scf.if %same_format -> (vector<4xf32>, vector<4xf32>) {
+          %g0_sf, %u0_sf = func.call @ggml_kquant_token_fma2(%gshape, %gw, %gp0, %gp1, %gp2, %gp3, %uw, %input, %c0t, %blocks, %block, %g0_acc, %u0_acc) : (index, vector<16xf32>, index, index, index, index, vector<16xf32>, buffer, index, index, index, vector<4xf32>, vector<4xf32>) -> (vector<4xf32>, vector<4xf32>)
+          scf.yield %g0_sf, %u0_sf : vector<4xf32>, vector<4xf32>
+        } else {
+          %g0_sg = func.call @ggml_kquant_token_fma(%gshape, %gw, %gp0, %gp1, %gp2, %gp3, %input, %c0t, %blocks, %block, %g0_acc) : (index, vector<16xf32>, index, index, index, index, buffer, index, index, index, vector<4xf32>) -> (vector<4xf32>)
+          %u0_su = func.call @ggml_kquant_token_fma(%ushape, %uw, %up0, %up1, %up2, %up3, %input, %c0t, %blocks, %block, %u0_acc) : (index, vector<16xf32>, index, index, index, index, buffer, index, index, index, vector<4xf32>) -> (vector<4xf32>)
+          scf.yield %g0_sg, %u0_su : vector<4xf32>, vector<4xf32>
+        }
+        scf.yield %g0_f, %u0_f : vector<4xf32>, vector<4xf32>
       } else {
         scf.yield %g0_acc, %u0_acc : vector<4xf32>, vector<4xf32>
       }
