@@ -16,6 +16,7 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#include "bf16_f32_act.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -216,7 +217,9 @@ typedef pthread_t ggml_thread_t;
 #include <TargetConditionals.h>
 #endif
 
-static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
+// not const since engine#3847: ggml_cpu_init() may swap the BF16 entry for the F32-activation
+// reference switch (GGML_CPU_BF16_ACT_F32=1) via ggml_cpu_bf16_f32_activations_apply()
+static struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
         .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_f32,
@@ -4136,6 +4139,9 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
         }
+
+        // engine#3847: GGML_CPU_BF16_ACT_F32=1 makes BF16 MUL_MAT / MUL_MAT_ID dot F32 activations
+        ggml_cpu_bf16_f32_activations_apply(type_traits_cpu);
 
         is_first_call = false;
     }
