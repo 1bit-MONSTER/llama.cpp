@@ -13292,6 +13292,38 @@
     {
      "name": "source_extent",
      "type": "index"
+    },
+    {
+     "name": "dst_ne0",
+     "type": "index"
+    },
+    {
+     "name": "dst_ne1",
+     "type": "index"
+    },
+    {
+     "name": "dst_ne2",
+     "type": "index"
+    },
+    {
+     "name": "dst_s0",
+     "type": "index"
+    },
+    {
+     "name": "dst_s1",
+     "type": "index"
+    },
+    {
+     "name": "dst_s2",
+     "type": "index"
+    },
+    {
+     "name": "dst_s3",
+     "type": "index"
+    },
+    {
+     "name": "dst_extent",
+     "type": "index"
     }
    ],
    "bindings": [

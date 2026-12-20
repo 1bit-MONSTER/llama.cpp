@@ -20,9 +20,10 @@
 // "unsupported HRX node".
 //
 // The arms below are the answers the registry question gives (can_execute_standalone_op_as_graph, which is what the
-// tail of device_supports_op asks): f32->f32 and f32->packed-f16 are taken, a strided f16 destination and a
-// non-F32 source are not. The device half of the same rule (supports_op on a pinned buffer) is an arm in
-// hrx-backend-test.cpp ("copy_device_memory_claim") because it needs an HRX backend.
+// tail of device_supports_op asks): f32->f32 and f32->packed-f16 are taken, and a strided f16 destination is now
+// taken by common.copy_f32_f16_general (the upstream-gap route); a non-F32 source is not. The device half of the
+// same rule (supports_op on a pinned buffer) is an arm in hrx-backend-test.cpp ("copy_device_memory_claim")
+// because it needs an HRX backend.
 
 #include "runtime/graph-program-cache.h"
 #include "ggml-backend-impl.h"
@@ -114,9 +115,9 @@ int main() {
     check(claimed_copy(GGML_TYPE_F32, GGML_TYPE_F32, false), true, "f32 -> packed f32 (common.copy_f32)");
     // 2. the packed F16 destination: common.copy_strided_f32_f16
     check(claimed_copy(GGML_TYPE_F32, GGML_TYPE_F16, false), true, "f32 -> packed f16 (common.copy_strided_f32_f16)");
-    // 3. THE #690 REVIEW ARM: a non-F32 strided destination matches no copy registration, so the claim must decline
-    //    instead of claiming on the bare capability and failing the graph.
-    check(claimed_copy(GGML_TYPE_F32, GGML_TYPE_F16, true), false, "f32 -> strided f16 (no registration)");
+    // 3. a strided F16 destination was declined as "no registration" before the upstream-gap route; it is now taken
+    //    by common.copy_f32_f16_general.
+    check(claimed_copy(GGML_TYPE_F32, GGML_TYPE_F16, true), true, "f32 -> strided f16 (common.copy_f32_f16_general)");
     // 4. a non-F32 source matches no copy registration either (no f16 -> f32 cast dispatch)
     check(claimed_copy(GGML_TYPE_F16, GGML_TYPE_F32, false), false, "f16 -> packed f32 (no registration)");
     // 5. a strided F32 destination with no pinned buffer and no SSM_SCAN producer stays with the CPU
@@ -131,8 +132,9 @@ int main() {
     //    that registration the same copy is declined (arm 5 without the pinned buffer).
     check(claimed_pinned_copy(GGML_TYPE_F32, true), true,
           "f32 -> strided f32, pinned non-host buffer (common.copy_strided_dest_device_f32)");
-    // 8. the same pinned buffer with a strided F16 destination stays declined: the narrowing this PR adds
-    check(claimed_pinned_copy(GGML_TYPE_F16, true), false, "f32 -> strided f16, pinned non-host buffer (declined)");
+    // 8. the same pinned buffer with a strided F16 destination is claimed by common.copy_f32_f16_general too.
+    check(claimed_pinned_copy(GGML_TYPE_F16, true), true,
+          "f32 -> strided f16, pinned non-host buffer (common.copy_f32_f16_general)");
 
     if (failures != 0) {
         std::printf("%d failure(s)\n", failures);

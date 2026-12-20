@@ -14426,6 +14426,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 2, 3, 4}, {-1,-1,-1,-1}, {1, 0, 2, 3})); // cpy not-contiguous
         }
     }
+    // upstream gap: F32 -> F16 copy into a strided destination view, and a different destination shape
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F16, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 0, 0, 0}, {0, 0, 0, 0}, false, {512, 2, 3, 4}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32, GGML_TYPE_F16, {256, 4, 3, 2}, {512, 2, 3, 2}));
     // SSM_SCAN state-store CPY into a gap-strided cache view (mem_size > n_seqs; common.copy_strided_dest_f32)
     test_cases.emplace_back(new test_ssm_scan_state_copy(GGML_TYPE_F32, 32, 4, 2, 1, 2, 1, 4));
     test_cases.emplace_back(new test_ssm_scan_state_copy(GGML_TYPE_F32, 32, 4, 2, 1, 2, 2, 4));
