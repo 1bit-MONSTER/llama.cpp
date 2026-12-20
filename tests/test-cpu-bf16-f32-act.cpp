@@ -11,7 +11,9 @@
 //     GGML_TYPE_BF16, and MUL_MAT / MUL_MAT_ID differ from the F32-activation reference because
 //     the activations round to BF16 (~2^-8);
 //   * a child with GGML_CPU_BF16_ACT_F32=1: vec_dot_type is GGML_TYPE_F32, and MUL_MAT and
-//     MUL_MAT_ID equal the F32-activation reference to F32 accumulation precision.
+//     MUL_MAT_ID equal the F32-activation reference to F32 accumulation precision;
+//   * a child with GGML_CPU_BF16_ACT_F32=0: the explicit-off spelling keeps the default traits
+//     (the variable is off only when unset, empty or "0").
 
 #include "bf16_f32_act.h"
 #include "ggml.h"
@@ -25,14 +27,10 @@
 #include <cstring>
 #include <vector>
 
-#if defined(_WIN32)
-int main() {
-    std::printf("test-cpu-bf16-f32-act: skipped (needs fork)\n");
-    return 0;
-}
-#else
+#if !defined(_WIN32)
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace {
 
@@ -202,31 +200,50 @@ MulMatId run_mul_mat_id() {
 } // namespace
 
 int main() {
-    // fork first: the variable is read once per process, so the child must not inherit a parent
-    // that already initialised the CPU tables
     fflush(stdout);
-    const pid_t pid = fork();
-    if (pid == 0) {
-        setenv("GGML_CPU_BF16_ACT_F32", "1", 1);
-        ggml_cpu_init();   // applies the trait override when the variable is set
-        check(ggml_get_type_traits_cpu(GGML_TYPE_BF16)->vec_dot_type == GGML_TYPE_F32,
-              "flag on: BF16 vec_dot_type is GGML_TYPE_F32");
-        check(ggml_cpu_bf16_f32_activations(), "flag on: ggml_cpu_bf16_f32_activations() is true");
-        const MulMat mm = run_mul_mat();
-        std::printf("child: MUL_MAT  vs f32 %.3g, vs bf16 %.3g\n", max_rel_diff(mm.out, mm.ref_f32), max_rel_diff(mm.out, mm.ref_bf16));
-        check(max_rel_diff(mm.out, mm.ref_f32) <= 1e-5,
-              "flag on: MUL_MAT equals the F32-activation reference");
-        const MulMatId mi = run_mul_mat_id();
-        std::printf("child: MUL_MAT_ID vs f32 %.3g, vs bf16 %.3g\n", max_rel_diff(mi.out, mi.ref_f32), max_rel_diff(mi.out, mi.ref_bf16));
-        check(max_rel_diff(mi.out, mi.ref_f32) <= 1e-5,
-              "flag on: MUL_MAT_ID equals the F32-activation reference");
-        fflush(stdout);
-        _exit(g_fail == 0 ? 0 : 1);
+#if defined(_WIN32)
+    std::printf("test-cpu-bf16-f32-act: the env-child arms are skipped on Windows (needs fork); kernel and default-path arms run\n");
+#else
+    // fork first: the variable is read once per process, so a child must not inherit a parent that
+    // already initialised the CPU tables. One child with =1 (the F32-activation path) and one with
+    // =0 (explicit off, keeps the default traits).
+    for (const char * val : { "1", "0" }) {
+        const pid_t pid = fork();
+        if (pid == 0) {
+            setenv("GGML_CPU_BF16_ACT_F32", val, 1);
+            ggml_cpu_init();   // applies the trait override when the variable is set
+            if (strcmp(val, "1") == 0) {
+                check(ggml_cpu_bf16_f32_activations(), "flag=1: ggml_cpu_bf16_f32_activations() is true");
+                check(ggml_get_type_traits_cpu(GGML_TYPE_BF16)->vec_dot_type == GGML_TYPE_F32,
+                      "flag=1: BF16 vec_dot_type is GGML_TYPE_F32");
+                const MulMat mm = run_mul_mat();
+                std::printf("child(flag=1): MUL_MAT  vs f32 %.3g, vs bf16 %.3g\n", max_rel_diff(mm.out, mm.ref_f32), max_rel_diff(mm.out, mm.ref_bf16));
+                check(max_rel_diff(mm.out, mm.ref_f32) <= 1e-5,
+                      "flag=1: MUL_MAT equals the F32-activation reference");
+                const MulMatId mi = run_mul_mat_id();
+                std::printf("child(flag=1): MUL_MAT_ID vs f32 %.3g, vs bf16 %.3g\n", max_rel_diff(mi.out, mi.ref_f32), max_rel_diff(mi.out, mi.ref_bf16));
+                check(max_rel_diff(mi.out, mi.ref_f32) <= 1e-5,
+                      "flag=1: MUL_MAT_ID equals the F32-activation reference");
+            } else {
+                check(!ggml_cpu_bf16_f32_activations(), "flag=0: ggml_cpu_bf16_f32_activations() is false");
+                check(ggml_get_type_traits_cpu(GGML_TYPE_BF16)->vec_dot_type == GGML_TYPE_BF16,
+                      "flag=0: BF16 vec_dot_type stays GGML_TYPE_BF16");
+            }
+            fflush(stdout);
+            _exit(g_fail == 0 ? 0 : 1);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              strcmp(val, "1") == 0 ? "flag=1 child passes" : "flag=0 child passes");
     }
-    int status = 0;
-    waitpid(pid, &status, 0);
-    check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "flag on (child with GGML_CPU_BF16_ACT_F32=1) passes");
-
+#endif
+    // default: the variable unset (or empty) keeps the BF16-activation path
+#if defined(_WIN32)
+    _putenv_s("GGML_CPU_BF16_ACT_F32", "");
+#else
+    unsetenv("GGML_CPU_BF16_ACT_F32");
+#endif
     check(!ggml_cpu_bf16_f32_activations(), "default: ggml_cpu_bf16_f32_activations() is false");
     ggml_cpu_init();
     check(ggml_get_type_traits_cpu(GGML_TYPE_BF16)->vec_dot_type == GGML_TYPE_BF16,
@@ -252,4 +269,3 @@ int main() {
     std::printf("test-cpu-bf16-f32-act: ok\n");
     return 0;
 }
-#endif

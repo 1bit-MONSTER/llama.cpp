@@ -1,3 +1,6 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
 // engine#3847 (owner decision 12-20): the BF16 GGUF + F32-activation CPU reference switch
 // ("method B"). Own file so the fork's diff against upstream stays one new pair of files plus
 // three lines in ggml-cpu.c / CMakeLists.
