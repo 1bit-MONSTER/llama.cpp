@@ -882,6 +882,10 @@ public:
         ggml_backend_tensor_set(pool_idxs,    pidx.data(), 0, ggml_nbytes(pool_idxs));
         ggml_backend_tensor_set(tail_idxs,    tidx.data(), 0, ggml_nbytes(tail_idxs));
         ggml_backend_tensor_set(new_pool_pos, ppos.data(), 0, ggml_nbytes(new_pool_pos));
+        if (keep) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(keep->buffer));
+            memset(keep->data, 0, ggml_nbytes(keep));
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -1005,6 +1009,13 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // padded as build_attn_inp_no_cache() does, the padded cells are never selected
     inp->n_kv  = GGML_PAD(n_tokens, 256);
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+
+    // the fused selection mask's all-zero base row, as in build_inp_kpool (the no-memory graph has no memory to fill it)
+    if (cparams.fused_top_k_mask) {
+        inp->keep = ggml_new_tensor_1d(ctx0, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, inp->n_kv);
+        ggml_set_input(inp->keep);
+        ggml_build_forward_expand(gf, inp->keep);
+    }
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
