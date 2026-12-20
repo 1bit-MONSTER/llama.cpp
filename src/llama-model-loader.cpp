@@ -2014,6 +2014,11 @@ void llama_model_loader::prepare_c1_load() {
                     "C1_G16 tensor '%s' (ggml type %d) has K=%lld, expected %lld (engine#3853)",
                     it.first.c_str(), (int) t->type, (long long) k, (long long) want_k));
         }
+        if (t->ne[3] != 1) {
+            throw std::runtime_error(format(
+                    "C1_G16 tensor '%s' has ne[3]=%lld, expected 1 (engine#3853)",
+                    it.first.c_str(), (long long) t->ne[3]));
+        }
         const std::string base = it.first.substr(0, it.first.find_last_of('.'));
         const auto rows_it  = weights_map.find(base + ".c1_rows");
         const auto table_it = weights_map.find(base + ".c1_table");
