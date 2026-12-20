@@ -608,6 +608,10 @@ endif()
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 llama_test(test-backend-ops NAME test-backend-ops-selftest ARGS --selftest)
 
+# engine#3847: GGML_CPU_BF16_ACT_F32 -- BF16 MUL_MAT / MUL_MAT_ID on F32 activations (CPU)
+llama_build(test-cpu-bf16-f32-act.cpp LINK ggml)
+llama_test(test-cpu-bf16-f32-act NAME test-cpu-bf16-f32-act)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
