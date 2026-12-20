@@ -883,6 +883,9 @@
   },
   {
    "path": "ops/copy_strided_dest_f32.loom"
+  },
+  {
+   "path": "ops/rmsnorm_f32_general.loom"
   }
  ],
  "exports": [
@@ -16099,6 +16102,65 @@
    "compile_dependencies": [
     "motifs/elementwise/binary_apply.loom"
    ]
+  },
+  {
+   "name": "ggml_rmsnorm_f32_general",
+   "family": "loom_libs",
+   "symbol": "ggml_rmsnorm_f32_general",
+   "source": "ops/rmsnorm_f32_general.loom",
+   "workload_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    },
+    {
+     "name": "hidden_size",
+     "type": "index"
+    },
+    {
+     "name": "ne1",
+     "type": "index"
+    },
+    {
+     "name": "ne2",
+     "type": "index"
+    },
+    {
+     "name": "stride1",
+     "type": "index"
+    },
+    {
+     "name": "stride2",
+     "type": "index"
+    },
+    {
+     "name": "stride3",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "input",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/rmsnorm_f32_general.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
   }
  ],
  "link_modules": [

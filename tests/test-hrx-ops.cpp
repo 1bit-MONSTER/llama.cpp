@@ -1132,6 +1132,38 @@ static void run_rmsnorm_support_checks() {
     const ggml::hrx::GraphSupportResult wrong_weight_support = executor.can_execute(*wrong_weight_graph);
     REQUIRE(!wrong_weight_support.supported);
 
+    // general RMS_NORM route: hidden < 64, hidden not a multiple of 64, a non-uniform
+    // strided view, and epsilon == 0 are served by ggml_rmsnorm_f32_general; the
+    // multiple-of-64 contiguous shape above still routes to ggml_rmsnorm_f32.
+    struct GeneralCase {
+        const char *       name;
+        ggml_tensor *      input;
+        float              epsilon;
+    };
+    auto check_general = [&](const GeneralCase & c) {
+        ggml_tensor * out = ggml_rms_norm(ctx, c.input, c.epsilon);
+        REQUIRE(out != nullptr);
+        ggml_cgraph * g = ggml_new_graph(ctx);
+        REQUIRE(g != nullptr);
+        ggml_build_forward_expand(g, out);
+        const ggml::hrx::GraphSupportResult sup = executor.can_execute(*g);
+        REQUIRE(sup.supported);
+        REQUIRE(sup.status.success());
+        require_kernel_subsequence(scheduled_kernel_sequence(g), { "loom_libs:ggml_rmsnorm_f32_general" });
+    };
+    check_general({ "hidden33", ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 33, 3), 1.0e-5f });
+    check_general({ "hidden1", ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 7), 1.0e-5f });
+    check_general({ "hidden65", ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 65, 3), 1.0e-5f });
+    check_general({ "hidden1025", ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1025, 2), 1.0e-5f });
+    check_general({ "epsilon0", ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 4), 0.0f });
+    ggml_tensor * nonuniform_base = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 33, 3, 5, 2);
+    REQUIRE(nonuniform_base != nullptr);
+    ggml_tensor * nonuniform_view = ggml_view_4d(ctx, nonuniform_base, 33, 2, 2, 1,
+                                                 nonuniform_base->nb[1], nonuniform_base->nb[2],
+                                                 nonuniform_base->nb[3], 0);
+    REQUIRE(nonuniform_view != nullptr);
+    check_general({ "nonuniform_view", nonuniform_view, 1.0e-5f });
+
     ggml_free(ctx);
 }
 
@@ -1563,9 +1595,10 @@ static void run_rmsnorm_gate_cpu_reference_case(int64_t hidden_size,
     ggml_backend_free(hrx);
 }
 
-static void run_rmsnorm_cpu_reference_case(int64_t hidden_size = 256,
-                                           int64_t token_count = 4,
-                                           float   epsilon     = 1.0e-5f) {
+static void run_rmsnorm_cpu_reference_case(int64_t      hidden_size = 256,
+                                           int64_t      token_count = 4,
+                                           float        epsilon     = 1.0e-5f,
+                                           const char * expected_kernel = "loom_libs:ggml_rmsnorm_f32") {
     ggml_backend_t cpu_backend = init_cpu_backend();
     ggml_backend_t hrx_backend = ggml_backend_hrx_init(0);
     REQUIRE(hrx_backend != nullptr);
@@ -1595,7 +1628,7 @@ static void run_rmsnorm_cpu_reference_case(int64_t hidden_size = 256,
     ggml_build_forward_expand(cpu_graph, cpu_output);
     ggml_build_forward_expand(hrx_graph, hrx_output);
 
-    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { "loom_libs:ggml_rmsnorm_f32" });
+    require_kernel_subsequence(scheduled_kernel_sequence(hrx_graph), { expected_kernel });
 
     ggml_backend_buffer_t cpu_buffer = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu_backend);
     ggml_backend_buffer_t hrx_buffer = ggml_backend_alloc_ctx_tensors(hrx_ctx, hrx_backend);
@@ -9337,6 +9370,18 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_rmsnorm_cpu_reference_case(); });
     add(suite, "rmsnorm.3840.18.1.0e-6f",
         [=] { run_rmsnorm_cpu_reference_case(3840, 18, 1.0e-6f); });
+    add(suite, "rmsnorm.general.hidden33.tokens5",
+        [=] { run_rmsnorm_cpu_reference_case(33, 5, 1.0e-5f, "loom_libs:ggml_rmsnorm_f32_general"); });
+    add(suite, "rmsnorm.general.hidden1.tokens7",
+        [=] { run_rmsnorm_cpu_reference_case(1, 7, 1.0e-5f, "loom_libs:ggml_rmsnorm_f32_general"); });
+    add(suite, "rmsnorm.general.hidden65.tokens3",
+        [=] { run_rmsnorm_cpu_reference_case(65, 3, 1.0e-5f, "loom_libs:ggml_rmsnorm_f32_general"); });
+    add(suite, "rmsnorm.general.hidden129.tokens3",
+        [=] { run_rmsnorm_cpu_reference_case(129, 3, 1.0e-5f, "loom_libs:ggml_rmsnorm_f32_general"); });
+    add(suite, "rmsnorm.general.hidden1025.tokens2",
+        [=] { run_rmsnorm_cpu_reference_case(1025, 2, 1.0e-5f, "loom_libs:ggml_rmsnorm_f32_general"); });
+    add(suite, "rmsnorm.general.epsilon0.hidden256.tokens4",
+        [=] { run_rmsnorm_cpu_reference_case(256, 4, 0.0f, "loom_libs:ggml_rmsnorm_f32_general"); });
     add(suite, "strided_rmsnorm.2",
         [=] { run_strided_rmsnorm_cpu_reference_case(2); });
     add(suite, "strided_rmsnorm.23",
