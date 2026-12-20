@@ -1,24 +1,36 @@
 // Copyright 2026 bong-water-water-bong
 // SPDX-License-Identifier: Apache-2.0
 //
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
 // engine#3847 (owner decision 12-20): GGML_CPU_BF16_ACT_F32 -- BF16 MUL_MAT / MUL_MAT_ID on the
 // CPU keep F32 activations ("method B": a BF16 GGUF read this way is an F32-activation CPU
 // reference without a whole-F32 checkpoint).
 //
-//   * the kernel: ggml_vec_dot_bf16_f32(w, y) is the F32 dot of the widened BF16 weight and the
-//     F32 activation, for n below and above the 1024-element chunk (F32 accumulation precision);
-//   * the default CPU path (variable unset, this process): vec_dot_type for BF16 stays
-//     GGML_TYPE_BF16, and MUL_MAT / MUL_MAT_ID differ from the F32-activation reference because
-//     the activations round to BF16 (~2^-8);
-//   * a child with GGML_CPU_BF16_ACT_F32=1: vec_dot_type is GGML_TYPE_F32, and MUL_MAT and
-//     MUL_MAT_ID equal the F32-activation reference to F32 accumulation precision;
-//   * a child with GGML_CPU_BF16_ACT_F32=0: the explicit-off spelling keeps the default traits
+// The test goes through the public backend API only (ggml_backend_load_all +
+// ggml_backend_init_by_type(CPU)): a Windows build may ship the CPU backend as DL variants with no
+// linkable ggml-cpu library, so no ggml-cpu symbol is referenced from here.
+//
+//   * the default CPU path (variable unset, this process): MUL_MAT (k=256 and k=1500, the latter
+//     crossing the 1024-element vec_dot chunk) and MUL_MAT_ID equal the reference with the
+//     activations rounded to BF16, and differ from the F32-activation reference (~2e-4);
+//   * a child with GGML_CPU_BF16_ACT_F32=1: the same three computations equal the F32-activation
+//     reference to F32 accumulation precision;
+//   * a child with GGML_CPU_BF16_ACT_F32=0: the explicit-off spelling keeps the default path
 //     (the variable is off only when unset, empty or "0").
 
-#include "bf16_f32_act.h"
 #include "ggml.h"
 #include "ggml-backend.h"
-#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <cmath>
@@ -70,24 +82,10 @@ double max_rel_diff(const std::vector<float> & got, const std::vector<double> & 
     return worst;
 }
 
-// 1. the kernel itself: n crossing the 1024-element chunk (1500 = 1024 + 476)
-void test_kernel() {
-    const int n = 1500;
-    std::vector<ggml_bf16_t> w(static_cast<size_t>(n), ggml_bf16_t{0});
-    std::vector<float> y(static_cast<size_t>(n), 0.0f);
-    std::vector<double> ref(static_cast<size_t>(n), 0.0);
-    double s = 0.0;
-    for (int i = 0; i < n; ++i) {
-        w[size_t(i)].bits = bf16_bits(weight_value(i));
-        y[size_t(i)] = act_value(i);
-        s += double(bf16_to_f32(w[size_t(i)].bits)) * double(y[size_t(i)]);
-    }
-    float got = 0.0f;
-    ggml_vec_dot_bf16_f32(n, &got, 0, w.data(), 0, y.data(), 0, 1);
-    const double rel = std::fabs(double(got) - s) / std::fabs(s);
-    check(rel <= 1e-6, "ggml_vec_dot_bf16_f32 matches the F32 dot of the widened weight and F32 activations");
-    if (rel > 1e-6) std::printf("  rel %.3g (got %.7g want %.7g)\n", rel, double(got), s);
-    (void) ref;
+ggml_backend_t cpu_backend() {
+    ggml_backend_load_all();
+    ggml_backend_t b = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    return b;
 }
 
 struct MulMat {
@@ -96,12 +94,11 @@ struct MulMat {
     std::vector<double> ref_bf16; // BF16-rounded activations (the default path)
 };
 
-MulMat run_mul_mat() {
-    const int64_t k = 256, m = 4, n = 3;
-    std::vector<uint16_t> w(size_t(m * k));
+MulMat run_mul_mat(int64_t k, int64_t m, int64_t n) {
+    std::vector<uint16_t> w(static_cast<size_t>(m * k));
     for (int64_t r = 0; r < m; ++r)
         for (int64_t i = 0; i < k; ++i) w[size_t(r * k + i)] = bf16_bits(weight_value(r * 31 + i));
-    std::vector<float> x(size_t(n * k));
+    std::vector<float> x(static_cast<size_t>(n * k));
     for (int64_t c = 0; c < n; ++c)
         for (int64_t i = 0; i < k; ++i) x[size_t(c * k + i)] = act_value(c * 17 + i);
 
@@ -112,7 +109,9 @@ MulMat run_mul_mat() {
     ggml_tensor * out = ggml_mul_mat(ctx, a, b);
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
-    ggml_backend_t backend = ggml_backend_cpu_init();
+    ggml_backend_t backend = cpu_backend();
+    check(backend != nullptr, "host has a CPU backend");
+    if (backend == nullptr) { ggml_free(ctx); return MulMat{}; }
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
     ggml_backend_tensor_set(a, w.data(), 0, w.size() * sizeof(uint16_t));
     ggml_backend_tensor_set(b, x.data(), 0, x.size() * sizeof(float));
@@ -150,12 +149,12 @@ struct MulMatId {
 MulMatId run_mul_mat_id() {
     const int64_t k = 64, rows = 4, n_experts = 3, n_tokens = 3;
     const int32_t ids_val[n_tokens] = { 2, 0, 1 };
-    std::vector<uint16_t> w(size_t(rows * n_experts * k));
+    std::vector<uint16_t> w(static_cast<size_t>(rows * n_experts * k));
     for (int64_t e = 0; e < n_experts; ++e)
         for (int64_t r = 0; r < rows; ++r)
             for (int64_t i = 0; i < k; ++i)
                 w[size_t(i + k * (r + rows * e))] = bf16_bits(weight_value(e * 53 + r * 19 + i));
-    std::vector<float> x(size_t(k * n_tokens));
+    std::vector<float> x(static_cast<size_t>(k * n_tokens));
     for (int64_t t = 0; t < n_tokens; ++t)
         for (int64_t i = 0; i < k; ++i) x[size_t(i + k * t)] = act_value(t * 23 + i);
 
@@ -167,7 +166,9 @@ MulMatId run_mul_mat_id() {
     ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
-    ggml_backend_t backend = ggml_backend_cpu_init();
+    ggml_backend_t backend = cpu_backend();
+    check(backend != nullptr, "host has a CPU backend");
+    if (backend == nullptr) { ggml_free(ctx); return MulMatId{}; }
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
     ggml_backend_tensor_set(as, w.data(), 0, w.size() * sizeof(uint16_t));
     ggml_backend_tensor_set(b, x.data(), 0, x.size() * sizeof(float));
@@ -197,37 +198,55 @@ MulMatId run_mul_mat_id() {
     return r;
 }
 
+// --- the arms ---------------------------------------------------------------
+
+// GGML_CPU_BF16_ACT_F32=1 child: the three computations match the F32-activation reference
+void arm_flag_on() {
+    const MulMat mm = run_mul_mat(256, 4, 3);
+    std::printf("flag=1: MUL_MAT(k=256)  vs f32 %.3g, vs bf16 %.3g\n", max_rel_diff(mm.out, mm.ref_f32), max_rel_diff(mm.out, mm.ref_bf16));
+    check(max_rel_diff(mm.out, mm.ref_f32) <= 1e-5, "flag=1: MUL_MAT(k=256) equals the F32-activation reference");
+    const MulMat mk = run_mul_mat(1500, 2, 2);
+    std::printf("flag=1: MUL_MAT(k=1500) vs f32 %.3g, vs bf16 %.3g\n", max_rel_diff(mk.out, mk.ref_f32), max_rel_diff(mk.out, mk.ref_bf16));
+    check(max_rel_diff(mk.out, mk.ref_f32) <= 1e-4, "flag=1: MUL_MAT(k=1500, across the 1024-chunk) equals the F32-activation reference");
+    const MulMatId mi = run_mul_mat_id();
+    std::printf("flag=1: MUL_MAT_ID        vs f32 %.3g, vs bf16 %.3g\n", max_rel_diff(mi.out, mi.ref_f32), max_rel_diff(mi.out, mi.ref_bf16));
+    check(max_rel_diff(mi.out, mi.ref_f32) <= 1e-5, "flag=1: MUL_MAT_ID equals the F32-activation reference");
+}
+
+// default arm (unset, or explicitly "0"): the activations round to BF16
+void arm_default(const char * tag) {
+    const MulMat mm = run_mul_mat(256, 4, 3);
+    std::printf("%s: MUL_MAT(k=256)  vs bf16 %.3g, vs f32 %.3g\n", tag, max_rel_diff(mm.out, mm.ref_bf16), max_rel_diff(mm.out, mm.ref_f32));
+    check(max_rel_diff(mm.out, mm.ref_bf16) <= 1e-5, "default: MUL_MAT(k=256) equals the BF16-activation reference");
+    check(max_rel_diff(mm.out, mm.ref_f32) > 1e-4, "default: MUL_MAT(k=256) differs from the F32-activation reference");
+    const MulMat mk = run_mul_mat(1500, 2, 2);
+    std::printf("%s: MUL_MAT(k=1500) vs bf16 %.3g, vs f32 %.3g\n", tag, max_rel_diff(mk.out, mk.ref_bf16), max_rel_diff(mk.out, mk.ref_f32));
+    check(max_rel_diff(mk.out, mk.ref_bf16) <= 1e-4, "default: MUL_MAT(k=1500) equals the BF16-activation reference");
+    check(max_rel_diff(mk.out, mk.ref_f32) > 1e-4, "default: MUL_MAT(k=1500) differs from the F32-activation reference");
+    const MulMatId mi = run_mul_mat_id();
+    std::printf("%s: MUL_MAT_ID        vs bf16 %.3g, vs f32 %.3g\n", tag, max_rel_diff(mi.out, mi.ref_bf16), max_rel_diff(mi.out, mi.ref_f32));
+    check(max_rel_diff(mi.out, mi.ref_bf16) <= 1e-5, "default: MUL_MAT_ID equals the BF16-activation reference");
+    check(max_rel_diff(mi.out, mi.ref_f32) > 1e-4, "default: MUL_MAT_ID differs from the F32-activation reference");
+}
+
 } // namespace
 
 int main() {
     fflush(stdout);
 #if defined(_WIN32)
-    std::printf("test-cpu-bf16-f32-act: the env-child arms are skipped on Windows (needs fork); kernel and default-path arms run\n");
+    std::printf("test-cpu-bf16-f32-act: the env-child arms are skipped on Windows (needs fork); the default-path arm runs\n");
 #else
     // fork first: the variable is read once per process, so a child must not inherit a parent that
     // already initialised the CPU tables. One child with =1 (the F32-activation path) and one with
-    // =0 (explicit off, keeps the default traits).
+    // =0 (explicit off, keeps the default path).
     for (const char * val : { "1", "0" }) {
         const pid_t pid = fork();
         if (pid == 0) {
             setenv("GGML_CPU_BF16_ACT_F32", val, 1);
-            ggml_cpu_init();   // applies the trait override when the variable is set
             if (strcmp(val, "1") == 0) {
-                check(ggml_cpu_bf16_f32_activations(), "flag=1: ggml_cpu_bf16_f32_activations() is true");
-                check(ggml_get_type_traits_cpu(GGML_TYPE_BF16)->vec_dot_type == GGML_TYPE_F32,
-                      "flag=1: BF16 vec_dot_type is GGML_TYPE_F32");
-                const MulMat mm = run_mul_mat();
-                std::printf("child(flag=1): MUL_MAT  vs f32 %.3g, vs bf16 %.3g\n", max_rel_diff(mm.out, mm.ref_f32), max_rel_diff(mm.out, mm.ref_bf16));
-                check(max_rel_diff(mm.out, mm.ref_f32) <= 1e-5,
-                      "flag=1: MUL_MAT equals the F32-activation reference");
-                const MulMatId mi = run_mul_mat_id();
-                std::printf("child(flag=1): MUL_MAT_ID vs f32 %.3g, vs bf16 %.3g\n", max_rel_diff(mi.out, mi.ref_f32), max_rel_diff(mi.out, mi.ref_bf16));
-                check(max_rel_diff(mi.out, mi.ref_f32) <= 1e-5,
-                      "flag=1: MUL_MAT_ID equals the F32-activation reference");
+                arm_flag_on();
             } else {
-                check(!ggml_cpu_bf16_f32_activations(), "flag=0: ggml_cpu_bf16_f32_activations() is false");
-                check(ggml_get_type_traits_cpu(GGML_TYPE_BF16)->vec_dot_type == GGML_TYPE_BF16,
-                      "flag=0: BF16 vec_dot_type stays GGML_TYPE_BF16");
+                arm_default("flag=0");
             }
             fflush(stdout);
             _exit(g_fail == 0 ? 0 : 1);
@@ -244,23 +263,7 @@ int main() {
 #else
     unsetenv("GGML_CPU_BF16_ACT_F32");
 #endif
-    check(!ggml_cpu_bf16_f32_activations(), "default: ggml_cpu_bf16_f32_activations() is false");
-    ggml_cpu_init();
-    check(ggml_get_type_traits_cpu(GGML_TYPE_BF16)->vec_dot_type == GGML_TYPE_BF16,
-          "default: BF16 vec_dot_type stays GGML_TYPE_BF16");
-    test_kernel();
-    const MulMat mm = run_mul_mat();
-    std::printf("parent: MUL_MAT  vs bf16 %.3g, vs f32 %.3g\n", max_rel_diff(mm.out, mm.ref_bf16), max_rel_diff(mm.out, mm.ref_f32));
-    check(max_rel_diff(mm.out, mm.ref_bf16) <= 1e-5,
-          "default: MUL_MAT equals the BF16-activation reference");
-    check(max_rel_diff(mm.out, mm.ref_f32) > 1e-4,
-          "default: MUL_MAT differs from the F32-activation reference (activations round to BF16)");
-    const MulMatId mi = run_mul_mat_id();
-    std::printf("parent: MUL_MAT_ID vs bf16 %.3g, vs f32 %.3g\n", max_rel_diff(mi.out, mi.ref_bf16), max_rel_diff(mi.out, mi.ref_f32));
-    check(max_rel_diff(mi.out, mi.ref_bf16) <= 1e-5,
-          "default: MUL_MAT_ID equals the BF16-activation reference");
-    check(max_rel_diff(mi.out, mi.ref_f32) > 1e-4,
-          "default: MUL_MAT_ID differs from the F32-activation reference");
+    arm_default("default");
 
     if (g_fail != 0) {
         std::printf("FAILED: %d\n", g_fail);
