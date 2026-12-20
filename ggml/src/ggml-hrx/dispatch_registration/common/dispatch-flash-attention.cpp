@@ -439,7 +439,8 @@ static void add_flash_attention_compile_parameters(KernelSpecialization & kernel
                                                    bool                   apply_gate,
                                                    int64_t                gate_stride_head,
                                                    int64_t                gate_stride_token,
-                                                   int64_t                value_stride) {
+                                                   int64_t                value_stride,
+                                                   bool                   apply_sink) {
     kernel.compile_parameters.emplace("ggml.flash_attention.query_head_count", to_config_value(query_head_count));
     kernel.compile_parameters.emplace("ggml.flash_attention.key_value_head_count",
                                       to_config_value(key_value_head_count));
@@ -450,6 +451,7 @@ static void add_flash_attention_compile_parameters(KernelSpecialization & kernel
     kernel.compile_parameters.emplace("ggml.flash_attention.apply_gate", apply_gate ? "1" : "0");
     kernel.compile_parameters.emplace("ggml.flash_attention.gate_stride_head", to_config_value(gate_stride_head));
     kernel.compile_parameters.emplace("ggml.flash_attention.gate_stride_token", to_config_value(gate_stride_token));
+    kernel.compile_parameters.emplace("ggml.flash_attention.apply_sink", apply_sink ? "1" : "0");
 }
 
 static const GraphNode * single_consumer_with_op(const Graph & graph, ValueId value, ggml_op op) {
@@ -521,6 +523,11 @@ static DispatchBinding prepare_flash_attention_value(const DispatchMatchContext 
 }
 
 static bool match_flash_attention_gate_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
+    // A gate node has four inputs; a fifth input is the attention sink (engine#3849) and belongs to the plain matcher,
+    // which folds it into the kernel's normalisation.
+    if (context.root_node->inputs.size() != 4) {
+        return false;
+    }
     const FlashAttentionMatch match = match_flash_attention_f32_f16(context.graph, context.root_node);
     if (!match.matched() || match.output_layout == nullptr || match.output_layout->op != GGML_OP_RESHAPE) {
         return false;
@@ -593,13 +600,14 @@ static bool match_flash_attention_gate_dispatch(const DispatchMatchContext & con
                                            match.qk_head_size, match.value_head_size, match.attention_scale, true,
                                            static_cast<int64_t>(raw_gate->nb[1] / sizeof(float)),
                                            static_cast<int64_t>(raw_gate->nb[2] / sizeof(float)),
-                                           static_cast<int64_t>(match.value->nb[1] / sizeof(ggml_fp16_t)));
+                                           static_cast<int64_t>(match.value->nb[1] / sizeof(ggml_fp16_t)), false);
     dispatch.bindings.push_back({ match.query->id, 0, match.query->byte_count });
     dispatch.bindings.push_back({ match.key->id, 0, match.key->byte_count });
     dispatch.bindings.push_back(prepare_flash_attention_value(context, match, dispatch_match, dispatch.kernel));
     dispatch.bindings.push_back({ match.mask->id, 0, match.mask->byte_count });
     dispatch.bindings.push_back({ raw_gate->id, 0, raw_gate->byte_count });
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    dispatch.bindings.push_back({ match.query->id, 0, match.query->byte_count });
     return append_query_chunked_dispatches(
         dispatch, match.query_token_count, flash_attention_query_chunk_tokens(match.key_value_token_count),
         { { 0, match.query->nb[1] },
@@ -616,19 +624,32 @@ static bool match_flash_attention_f32_f16_dispatch(const DispatchMatchContext & 
         return false;
     }
 
+    // A fifth input is the attention sink (attention_sinks_supported, checked by the matcher). Fold it into this
+    // kernel's normalisation (apply_sink = 1, the sink values bound as the seventh buffer) instead of appending the
+    // separate attention_sink rescale dispatch, which recomputes the whole QK score pass for the row max and sum
+    // (engine#3849). Four-input nodes leave apply_sink = 0 with a dummy seventh binding and are unchanged.
+    const bool    fused_sink = context.root_node->inputs.size() == 5;
+    const Value * sinks      = fused_sink ? graph_value(context.graph, context.root_node->inputs[4]) : nullptr;
+    if (fused_sink && sinks == nullptr) {
+        return false;
+    }
+
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(kFlashAttentionF32F16WmmaKernel);
     dispatch.kernel.integer_parameters.emplace("query_token_count", match.query_token_count);
     dispatch.kernel.integer_parameters.emplace("key_value_token_count", match.key_value_token_count);
     add_flash_attention_compile_parameters(dispatch.kernel, match.query_head_count, match.key_value_head_count,
                                            match.qk_head_size, match.value_head_size, match.attention_scale, false, 1,
-                                           1, static_cast<int64_t>(match.value->nb[1] / sizeof(ggml_fp16_t)));
+                                           1, static_cast<int64_t>(match.value->nb[1] / sizeof(ggml_fp16_t)),
+                                           fused_sink);
     dispatch.bindings.push_back({ match.query->id, 0, match.query->byte_count });
     dispatch.bindings.push_back({ match.key->id, 0, match.key->byte_count });
     dispatch.bindings.push_back(prepare_flash_attention_value(context, match, dispatch_match, dispatch.kernel));
     dispatch.bindings.push_back({ match.mask->id, 0, match.mask->byte_count });
     dispatch.bindings.push_back({ match.query->id, 0, match.query->byte_count });
     dispatch.bindings.push_back({ match.output->id, 0, match.output->byte_count });
+    dispatch.bindings.push_back(fused_sink ? DispatchBinding{ sinks->id, 0, sinks->byte_count } :
+                                            DispatchBinding{ match.query->id, 0, match.query->byte_count });
 
     dispatch_match.covered_nodes.push_back(context.root_index);
     if (match.output_layout != nullptr) {
@@ -644,10 +665,6 @@ static bool match_flash_attention_f32_f16_dispatch(const DispatchMatchContext & 
               { 4, match.query->nb[1] },
               { 5, match.output->nb[2] } },
             "query_token_count", dispatch_match)) {
-        return false;
-    }
-    if (context.root_node->inputs.size() == 5 &&
-        !append_attention_sink_dispatch(context.graph, *context.root_node, dispatch_match)) {
         return false;
     }
     return true;

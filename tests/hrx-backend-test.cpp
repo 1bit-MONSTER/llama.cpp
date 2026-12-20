@@ -5091,7 +5091,8 @@ static void schedule_flash_attention_command(ggml_context * ctx,
                                              int64_t        qk_head_size    = kQwenFlashHeadSize,
                                              int64_t        value_head_size = kQwenFlashHeadSize,
                                              float          scale           = 1.0f / std::sqrt(128.0f),
-                                             bool           transposed_value = false) {
+                                             bool           transposed_value = false,
+                                             bool           fused_sink       = false) {
     ggml_cgraph * graph = ggml_new_graph(ctx);
     REQUIRE(graph != nullptr);
     ggml_build_forward_expand(graph, output);
@@ -5126,7 +5127,8 @@ static void schedule_flash_attention_command(ggml_context * ctx,
     } else {
     REQUIRE(dispatch.kernel.integer_parameters.at("query_token_count") == query_token_count);
     REQUIRE(dispatch.kernel.integer_parameters.at("key_value_token_count") == key_value_token_count);
-    REQUIRE(dispatch.bindings.size() == 6);
+    // engine#3849: the attention sink is an optional seventh binding (sinks; a dummy query when apply_sink = 0).
+    REQUIRE(dispatch.bindings.size() == 7);
     require_compile_parameter(dispatch, (std::string(config_prefix) + "query_head_count").c_str(),
                               std::to_string(query_head_count));
     require_compile_parameter(dispatch, (std::string(config_prefix) + "key_value_head_count").c_str(),
@@ -5138,6 +5140,12 @@ static void schedule_flash_attention_command(ggml_context * ctx,
         require_compile_parameter(dispatch, "ggml.flash_attention.apply_gate", "0");
         require_compile_parameter(dispatch, "ggml.flash_attention.gate_stride_head", "1");
         require_compile_parameter(dispatch, "ggml.flash_attention.gate_stride_token", "1");
+        // engine#3849: the attention sink (a fifth input) is folded into the kernel's normalisation: apply_sink = 1
+        // with the sink values as the seventh binding, and no separate attention_sink rescale dispatch.
+        require_compile_parameter(dispatch, "ggml.flash_attention.apply_sink", fused_sink ? "1" : "0");
+        if (fused_sink) {
+            REQUIRE(dispatch.bindings[6].value != dispatch.bindings[0].value);
+        }
     } else {
         require_compile_parameter(dispatch, "qwen3_moe.workload.token_capacity", std::to_string(query_token_count));
     }
@@ -5168,9 +5176,10 @@ static void schedule_flash_attention_command(ggml_context * ctx,
     REQUIRE(commands.valid());
     REQUIRE(commands.commands.size() == (transposed_value ? 2 : 1));
     REQUIRE(command_program_verifies(commands));
-    // the strided MLA kernel binds five values (no gate); the flash kernels bind six (#445 row
-    // qwen_flash_attention_dispatch, ACCEPT: the route moved, the shape of the command follows it).
-    REQUIRE(commands.commands.back().bindings.size() == (strided_attention ? 5 : 6));
+    // the strided MLA kernel binds five values (no gate); the flash kernels bind seven (#445 row
+    // qwen_flash_attention_dispatch, ACCEPT: the route moved, the shape of the command follows it; engine#3849 adds
+    // the optional sink slot).
+    REQUIRE(commands.commands.back().bindings.size() == (strided_attention ? 5 : 7));
     REQUIRE(commands.commands.back().bindings[0].name == "query");
     REQUIRE(commands.commands.back().bindings[1].name == "key");
     REQUIRE(commands.commands.back().bindings[2].name == "value");
@@ -5178,6 +5187,7 @@ static void schedule_flash_attention_command(ggml_context * ctx,
     if (!strided_attention) {
         REQUIRE(commands.commands.back().bindings[4].name == "gate");
         REQUIRE(commands.commands.back().bindings[5].name == "output");
+        REQUIRE(commands.commands.back().bindings[6].name == "sinks");
     } else {
         REQUIRE(commands.commands.back().bindings[4].name == "output");
     }
@@ -5353,6 +5363,18 @@ static void run_qwen_flash_attention_dispatch_checks() {
             1.0f / std::sqrt(static_cast<float>(qk_head_size)), value_head_size);
         schedule_common_flash_attention_command(ctx, output, 23, 256, 40, 40, qk_head_size, value_head_size,
                                                 1.0f / std::sqrt(static_cast<float>(qk_head_size)));
+        REQUIRE(unsetenv(kDisableQwenDispatchEnv) == 0);
+    }
+    {
+        // engine#3849: a five-input FLASH_ATTN_EXT node (attention sinks, DeepSeek-V4) is one fused dispatch:
+        // apply_sink = 1 and the sinks tensor bound as the seventh (sinks) binding; the separate attention_sink
+        // rescale dispatch, which recomputed the whole QK score pass, is not scheduled.
+        REQUIRE(setenv(kDisableQwenDispatchEnv, "1", 1) == 0);
+        ggml_tensor * output = build_qwen_flash_attention_graph(ctx, 16, 16, 4, 2, GGML_TYPE_F32, GGML_TYPE_F16, true,
+                                                                true);
+        schedule_flash_attention_command(ctx, output, "loom_libs:ggml_flash_attention_f32_f16_wmma",
+                                         "ggml.flash_attention.", 16, 16, 4, 2, kQwenFlashHeadSize,
+                                         kQwenFlashHeadSize, 1.0f / std::sqrt(128.0f), false, true);
         REQUIRE(unsetenv(kDisableQwenDispatchEnv) == 0);
     }
     {

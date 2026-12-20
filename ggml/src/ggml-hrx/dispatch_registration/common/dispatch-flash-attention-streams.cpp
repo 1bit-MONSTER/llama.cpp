@@ -236,13 +236,17 @@ static bool match_flash_attention_streams_dispatch(const DispatchMatchContext & 
         cp.emplace("ggml.flash_attention.apply_gate", "0");
         cp.emplace("ggml.flash_attention.gate_stride_head", "1");
         cp.emplace("ggml.flash_attention.gate_stride_token", "1");
-        // binding order of the kernel: query, key, value, mask, gate (unused: the query again), output
+        // The streams path keeps the separate per-stream sink rescale (append_attention_sink_streams_dispatches below),
+        // so the kernel runs unsunk: apply_sink = 0 with the sink slot bound to the query as a dummy.
+        cp.emplace("ggml.flash_attention.apply_sink", "0");
+        // binding order of the kernel: query, key, value, mask, gate (unused: the query again), output, sinks (unused)
         dispatch.bindings.push_back({ match.query->id, stream * match.query->nb[3], q_bytes });
         dispatch.bindings.push_back({ match.key->id, stream * match.key->nb[3], k_bytes });
         dispatch.bindings.push_back({ match.value->id, stream * match.value->nb[3], v_bytes });
         dispatch.bindings.push_back({ match.mask->id, stream * match.mask->nb[3], m_bytes });
         dispatch.bindings.push_back({ match.query->id, stream * match.query->nb[3], q_bytes });
         dispatch.bindings.push_back({ match.output->id, stream * match.output->nb[3], o_bytes });
+        dispatch.bindings.push_back({ match.query->id, stream * match.query->nb[3], q_bytes });
         if (!append_query_chunked_dispatches(dispatch, match.query_token_count, query_chunk_tokens(kMaxQueryTokens),
                                              { { 0, match.query->nb[1] },
                                                { 3, match.mask->nb[1] },

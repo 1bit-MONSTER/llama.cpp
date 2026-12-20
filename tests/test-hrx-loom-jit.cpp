@@ -175,6 +175,7 @@ static std::map<std::string, std::string> flash_attention_config(const char * qu
         { "ggml.flash_attention.apply_gate",           "0"                  },
         { "ggml.flash_attention.gate_stride_head",     "1"                  },
         { "ggml.flash_attention.gate_stride_token",    "1"                  },
+        { "ggml.flash_attention.apply_sink",           "0"                  },
     };
 }
 
@@ -191,6 +192,7 @@ static std::map<std::string, std::string> flash_attention_decode_base_config(con
         { "ggml.flash_attention.apply_gate",           "0"                  },
         { "ggml.flash_attention.gate_stride_head",     head_size            },
         { "ggml.flash_attention.gate_stride_token",    head_size            },
+        { "ggml.flash_attention.apply_sink",           "0"                  },
     };
 }
 
