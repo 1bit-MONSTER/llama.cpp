@@ -141,6 +141,23 @@ struct llama_model_loader {
     // run once the tensor index is built: a converted tensor needs its own buffer (never a mapping), and the
     // load is refused when the F16 table would not fit in the memory actually available
     void prepare_rocmfp4_load();
+
+    // C1_G16 (types 45/46, engine#3853): decode each expert row with its c1_rows/c1_table companions and
+    // requantise to Q8_0 in the model cache while loading, so the file loads straight into serve.
+    struct c1_info {
+        ggml_type src_type;
+        int64_t   k;
+        int64_t   rows;
+        int64_t   experts;
+    };
+    bool has_c1 = false;
+    std::map<std::string, c1_info> c1_src;   // C1 weight name -> geometry/source type
+    int     n_c1_aux = 0;                    // companion tensors to exclude from the created-tensor count
+    int64_t c1_size_delta = 0;               // converted bytes minus source/companion bytes (for progress)
+    size_t  c1_src_bytes = 0;
+    size_t  c1_q8_bytes = 0;
+    size_t  c1_aux_bytes = 0;
+    void prepare_c1_load();
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 

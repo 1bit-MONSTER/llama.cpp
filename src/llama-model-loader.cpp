@@ -608,12 +608,6 @@ llama_model_loader::llama_model_loader(
             // them cannot be computed anywhere yet. Refuse it here with a name, not later with a placement
             // error or a NULL vec_dot (engine#3851).
             llama_ciru_refuse_old43(ctx, cur);
-            if (cur->type == GGML_TYPE_C1_G16_K2048 || cur->type == GGML_TYPE_C1_G16_K512) {
-                throw std::runtime_error(format(
-                        "tensor '%s' is a C1_G16 tensor (ggml type %d): it decodes only with its c1_rows and "
-                        "c1_table companions, and is not served yet (engine#3853)",
-                        tensor_name.c_str(), (int) cur->type));
-            }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
                 // the codes stay in place: the HRX backend computes these types with the
                 // kernel-corpus mul_mat_vec_rocmfp4_f32 kernel; --dequant-rocmfp4 f16 is the
@@ -835,12 +829,6 @@ llama_model_loader::llama_model_loader(
             // them cannot be computed anywhere yet. Refuse it here with a name, not later with a placement
             // error or a NULL vec_dot (engine#3851).
             llama_ciru_refuse_old43(ctx, cur);
-            if (cur->type == GGML_TYPE_C1_G16_K2048 || cur->type == GGML_TYPE_C1_G16_K512) {
-                throw std::runtime_error(format(
-                        "tensor '%s' is a C1_G16 tensor (ggml type %d): it decodes only with its c1_rows and "
-                        "c1_table companions, and is not served yet (engine#3853)",
-                        tensor_name.c_str(), (int) cur->type));
-            }
             if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
                 // the codes stay in place: the HRX backend computes these types with the
                 // kernel-corpus mul_mat_vec_rocmfp4_f32 kernel; --dequant-rocmfp4 f16 is the
@@ -869,8 +857,10 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
     }
 
+    prepare_c1_load();
+
     n_kv      = gguf_get_n_kv(metadata);
-    n_tensors = weights_map.size();
+    n_tensors = (int) weights_map.size() - n_c1_aux;
 
     fver = (enum llama_fver) gguf_get_version(metadata);
 
@@ -1636,6 +1626,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 tn.str().c_str(), ggml_type_name(rocmfp4_src[tn.str()]), ggml_nbytes(&t_meta) / 1024.0 / 1024.0);
     }
 
+    // C1_G16 (engine#3853): decode with the c1_rows/c1_table companions and requantise to Q8_0 in the
+    // cache; the data is converted in load_all_data like --dequant-rocmfp4 f16 above.
+    if (has_c1 && (t_meta.type == GGML_TYPE_C1_G16_K2048 || t_meta.type == GGML_TYPE_C1_G16_K512)) {
+        const auto it = c1_src.find(tn.str());
+        if (it == c1_src.end()) {
+            throw std::runtime_error(format("%s: C1 tensor '%s' was not indexed", __func__, tn.str().c_str()));
+        }
+        t_meta.type  = GGML_TYPE_Q8_0;
+        t_meta.nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
+        t_meta.nb[1] = ggml_row_size(GGML_TYPE_Q8_0, t_meta.ne[0]);
+        t_meta.nb[2] = t_meta.ne[1] * t_meta.nb[1];
+        t_meta.nb[3] = t_meta.ne[2] * t_meta.nb[2];
+    }
+
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
         return nullptr;
@@ -1742,6 +1746,9 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
     // compute the total size of all tensors for progress reporting
     for (const auto & it : weights_map) {
         size_data += ggml_nbytes(it.second.tensor);
+    }
+    if (c1_size_delta != 0) {
+        size_data = (size_t) ((int64_t) size_data + c1_size_delta);
     }
 }
 
@@ -1984,6 +1991,104 @@ void llama_model_loader::prepare_rocmfp4_load() {
     }
 }
 
+void llama_model_loader::prepare_c1_load() {
+    has_c1 = false;
+    c1_src.clear();
+    n_c1_aux = 0;
+    c1_size_delta = 0;
+    c1_src_bytes = 0;
+    c1_q8_bytes = 0;
+    c1_aux_bytes = 0;
+
+    for (const auto & it : weights_map) {
+        const ggml_tensor * t = it.second.tensor;
+        if (t->type != GGML_TYPE_C1_G16_K2048 && t->type != GGML_TYPE_C1_G16_K512) {
+            continue;
+        }
+        const int64_t k       = t->ne[0];
+        const int64_t rows    = t->ne[1];
+        const int64_t experts = t->ne[2];
+        const int64_t want_k  = t->type == GGML_TYPE_C1_G16_K2048 ? 2048 : 512;
+        if (k != want_k) {
+            throw std::runtime_error(format(
+                    "C1_G16 tensor '%s' (ggml type %d) has K=%lld, expected %lld (engine#3853)",
+                    it.first.c_str(), (int) t->type, (long long) k, (long long) want_k));
+        }
+        if (t->ne[3] != 1) {
+            throw std::runtime_error(format(
+                    "C1_G16 tensor '%s' has ne[3]=%lld, expected 1 (engine#3853)",
+                    it.first.c_str(), (long long) t->ne[3]));
+        }
+        const std::string base = it.first.substr(0, it.first.find_last_of('.'));
+        const auto rows_it  = weights_map.find(base + ".c1_rows");
+        const auto table_it = weights_map.find(base + ".c1_table");
+        if (rows_it == weights_map.end() || table_it == weights_map.end()) {
+            throw std::runtime_error(format(
+                    "C1_G16 tensor '%s' requires its %s companion (engine#3853)", it.first.c_str(),
+                    rows_it == weights_map.end() ? "c1_rows" : "c1_table"));
+        }
+        const ggml_tensor * r = rows_it->second.tensor;
+        const ggml_tensor * tb = table_it->second.tensor;
+        if (r->type != GGML_TYPE_F16 || tb->type != GGML_TYPE_F16) {
+            throw std::runtime_error(format(
+                    "C1_G16 tensor '%s' companions must be F16 (got %s/%s)",
+                    it.first.c_str(), ggml_type_name(r->type), ggml_type_name(tb->type)));
+        }
+        if (r->ne[0] != rows || r->ne[1] != experts ||
+                tb->ne[0] != 2 || tb->ne[1] != 256 || tb->ne[2] != experts) {
+            throw std::runtime_error(format(
+                    "C1_G16 tensor '%s' companion shapes do not match its rows/experts (engine#3853)",
+                    it.first.c_str()));
+        }
+        has_c1 = true;
+        n_c1_aux += 2;
+        c1_src[it.first] = { t->type, k, rows, experts };
+        c1_src_bytes += ggml_nbytes(t);
+        c1_aux_bytes += ggml_nbytes(r) + ggml_nbytes(tb);
+        c1_q8_bytes  += (size_t) (k / 32) * 34 * (size_t) rows * (size_t) experts;
+        LLAMA_LOG_INFO("%s: %s: C1_G16 (%s) K=%lld rows=%lld experts=%lld -> Q8_0 at load\n", __func__,
+                it.first.c_str(), ggml_type_name(t->type), (long long) k, (long long) rows, (long long) experts);
+    }
+
+    if (!has_c1) {
+        return;
+    }
+    c1_size_delta = (int64_t) c1_q8_bytes - (int64_t) (c1_src_bytes + c1_aux_bytes);
+
+    // converted C1 tensors are written by us, never mmap'ed
+    if (use_mmap) {
+        use_mmap = false;
+        LLAMA_LOG_INFO("%s: C1_G16 tensors are decoded to Q8_0 while loading, so mmap is disabled for this load\n", __func__);
+    }
+
+    const size_t resident = n_bytes - c1_src_bytes - c1_aux_bytes + c1_q8_bytes;
+    size_t avail = 0;
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "MemAvailable: %zu kB", &avail) == 1) {
+                break;
+            }
+        }
+        fclose(f);
+        avail *= 1024;
+    }
+    const size_t cg_avail = llama_cgroup_headroom();
+    if (cg_avail != 0 && (avail == 0 || cg_avail < avail)) {
+        avail = cg_avail;
+    }
+    const double gib = 1024.0 * 1024.0 * 1024.0;
+    LLAMA_LOG_INFO("%s: C1_G16 %zu tensor(s) need %.2f GiB resident: %.2f GiB codes -> %.2f GiB as Q8_0, %.2f GiB companions, %.2f GiB other tensors; %.2f GiB available (%s)\n",
+            __func__, c1_src.size(), resident / gib, c1_src_bytes / gib, c1_q8_bytes / gib,
+            c1_aux_bytes / gib, (n_bytes - c1_src_bytes - c1_aux_bytes) / gib, avail / gib,
+            cg_avail != 0 && cg_avail <= avail ? "cgroup-limited" : "MemAvailable");
+    if (avail != 0 && resident > avail) {
+        throw std::runtime_error(format(
+                "C1_G16 load needs %.2f GiB resident (%.2f GiB as Q8_0, %.2f GiB other) but only %.2f GiB is available (engine#3853)",
+                resident / gib, c1_q8_bytes / gib, (n_bytes - c1_src_bytes - c1_aux_bytes) / gib, avail / gib));
+    }
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -2147,6 +2252,64 @@ bool llama_model_loader::load_all_data(
                 file_c->read_raw(src.data(), src.size());
                 std::vector<ggml_fp16_t> dst((size_t) n_size / sizeof(ggml_fp16_t));
                 ggml_rocmfp4_dequant_f16(src.data(), dst.data(), nrows, row_dim, conv->second);
+                if (ggml_backend_buffer_is_host(cur->buffer)) {
+                    memcpy(cur->data, dst.data(), n_size);
+                } else {
+                    ggml_backend_tensor_set(cur, dst.data(), 0, n_size);
+                }
+                size_done += n_size;
+                continue;
+            }
+        }
+
+        // a tensor materialised by the C1 loader: read the codes and companions, decode each expert row and
+        // requantise it to Q8_0 in the tensor's own buffer (engine#3853)
+        {
+            const auto c1it = c1_src.find(ggml_get_name(cur));
+            if (c1it != c1_src.end()) {
+                const auto & info = c1it->second;
+                const auto & src_w = *weight;
+                const auto & src_f = files.at(src_w.idx);
+                std::vector<uint8_t> src(ggml_nbytes(src_w.tensor));
+                src_f->seek(src_w.offs, SEEK_SET);
+                src_f->read_raw(src.data(), src.size());
+
+                const std::string cur_name = ggml_get_name(cur);
+                const std::string base = cur_name.substr(0, cur_name.find_last_of('.'));
+                const auto read_aux = [&](const std::string & nm) {
+                    const auto & w = weights_map.at(nm);
+                    std::vector<uint8_t> buf(ggml_nbytes(w.tensor));
+                    const auto & f = files.at(w.idx);
+                    f->seek(w.offs, SEEK_SET);
+                    f->read_raw(buf.data(), buf.size());
+                    return buf;
+                };
+                const std::vector<uint8_t> rows_bytes  = read_aux(base + ".c1_rows");
+                const std::vector<uint8_t> table_bytes = read_aux(base + ".c1_table");
+
+                const int64_t k       = info.k;
+                const int64_t rows    = info.rows;
+                const int64_t experts = info.experts;
+                const size_t row_bytes = (size_t) (k/2 + k/16);
+                const size_t q8_row    = (size_t) (k/32) * ggml_type_size(GGML_TYPE_Q8_0);
+                GGML_ASSERT(n_size == q8_row * (size_t) rows * (size_t) experts);
+
+                std::vector<uint8_t> dst(n_size);
+                std::vector<float> row_f32((size_t) k);
+                for (int64_t e = 0; e < experts; ++e) {
+                    const ggml_fp16_t * table_e = reinterpret_cast<const ggml_fp16_t *>(table_bytes.data()) +
+                            (size_t) e * 256 * 2;
+                    for (int64_t r = 0; r < rows; ++r) {
+                        const size_t idx = (size_t) e * (size_t) rows + (size_t) r;
+                        uint16_t r_bits = 0;
+                        memcpy(&r_bits, rows_bytes.data() + idx * 2, sizeof(r_bits));
+                        ggml_c1_g16_dequant_row(src.data() + idx * row_bytes, ggml_fp16_to_fp32(r_bits),
+                                table_e, row_f32.data(), k);
+                        const size_t nq = ggml_quantize_chunk(GGML_TYPE_Q8_0, row_f32.data(),
+                                dst.data() + idx * q8_row, 0, 1, k, nullptr);
+                        GGML_ASSERT(nq == q8_row);
+                    }
+                }
                 if (ggml_backend_buffer_is_host(cur->buffer)) {
                     memcpy(cur->data, dst.data(), n_size);
                 } else {
