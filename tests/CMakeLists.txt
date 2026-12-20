@@ -447,6 +447,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         )
         set_tests_properties(test-qwen4exp-ple-mtp PROPERTIES
             FIXTURES_REQUIRED generate-models SKIP_RETURN_CODE 77 TIMEOUT 600)
+        llama_test_cmd(
+            ${Python3_EXECUTABLE}
+            NAME test-qwen4exp-c1-load
+            ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-qwen4exp-c1-load.py
+                 ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-server
+                 ${MODEL_DIR}/qwen4exp-moe.gguf
+                 ${PROJECT_SOURCE_DIR}/gguf-py
+        )
+        set_tests_properties(test-qwen4exp-c1-load PROPERTIES
+            FIXTURES_REQUIRED generate-models SKIP_RETURN_CODE 77 TIMEOUT 600)
     endif()
 
 endif()

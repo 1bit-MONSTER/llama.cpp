@@ -7888,6 +7888,8 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
+    C1_G16_K2048 = 45  # CIRU IU4 C1_G16, K=2048
+    C1_G16_K512  = 46  # CIRU IU4 C1_G16, K=512
     PQ2_0   = 142  # PrismML group-128 2-bit
     PTQ1_0  = 143  # PrismML group-128 ternary
 
@@ -8151,6 +8153,8 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
     GGMLQuantizationType.F8_E4M3: (1, 1),
+    GGMLQuantizationType.C1_G16_K2048: (2048, 1152),
+    GGMLQuantizationType.C1_G16_K512:  (512, 288),
     GGMLQuantizationType.PQ2_0:   (128, 2 + 32),
     GGMLQuantizationType.PTQ1_0:  (128, 24 + 2 + 2),
 }
