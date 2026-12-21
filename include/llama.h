@@ -1778,6 +1778,15 @@ extern "C" {
     LLAMA_API void llama_log_get(ggml_log_callback * log_callback, void ** user_data);
     LLAMA_API void llama_log_set(ggml_log_callback   log_callback, void *  user_data);
 
+    // Per-thread logging override for multi-instance hosts (engine#3848 RAG): while several
+    // llama-server instances share one process, one instance's fit step must filter its own logs
+    // without replacing the process-wide callback another instance is logging through.
+    // llama_log_get_thread returns the calling thread's effective callback and whether it came
+    // from a thread override (true) rather than the global callback (false). llama_log_set_thread
+    // installs a thread override; a NULL callback clears it.
+    LLAMA_API bool llama_log_get_thread(ggml_log_callback * log_callback, void ** user_data);
+    LLAMA_API void llama_log_set_thread(ggml_log_callback   log_callback, void *  user_data);
+
     //
     // Performance utils
     //
