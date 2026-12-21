@@ -12159,6 +12159,10 @@ struct test_qsa_cumsum : public test_case {
     test_qsa_cumsum(ggml_type type = GGML_TYPE_F32, std::array<int64_t, 4> ne = { 259, 2, 1, 1 })
         : type(type), ne(ne) {}
 
+    // the HRX route is gated on the FILL(1.0f) producer, so compare the whole FILL -> CUMSUM graph
+    // (the per-node view would make the FILL input a leaf and HRX rightly declines the CUMSUM)
+    bool run_whole_graph() override { return true; }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
         ggml_set_param(a);
