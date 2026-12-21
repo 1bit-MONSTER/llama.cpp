@@ -9,7 +9,6 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "ggml-cpu.h"
 
 #include <cmath>
 #include <cstdio>
@@ -113,12 +112,18 @@ static int run(const op_case & oc, const int64_t ne_b[4], const int64_t nr[4], g
 }
 
 int main() {
-    ggml_backend_t backend = ggml_backend_cpu_init();
+    // through the registry: with GGML_BACKEND_DL the CPU backend is a loaded module, not part of ggml
+    ggml_backend_load_all();
+    ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!backend) {
         printf("FAIL: no CPU backend\n");
         return 1;
     }
-    ggml_backend_cpu_set_n_threads(backend, 4);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto set_n_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+    if (set_n_threads) {
+        set_n_threads(backend, 4);
+    }
 
     const op_case ops[] = {
         { "ADD", ggml_add, [](float x, float y) { return x + y; } },
