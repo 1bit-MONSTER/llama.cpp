@@ -338,6 +338,8 @@ ggml_add_backend_library(ggml-hrx
     dispatch_registration/common/dispatch-pad.h
     dispatch_registration/common/dispatch-l2-norm.cpp
     dispatch_registration/common/dispatch-l2-norm.h
+    dispatch_registration/common/dispatch-cumsum.cpp
+    dispatch_registration/common/dispatch-cumsum.h
     dispatch_registration/common/dispatch-small-rows.cpp
     dispatch_registration/common/dispatch-small-rows.h
     dispatch_registration/common/dispatch-strided-elementwise.cpp

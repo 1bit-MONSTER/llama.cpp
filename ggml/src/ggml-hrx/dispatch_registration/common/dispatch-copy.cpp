@@ -20,6 +20,7 @@ namespace {
 static constexpr uint64_t         kMaximumCopyElements = uint64_t{ 1 } << 30;
 static constexpr KernelCatalogRef kCopyF32Kernel       = GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_f32");
 static constexpr KernelCatalogRef kCastF32I32Kernel    = GGML_HRX_KERNEL_REF("loom_libs", "ggml_cast_f32_i32");
+static constexpr int64_t kCastF32I32MaxElements = int64_t{ 1 } << 27;
 static constexpr KernelCatalogRef kCopyStridedDestF32Kernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_copy_strided_dest_f32");
 static constexpr KernelCatalogRef kCopyStridedSourceF32Kernel =
@@ -414,6 +415,12 @@ static bool f32_words(const Value & value, Value & words) {
     if (value.type == GGML_TYPE_F32) {
         return true;
     }
+    // I32 is a 4-byte word image of F32 (same strides, offsets and byte count): a concat of I32 index
+    // tensors only moves words, so it is the F32 concat of its words (qwen4exp qsa selection, #3824).
+    if (value.type == GGML_TYPE_I32) {
+        words.type = GGML_TYPE_F32;
+        return true;
+    }
     if (value.type != GGML_TYPE_F16 || value.ne[0] <= 0 || value.ne[0] % 2 != 0 || value.nb[0] != sizeof(ggml_fp16_t) ||
         value.storage_offset % sizeof(float) != 0) {
         return false;
@@ -430,7 +437,7 @@ static bool f32_words(const Value & value, Value & words) {
     return true;
 }
 
-// the concat's inputs and output as F32 values: all F32, or all F16 read as words (f32_words)
+// the concat's inputs and output as F32 values: all F32, I32 word images, or all F16 read as words (f32_words)
 static bool concat_operands_as_f32(const Graph & graph, const GraphNode & node, Value & lhs, Value & rhs, Value & output) {
     const Value * lhs_value    = graph_value(graph, node.inputs[0]);
     const Value * rhs_value    = graph_value(graph, node.inputs[1]);
@@ -819,6 +826,56 @@ static bool match_copy_strided_dest_device_f32_dispatch(const DispatchMatchConte
     return true;
 }
 
+// The conv-state slot-order chain: arange(0, K, 1) -> scale_bias(-1, K-1) -> cast(I32). Values are finite integers in range.
+static bool cast_source_is_arange_chain(const DispatchMatchContext & context, const Value & source) {
+    if (!context.graph.has_index()) {
+        return false;
+    }
+    const GraphNode * scale_node = context.graph.index().producer(source.id);
+    if (scale_node == nullptr || scale_node->op != GGML_OP_SCALE || scale_node->inputs.empty()) {
+        return false;
+    }
+    const ScaleParams * scale_params = op_params_as<ScaleParams>(scale_node->params);
+    if (scale_params == nullptr || scale_params->scale != -1.0f ||
+        scale_params->bias != static_cast<float>(source.element_count - 1)) {
+        return false;
+    }
+    const GraphNode * arange_node = context.graph.index().producer(scale_node->inputs[0]);
+    if (arange_node == nullptr || arange_node->op != GGML_OP_ARANGE) {
+        return false;
+    }
+    const ArangeParams * arange_params = op_params_as<ArangeParams>(arange_node->params);
+    return arange_params != nullptr && arange_params->start == 0.0f && arange_params->step == 1.0f &&
+           arange_params->stop == static_cast<float>(source.element_count);
+}
+
+// The unfused QSA selection scatter index (qwen4exp and glm5-next build_qsa_mask): the cast source is
+// add(mul(sub(idx_f, dump), live), dump), i.e. an ADD whose inputs include a MUL over a SUB. Their values are
+// finite selection cell indices / dump rows (<= n_kv + n_sel), never NaN or out of range. Other F32->I32
+// casts (GroveMoE expert ids, sampler masks, dspark/minimax/granite-switch indices) stay on the CPU.
+static bool cast_source_is_qsa_selection(const DispatchMatchContext & context, const Value & source) {
+    if (!context.graph.has_index()) {
+        return false;
+    }
+    const GraphNode * add = context.graph.index().producer(source.id);
+    if (add == nullptr || add->op != GGML_OP_ADD) {
+        return false;
+    }
+    for (const ValueId input : add->inputs) {
+        const GraphNode * mul = context.graph.index().producer(input);
+        if (mul == nullptr || mul->op != GGML_OP_MUL) {
+            continue;
+        }
+        for (const ValueId mul_input : mul->inputs) {
+            const GraphNode * sub = context.graph.index().producer(mul_input);
+            if (sub != nullptr && sub->op == GGML_OP_SUB) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool match_cast_f32_i32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_CPY || node->inputs.size() != 2) {
@@ -831,35 +888,15 @@ static bool match_cast_f32_i32_dispatch(const DispatchMatchContext & context, Di
         target->type != GGML_TYPE_I32 || output->type != GGML_TYPE_I32 || !source->contiguous ||
         !packed_f32_layout(*source) || !target->contiguous || !packed_f32_layout(*target) || !output->contiguous ||
         !packed_f32_layout(*output) || source->element_count <= 0 ||
-        static_cast<uint64_t>(source->element_count) > kMaximumCopyElements ||
+        source->element_count >= kCastF32I32MaxElements ||
         source->element_count != target->element_count || source->element_count != output->element_count ||
         source->byte_count != static_cast<size_t>(source->element_count) * sizeof(float) ||
         target->byte_count != static_cast<size_t>(source->element_count) * sizeof(int32_t) ||
         output->byte_count != target->byte_count || source->storage == output->storage ||
-        source->ne[1] != 1 || source->ne[2] != 1 || source->ne[3] != 1 ||
-        !context.graph.has_index()) {
+        !same_shape(*source, *output)) {
         return false;
     }
-    // Only the rollback-snapshot conv slot-order chain this PR needs:
-    //   arange(0, K, 1) -> scale_bias(-1, K-1) -> cast(I32)
-    // Other F32->I32 cast sites (qwen4exp selection, GroveMoE expert ids, backend sampling, ...) stay on
-    // the CPU, so their placement and splits are unchanged. The chain values are finite integers in range.
-    const GraphNode * scale_node = context.graph.index().producer(source->id);
-    if (scale_node == nullptr || scale_node->op != GGML_OP_SCALE || scale_node->inputs.empty()) {
-        return false;
-    }
-    const ScaleParams * scale_params = op_params_as<ScaleParams>(scale_node->params);
-    if (scale_params == nullptr || scale_params->scale != -1.0f ||
-        scale_params->bias != static_cast<float>(source->element_count - 1)) {
-        return false;
-    }
-    const GraphNode * arange_node = context.graph.index().producer(scale_node->inputs[0]);
-    if (arange_node == nullptr || arange_node->op != GGML_OP_ARANGE) {
-        return false;
-    }
-    const ArangeParams * arange_params = op_params_as<ArangeParams>(arange_node->params);
-    if (arange_params == nullptr || arange_params->start != 0.0f || arange_params->step != 1.0f ||
-        arange_params->stop != static_cast<float>(source->element_count)) {
+    if (!cast_source_is_arange_chain(context, *source) && !cast_source_is_qsa_selection(context, *source)) {
         return false;
     }
     Dispatch dispatch;

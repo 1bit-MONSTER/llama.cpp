@@ -1,0 +1,67 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// GGML_OP_CUMSUM on contiguous F32 (ops/cumsum_f32.loom): for every row of ne0 elements,
+// out[row, col] = sum_{j <= col} in[row, j]. One work item per row (256 items per workgroup), so
+// rows are independent and the scan is exact row order. qwen4exp's unfused QSA selection builds
+// one of these per QSA layer when the TOP_K_MASK cap pushes the fused selection off the device.
+
+amdgpu.target<gfx11-generic> @ggml_cumsum_f32_gfx11_wave32 {subgroup_size = 32}
+
+kernel.def target(@ggml_cumsum_f32_gfx11_wave32) export("ggml_cumsum_f32") @ggml_cumsum_f32(%rows: index) {
+  %c1 = index.constant 1 : index
+  %c255 = index.constant 255 : index
+  %c256 = index.constant 256 : index
+  %rounded = index.add %rows, %c255 : index
+  %groups = index.div %rounded, %c256 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%rows: index, %ne0: index, %elements: index, %source: buffer, %output: buffer) {
+  %nrows = index.assume %rows [range(%rows, 1, 1073741824)] : index
+  %n0 = index.assume %ne0 [range(%ne0, 1, 1073741824)] : index
+  %count = index.assume %elements [range(%elements, 1, 1073741824)] : index
+  %wg0 = kernel.workgroup.id<x> : index
+  %item0 = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %wg = index.assume %wg0 [range(%wg0, 0, 16777215)] : index
+  %item = index.assume %item0 [range(%item0, 0, 255)] : index
+  %base0 = index.mul %wg, %c256 : index
+  %row0 = index.add %base0, %item : index
+  %in_bounds = index.cmp ult, %row0, %nrows : index
+  %zero_offset = index.constant 0 : offset
+  %source_view = buffer.view %source[%zero_offset] : buffer -> view<[%count]xf32>
+  %output_view = buffer.view %output[%zero_offset] : buffer -> view<[%count]xf32>
+  scf.if %in_bounds {
+    %row = index.assume %row0 [range(%row0, 0, 1073741823)] : index
+    %row_base = index.mul %row, %n0 : index
+    %zero_f32 = scalar.constant 0.0 : f32
+    %final = scf.for %col = [%c0 to %n0 step %c1](%acc = %zero_f32 : f32) -> (f32) {
+      %idx0 = index.add %row_base, %col : index
+      %idx = index.assume %idx0 [range(%idx0, 0, 2147483646)] : index
+      %ok = index.cmp ult, %idx, %count : index
+      %next = scf.if %ok -> (f32) {
+        %x = view.load %source_view[%idx] : view<[%count]xf32> -> f32
+        %sum = scalar.addf %acc, %x : f32
+        view.store %sum, %output_view[%idx] : f32, view<[%count]xf32>
+        scf.yield %sum : f32
+      } else {
+        scf.yield %acc : f32
+      }
+      scf.yield %next : f32
+    }
+  }
+  kernel.return
+}

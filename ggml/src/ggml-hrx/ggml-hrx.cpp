@@ -1404,6 +1404,7 @@ static bool eager_capability_declared(enum ggml_op op) {
         case GGML_OP_ARGSORT:
         case GGML_OP_CLAMP:
         case GGML_OP_CONCAT:
+        case GGML_OP_CUMSUM:   // common.cumsum_f32; the registry decides each node
         case GGML_OP_CONT:
         case GGML_OP_PAD:   // engine#3577: common.pad_tail_f32; the registry decides each node
         case GGML_OP_CPY:
@@ -2032,6 +2033,56 @@ static bool conv_slot_order_cast_supported(const ggml_tensor * op) {
            ggml_nbytes(scale) == static_cast<size_t>(scale->ne[0]) * sizeof(float);
 }
 
+// engine#3824: qwen4exp / glm5-next's unfused QSA selection finishes with
+//   add(mul(sub(idx_f, dump), live), dump) -> cast(I32)
+// The cast matcher needs the producer chain, so the one-node standalone probe cannot see it; claim it from the
+// ggml tensor chain here (same shape as conv_slot_order_cast_supported above).
+// engine#3824: the only CUMSUM route is qwen4exp's unfused QSA selection dump = cumsum(fill(live, 1.0f)).
+// Claim it from the ggml tensor chain so the one-node standalone probe sees it; other CUMSUMs stay CPU.
+static bool qsa_cumsum_supported(const ggml_tensor * op) {
+    if (ggml::hrx::dispatch_name_disabled("common.cumsum_f32")) {
+        return false;
+    }
+    if (op == nullptr || op->op != GGML_OP_CUMSUM || op->type != GGML_TYPE_F32 || op->src[0] == nullptr ||
+        !ggml_is_contiguous(op)) {
+        return false;
+    }
+    const ggml_tensor * fill = op->src[0];
+    if (fill->op != GGML_OP_FILL || fill->type != GGML_TYPE_F32 || !ggml_is_contiguous(fill) ||
+        !ggml_are_same_shape(fill, op) || ggml_get_op_params_f32(fill, 0) != 1.0f) {
+        return false;
+    }
+    const int64_t elements = ggml_nelements(op);
+    return elements > 0 && elements < (int64_t{ 1 } << 30);
+}
+
+static bool qsa_selection_cast_supported(const ggml_tensor * op) {
+    if (ggml::hrx::dispatch_name_disabled("common.cast_f32_i32")) {
+        return false;
+    }
+    if (op == nullptr || op->op != GGML_OP_CPY || op->type != GGML_TYPE_I32 || op->src[0] == nullptr ||
+        !ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
+        return false;
+    }
+    const ggml_tensor * add = op->src[0];
+    if (add->type != GGML_TYPE_F32 || add->op != GGML_OP_ADD || !ggml_are_same_shape(add, op)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        const ggml_tensor * mul = add->src[i];
+        if (mul == nullptr || mul->op != GGML_OP_MUL) {
+            continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * sub = mul->src[j];
+            if (sub != nullptr && sub->op == GGML_OP_SUB) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool ssm_scan_tensor_supported(const ggml_tensor * op) {
     if (op == nullptr || op->op != GGML_OP_SSM_SCAN) {
         return false;
@@ -2219,6 +2270,12 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
         return false;
     }
     if (op->op == GGML_OP_CPY && conv_slot_order_cast_supported(op)) {
+        return true;
+    }
+    if (op->op == GGML_OP_CPY && qsa_selection_cast_supported(op)) {
+        return true;
+    }
+    if (op->op == GGML_OP_CUMSUM && qsa_cumsum_supported(op)) {
         return true;
     }
     if (op->op == GGML_OP_CPY && ssm_scan_state_copy_supported(device, op)) {
