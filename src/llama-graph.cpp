@@ -4,6 +4,8 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-stream.h"
+#include "onebit-moe-predict.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -2576,13 +2578,30 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
+    // 1bit: routed experts streamed from the model file into pinned slots (llama-moe-stream.h)
+    llama_moe_stream * moe_stream = llama_moe_stream_get();
+    const bool moe_streamed = moe_stream && !gate_up_exps && !up_exps_b && !gate_exps_b && !down_exps_b &&
+                              type_op == LLM_FFN_SILU && !weight_before_ffn && arch != LLM_ARCH_MISTRAL4 &&
+                              (il < 0 || hparams.swiglu_clamp_exp[il] <= 1e-6f) &&
+                              llama_moe_stream_applies(moe_stream, n_tokens, n_expert_used, gate_exps, up_exps, down_exps);
+
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
+    ggml_tensor * moe_sel = nullptr;
+    if (selected_experts == nullptr && moe_streamed && arch != LLM_ARCH_GROVEMOE && hparams.n_expert_groups <= 1) {
+        // prefer resident experts when ONEBIT_MOE_SUBST is set
+        moe_sel = llama_moe_stream_select(ctx0, moe_stream, il, selection_probs,
+                                          ggml_reshape_2d(ctx0, cur, n_embd, n_tokens), n_expert_used,
+                                          gate_exps, up_exps, down_exps);
+        if (moe_sel) selected_experts = ggml_view_2d(ctx0, moe_sel, n_expert_used, n_tokens, moe_sel->nb[1], 0);
+    }
     if (selected_experts == nullptr) {
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
     }
     cb(selected_experts, "ffn_moe_topk", il);
+    // the routing predictor rates its next-layer prediction against this layer's real routing
+    onebit::moe::graph_actual(ctx0, gf, il, selected_experts);
 
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
         // TODO: Use scalar div instead when/if implemented
@@ -2651,8 +2670,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
+    // streamed experts, GPU mode: the slot tensors are device tensors; the regular path runs over
+    // them with slot ids (llama-moe-stream.cpp)
+    ggml_tensor * slot_ids = nullptr;
+    ggml_tensor * slot_gate = nullptr;
+    ggml_tensor * slot_up = nullptr;
+    ggml_tensor * slot_down = nullptr;
+    const bool moe_streamed_gpu = moe_streamed &&
+        llama_moe_stream_gpu(ctx0, moe_stream, il, ggml_reshape_2d(ctx0, cur, n_embd, n_tokens),
+                             selected_experts, moe_sel, gate_exps, up_exps, down_exps,
+                             &slot_ids, &slot_gate, &slot_up, &slot_down);
+    if (moe_streamed_gpu) {
+        selected_experts = slot_ids;  // the routing weights were taken above; from here on ids index slots
+        gate_exps = slot_gate;
+        up_exps = slot_up;
+        down_exps = slot_down;
+    }
+
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    const llama_moe_cache_lookup cache = (moe_cache == nullptr || moe_streamed) ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
@@ -2823,12 +2859,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
-        moe_cache->build_experts(*this, cache, cur, selected_experts,
-                [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
-                    return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                }, &build_experts);
+    ggml_tensor * experts = nullptr;
+    if (moe_streamed && !moe_streamed_gpu) {
+        // CPU mode: the expert FFN with SwiGLU runs on the CPU vec_dot kernels over the slot memory
+        experts = llama_moe_stream_build(ctx0, moe_stream, il, ggml_reshape_2d(ctx0, cur, n_embd, n_tokens),
+                                         selected_experts, gate_exps, up_exps, down_exps);
+        cb(experts, "ffn_moe_down", il);
+    } else {
+        experts = cache.slots == nullptr ?
+            build_experts(cur, selected_experts, nullptr, true) :
+            moe_cache->build_experts(*this, cache, cur, selected_experts,
+                    [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
+                        return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
+                    }, &build_experts);
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);

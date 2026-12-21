@@ -2489,9 +2489,23 @@ static bool backend_set_row64_weight_policy(ggml_backend_t backend, bool enabled
     return true;
 }
 
+// 1bit MoE expert streaming (llama-moe-stream.cpp): host-visible slot buffers read directly by
+// the device. The env flag GGML_HRX_USE_UNIFIED_MEMORY sets this at backend creation; this proc
+// lets the streamer enable it for the slot buffers it allocates after the model is loaded.
+static void * registry_enable_direct_host_bindings(ggml_backend_reg_t registry) {
+    auto * context = static_cast<ggml_backend_hrx_reg_context *>(registry->context);
+    for (auto & device : context->device_contexts) {
+        device->use_direct_host_bindings = true;
+    }
+    return nullptr;
+}
+
 static void * registry_proc(ggml_backend_reg_t registry, const char * name) {
     if (std::strcmp(name, "ggml_backend_buffer_export_dmabuf") == 0) {
         return (void *) ggml_backend_hrx_buffer_export_dmabuf;
+    }
+    if (std::strcmp(name, "ggml_backend_hrx_enable_direct_host_bindings") == 0) {
+        return (void *) registry_enable_direct_host_bindings;
     }
     if (std::strcmp(name, "ggml_backend_hrx_model_buffer_from_mmap") == 0) {
         return (void *) ggml_backend_hrx_model_buffer_from_mmap;
@@ -2499,7 +2513,6 @@ static void * registry_proc(ggml_backend_reg_t registry, const char * name) {
     if (std::strcmp(name, "ggml_backend_hrx_set_row64_weight_policy") == 0) {
         return (void *) backend_set_row64_weight_policy;
     }
-    GGML_UNUSED(registry);
     GGML_UNUSED(name);
     return nullptr;
 }
