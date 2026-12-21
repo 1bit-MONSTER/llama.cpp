@@ -901,6 +901,9 @@
   },
   {
    "path": "ops/l2_norm_f32.loom"
+  },
+  {
+   "path": "ops/cumsum_f32.loom"
   }
  ],
  "exports": [
@@ -16618,11 +16621,35 @@
     {
      "name": "input_size",
      "type": "index"
+    },
+  {
+   "name": "ggml_cumsum_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_cumsum_f32",
+   "source": "ops/cumsum_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "rows",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "rows",
+     "type": "index"
+    },
+    {
+     "name": "ne0",
+     "type": "index"
+    },
+    {
+     "name": "elements",
+     "type": "index"
     }
    ],
    "bindings": [
-    "input",
-    "amax"
+    "source",
+    "output"
    ],
    "binding_access": [
     "read",
@@ -16632,12 +16659,13 @@
    "compile_recipe": {
     "mode": "direct",
     "primary_sources": [
-     "ops/reduction/mul_mat_f32_f32_amax.loom"
+     "ops/cumsum_f32.loom"
     ],
     "library_sources": []
    },
    "compile_dependencies": []
   }
+ ],
  ],
  "link_modules": [
   {
