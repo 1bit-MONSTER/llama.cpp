@@ -826,6 +826,56 @@ static bool match_copy_strided_dest_device_f32_dispatch(const DispatchMatchConte
     return true;
 }
 
+// The conv-state slot-order chain: arange(0, K, 1) -> scale_bias(-1, K-1) -> cast(I32). Values are finite integers in range.
+static bool cast_source_is_arange_chain(const DispatchMatchContext & context, const Value & source) {
+    if (!context.graph.has_index()) {
+        return false;
+    }
+    const GraphNode * scale_node = context.graph.index().producer(source.id);
+    if (scale_node == nullptr || scale_node->op != GGML_OP_SCALE || scale_node->inputs.empty()) {
+        return false;
+    }
+    const ScaleParams * scale_params = op_params_as<ScaleParams>(scale_node->params);
+    if (scale_params == nullptr || scale_params->scale != -1.0f ||
+        scale_params->bias != static_cast<float>(source.element_count - 1)) {
+        return false;
+    }
+    const GraphNode * arange_node = context.graph.index().producer(scale_node->inputs[0]);
+    if (arange_node == nullptr || arange_node->op != GGML_OP_ARANGE) {
+        return false;
+    }
+    const ArangeParams * arange_params = op_params_as<ArangeParams>(arange_node->params);
+    return arange_params != nullptr && arange_params->start == 0.0f && arange_params->step == 1.0f &&
+           arange_params->stop == static_cast<float>(source.element_count);
+}
+
+// The unfused QSA selection scatter index (qwen4exp and glm5-next build_qsa_mask): the cast source is
+// add(mul(sub(idx_f, dump), live), dump), i.e. an ADD whose inputs include a MUL over a SUB. Their values are
+// finite selection cell indices / dump rows (<= n_kv + n_sel), never NaN or out of range. Other F32->I32
+// casts (GroveMoE expert ids, sampler masks, dspark/minimax/granite-switch indices) stay on the CPU.
+static bool cast_source_is_qsa_selection(const DispatchMatchContext & context, const Value & source) {
+    if (!context.graph.has_index()) {
+        return false;
+    }
+    const GraphNode * add = context.graph.index().producer(source.id);
+    if (add == nullptr || add->op != GGML_OP_ADD) {
+        return false;
+    }
+    for (const ValueId input : add->inputs) {
+        const GraphNode * mul = context.graph.index().producer(input);
+        if (mul == nullptr || mul->op != GGML_OP_MUL) {
+            continue;
+        }
+        for (const ValueId mul_input : mul->inputs) {
+            const GraphNode * sub = context.graph.index().producer(mul_input);
+            if (sub != nullptr && sub->op == GGML_OP_SUB) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool match_cast_f32_i32_dispatch(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_CPY || node->inputs.size() != 2) {
@@ -846,9 +896,9 @@ static bool match_cast_f32_i32_dispatch(const DispatchMatchContext & context, Di
         !same_shape(*source, *output)) {
         return false;
     }
-    // Contiguous packed F32 -> I32 conversion (truncation toward zero, ggml_cast_f32_i32.loom): serves both
-    // the rollback-snapshot arange chain and qwen4exp's unfused QSA selection (`idx_f` -> `sel_idx`), #3824.
-    // Non-contiguous or other-type casts stay on the CPU through the registry.
+    if (!cast_source_is_arange_chain(context, *source) && !cast_source_is_qsa_selection(context, *source)) {
+        return false;
+    }
     Dispatch dispatch;
     dispatch.kernel = make_kernel_specialization(kCastF32I32Kernel);
     dispatch.kernel.workload_specialization = WorkloadSpecialization::Dynamic;

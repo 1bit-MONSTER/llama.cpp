@@ -766,7 +766,25 @@ static void run_qsa_sel_ops_schedule_checks() {
         REQUIRE(one(kernels, "loom_libs:ggml_concat_dim0_f32"));
         ggml_free(ctx);
     }
-    // General contiguous F32 -> I32 cast (qwen4exp idx_f -> sel_idx), not just the arange chain.
+    // QSA selection F32 -> I32 cast: add(mul(sub(idx_f, dump), live), dump) -> cast(I32); other casts decline.
+    {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * idx_f = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 19, 7);
+        ggml_tensor * dump  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 19);
+        ggml_tensor * live  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 19, 7);
+        ggml_tensor * sub   = ggml_sub(ctx, idx_f, dump);
+        ggml_tensor * mul   = ggml_mul(ctx, sub, live);
+        ggml_tensor * add   = ggml_add(ctx, mul, dump);
+        ggml_tensor * out   = ggml_cast(ctx, add, GGML_TYPE_I32);
+        REQUIRE(schedule(ctx, out, kernels, spec));
+        REQUIRE(std::find(kernels.begin(), kernels.end(), "loom_libs:ggml_cast_f32_i32") != kernels.end());
+        ggml_free(ctx);
+    }
+    // A standalone contiguous F32 -> I32 cast is not this route (stays on CPU; GroveMoE expert-id / sampler casts).
     {
         ggml_init_params params = {};
         params.mem_size         = 1024 * 1024;
@@ -775,10 +793,7 @@ static void run_qsa_sel_ops_schedule_checks() {
         REQUIRE(ctx != nullptr);
         ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 19, 7);
         ggml_tensor * out = ggml_cast(ctx, src, GGML_TYPE_I32);
-        REQUIRE(schedule(ctx, out, kernels, spec));
-        REQUIRE(one(kernels, "loom_libs:ggml_cast_f32_i32"));
-        REQUIRE(spec.workload_specialization == ggml::hrx::WorkloadSpecialization::Dynamic);
-        REQUIRE(spec.integer_parameters.at("element_count") == 19 * 7);
+        REQUIRE(!schedule(ctx, out, kernels, spec) || !one(kernels, "loom_libs:ggml_cast_f32_i32"));
         ggml_free(ctx);
     }
 }
@@ -7073,10 +7088,14 @@ static void run_qsa_sel_ops_cpu_reference_case() {
         ggml_context * cctx = ggml_init(p);
         ggml_context * hctx = ggml_init(p);
         REQUIRE(cctx != nullptr && hctx != nullptr);
-        ggml_tensor * cs = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, 19, 7);
-        ggml_tensor * hs = ggml_new_tensor_2d(hctx, GGML_TYPE_F32, 19, 7);
-        ggml_tensor * co = ggml_cast(cctx, cs, GGML_TYPE_I32);
-        ggml_tensor * ho = ggml_cast(hctx, hs, GGML_TYPE_I32);
+        ggml_tensor * cidx = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, 19, 7);
+        ggml_tensor * hsrc = ggml_new_tensor_2d(hctx, GGML_TYPE_F32, 19, 7);
+        ggml_tensor * cdump = ggml_new_tensor_1d(cctx, GGML_TYPE_F32, 19);
+        ggml_tensor * hdump = ggml_new_tensor_1d(hctx, GGML_TYPE_F32, 19);
+        ggml_tensor * clive = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, 19, 7);
+        ggml_tensor * hlive = ggml_new_tensor_2d(hctx, GGML_TYPE_F32, 19, 7);
+        ggml_tensor * co = ggml_cast(cctx, ggml_add(cctx, ggml_mul(cctx, ggml_sub(cctx, cidx, cdump), clive), cdump), GGML_TYPE_I32);
+        ggml_tensor * ho = ggml_cast(hctx, ggml_add(hctx, ggml_mul(hctx, ggml_sub(hctx, hsrc, hdump), hlive), hdump), GGML_TYPE_I32);
         ggml_set_output(co);
         ggml_set_output(ho);
         ggml_cgraph * cg = ggml_new_graph(cctx);
@@ -7086,9 +7105,13 @@ static void run_qsa_sel_ops_cpu_reference_case() {
         ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(cctx, cpu);
         ggml_backend_buffer_t hbuf = ggml_backend_alloc_ctx_tensors(hctx, hrx);
         REQUIRE(cbuf != nullptr && hbuf != nullptr);
-        std::vector<float> vals(19 * 7);
-        for (size_t i = 0; i < vals.size(); ++i) vals[i] = static_cast<float>((int) i - 40) * 0.37f;
-        set_tensor_pair_bytes(cpu, cs, hrx, hs, vals.data(), vals.size() * sizeof(float));
+        std::vector<float> vals(19 * 7), dvals(19), lvals(19 * 7);
+        for (size_t i = 0; i < vals.size(); ++i) vals[i] = static_cast<float>((int) i % 19) * 1.37f - 10.0f;
+        for (size_t i = 0; i < dvals.size(); ++i) dvals[i] = 100.0f + static_cast<float>(i);
+        for (size_t i = 0; i < lvals.size(); ++i) lvals[i] = (i % 5 == 0) ? 0.0f : 1.0f;
+        set_tensor_pair_bytes(cpu, cidx, hrx, hsrc, vals.data(), vals.size() * sizeof(float));
+        set_tensor_pair_bytes(cpu, cdump, hrx, hdump, dvals.data(), dvals.size() * sizeof(float));
+        set_tensor_pair_bytes(cpu, clive, hrx, hlive, lvals.data(), lvals.size() * sizeof(float));
         REQUIRE(ggml_backend_graph_compute(cpu, cg) == GGML_STATUS_SUCCESS);
         REQUIRE(ggml_backend_graph_compute(hrx, hg) == GGML_STATUS_SUCCESS);
         ggml_backend_synchronize(cpu);
