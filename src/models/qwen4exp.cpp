@@ -1485,10 +1485,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     const float eps_norm = hparams.f_norm_rms_eps;
 
-    // HRX: ggml_l2_norm, which ggml-hrx fuses into its gated delta net dispatch (the qwen35 path);
-    // the rsqrt form of #28068 (rms_norm + scale on a strided view) has no HRX matcher
-    q_conv = ggml_l2_norm(ctx0, q_conv, eps_norm);
-    k_conv = ggml_l2_norm(ctx0, k_conv, eps_norm);
+    // Upstream's rsqrt form of #28068: rms_norm(x, eps/width) * 1/sqrt(width), i.e. x / sqrt(sum(x*x) + eps) with the
+    // epsilon added inside the root. ggml_l2_norm is algebraically the same normalisation but clamps the norm
+    // (x / max(||x||, eps)) and rounds differently (~1e-6 relative at this op, the first difference from upstream
+    // 1579b025 in the eval-callback dump). ggml-hrx fuses this rms_norm+scale form too
+    // (llm.gated_delta_net.rms_scale.f32_wmma_head128), as it already does for qwen35/clef.
+    q_conv = build_gdn_l2_norm(ctx0, q_conv, eps_norm);
+    k_conv = build_gdn_l2_norm(ctx0, k_conv, eps_norm);
 
     cb(q_conv, "q_conv_predelta", il);
     cb(k_conv, "k_conv_predelta", il);
