@@ -596,8 +596,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_SUB:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
-            // a BF16 src1 only with a BF16 src0 and result (no F32 + BF16 kernel yet, e.g. for a residual add)
-            return src1->type != GGML_TYPE_BF16 || (src0->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16);
+            // a BF16 src1 with a BF16 src0 and result, or with an F32 src0 and result (an F32 activation plus a BF16
+            // bias, e.g. the glm5-next/hy-v4 k-pool position bias); binary_op has no other BF16-src1 kernel
+            return src1->type != GGML_TYPE_BF16 ||
+                   (src0->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16) ||
+                   (src0->type == GGML_TYPE_F32  && op->type == GGML_TYPE_F32);
         case GGML_OP_RMS_NORM:
             return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && op->type == src0->type;
         case GGML_OP_SOFT_MAX:

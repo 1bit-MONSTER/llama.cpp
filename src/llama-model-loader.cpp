@@ -1294,6 +1294,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
     bool is_widened = false;
+    // set by buft_for_tensor() when the weight left the first buffer type of its list by the op check (not by -ot)
+    ggml_backend_buffer_type_t sel_front = nullptr;
+    bool sel_moved = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         const ctx_key key { buft, is_lazy, is_widened };
@@ -1499,11 +1502,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             buft = ggml_backend_cpu_buffer_type();
         }
 
+        bool by_op_check = false;
         if (!buft) {
             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
             }
+            by_op_check = true;
         }
 
         // avoid using a host buffer when using mmap
@@ -1515,6 +1520,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
             buft = ggml_backend_dev_buffer_type(cpu_dev);
         }
+
+        sel_front = buft_list->front().second;
+        sel_moved = by_op_check && buft != sel_front;
 
         if (buft != buft_list->front().second) {
             if (n_tensors_moved == 0) {
@@ -1641,33 +1649,63 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         t_meta.nb[3] = t_meta.ne[2] * t_meta.nb[2];
     }
 
+    // engine#3849 (widen_bf16_f32): a BF16 weight priced as an ADD operand is created as F32 and widened from the
+    // file's BF16 in load_all_data (exact) when the BF16 tensor finds no buffer type, or when it would leave the first
+    // buffer type of its list (the layer's device) and the F32 tensor would not. A device with no F32 + BF16 ADD then
+    // keeps the bias (the glm5-next/hy-v4 k-pool position bias) instead of running that ADD on the CPU.
+    auto add_operand = [&]() {
+        if (t_meta.type != GGML_TYPE_BF16 || is_lazy) {
+            return false;
+        }
+        try {
+            return llm_tensor_info_for(tn.tensor).op == GGML_OP_ADD;
+        } catch (const std::out_of_range &) {
+            return false;
+        }
+    };
+    auto as_f32 = [](ggml_tensor & t) {
+        t.type  = GGML_TYPE_F32;
+        t.nb[0] = ggml_type_size(GGML_TYPE_F32);
+        for (size_t d = 1; d < GGML_MAX_DIMS; ++d) {
+            t.nb[d] = t.ne[d - 1] * t.nb[d - 1];
+        }
+    };
+    const char * widen_why = nullptr;
+
     ggml_backend_buffer_type_t buft = nullptr;
     try {
         buft = buft_for_tensor(&t_meta);
     } catch (const std::runtime_error &) {
-        // engine#3849 (widen_bf16_f32): a BF16 weight priced as an ADD operand finds no buffer type when no backend has an
-        // F32 + BF16 ADD (the GLM-5.3 ds4 file's indexer k-pool bias). Only then -- never for a tensor that places today --
-        // is it created as F32 and widened from the file's BF16 in load_all_data; BF16 -> F32 is exact.
-        bool add_operand = false;
-        if (t_meta.type == GGML_TYPE_BF16 && !is_lazy) {
-            try {
-                add_operand = llm_tensor_info_for(tn.tensor).op == GGML_OP_ADD;
-            } catch (const std::out_of_range &) {
-            }
-        }
-        if (!add_operand) {
+        if (!add_operand()) {
             throw;
         }
-        t_meta.type  = GGML_TYPE_F32;
-        t_meta.nb[0] = ggml_type_size(GGML_TYPE_F32);
-        for (size_t d = 1; d < GGML_MAX_DIMS; ++d) {
-            t_meta.nb[d] = t_meta.ne[d - 1] * t_meta.nb[d - 1];
-        }
+        as_f32(t_meta);
         buft = buft_for_tensor(&t_meta);   // throws its own named error if F32 does not place either
+        widen_why = "no buffer type takes it (no backend adds F32 + BF16)";
+    }
+    if (!widen_why && buft && sel_moved && add_operand()) {
+        const ggml_tensor bf16_meta = t_meta;
+        ggml_backend_buffer_type_t bf16_buft = buft;
+        as_f32(t_meta);
+        ggml_backend_buffer_type_t f32_buft = nullptr;
+        try {
+            f32_buft = buft_for_tensor(&t_meta);
+            n_tensors_moved--;   // one of the two placements above is not kept
+        } catch (const std::runtime_error &) {
+        }
+        if (f32_buft && f32_buft == sel_front) {
+            buft = f32_buft;
+            widen_why = "its device has no F32 + BF16 ADD; as F32 it stays on the device";
+        } else {
+            t_meta = bf16_meta;
+            buft   = bf16_buft;
+        }
+    }
+    if (widen_why) {
         is_widened = true;
         widen_bf16_f32.insert(tn.str());
-        LLAMA_LOG_INFO("%s: %s: BF16 ADD operand with no buffer type (no backend adds F32 + BF16); widened to F32 "
-                "at load, %.1f KiB\n", __func__, tn.str().c_str(), ggml_nbytes(&t_meta) / 1024.0);
+        LLAMA_LOG_INFO("%s: %s: BF16 ADD operand widened to F32 at load, %.1f KiB: %s\n",
+                __func__, tn.str().c_str(), ggml_nbytes(&t_meta) / 1024.0, widen_why);
     }
     if (buft == nullptr) {
         return nullptr;

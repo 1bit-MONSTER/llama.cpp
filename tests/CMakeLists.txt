@@ -771,6 +771,11 @@ target_include_directories(test-rocmfp4-load PRIVATE ../include ../src ../ggml/i
 target_link_libraries(test-rocmfp4-load PRIVATE llama ggml)
 add_test(NAME test-rocmfp4-load COMMAND test-rocmfp4-load)
 
+# f32 op bf16 -> f32 on the CPU, checked against host values (test-backend-ops uses the CPU as its reference)
+add_executable(test-cpu-f32-bf16-binop test-cpu-f32-bf16-binop.cpp)
+target_link_libraries(test-cpu-f32-bf16-binop PRIVATE ggml)
+add_test(NAME test-cpu-f32-bf16-binop COMMAND test-cpu-f32-bf16-binop)
+
 
 add_executable(test-ple-sidecar test-ple-sidecar.cpp)
 target_include_directories(test-ple-sidecar PRIVATE ../src ../vendor)
