@@ -16,6 +16,7 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 // lists of buffer types used for each layer
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
@@ -181,10 +182,11 @@ struct llama_model_loader {
         }
     };
 
-    // lazy tensors need dedicated context
+    // lazy tensors need dedicated context; so do widened ones (written by the loader, never mapped)
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        bool widened = false;
     };
 
     struct ctx_key_comparator {
@@ -192,11 +194,20 @@ struct llama_model_loader {
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
             }
+            if (lhs.widened != rhs.widened) {
+                return lhs.widened < rhs.widened;
+            }
             return strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft)) < 0;
         }
     };
 
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
+
+    // engine#3849 (GLM-5.3 ds4 file): a BF16 weight the graph ADDs to an F32 activation (an op pricing of GGML_OP_ADD)
+    // has no buffer type on any backend of this fork -- no backend has an F32 + BF16 ADD (ggml-cpu supports_op) -- so it
+    // is created as F32 and widened from the file's BF16 in load_all_data. These are bias-sized tensors (glm5-next's
+    // indexer k-pool position bias: 128 x 4 per layer); they get their own context so the rest of the model stays mapped.
+    std::unordered_set<std::string> widen_bf16_f32;
 
     // buffer types of the matmul weights, their scales are placed with them
     std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;
