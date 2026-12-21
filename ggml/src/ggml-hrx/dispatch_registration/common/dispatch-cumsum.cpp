@@ -14,6 +14,7 @@
 // limitations under the License.
 #include "dispatch-cumsum.h"
 
+#include "graph/op-params.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
 
 #include <cstdint>
@@ -40,9 +41,12 @@ static bool packed_f32_layout(const Value & value) {
     return true;
 }
 
-// GGML_OP_CUMSUM F32 packed rows (engine#3824, option 2): output and source contiguous packed F32 with the same
-// shape and a non-aliasing output. Each row of ne0 elements is scanned in order by one work item; all row counts
-// and shape values are launch scalars. Declines F16, strided sources, aliasing and bounds >= 2^30.
+// GGML_OP_CUMSUM F32 packed rows (engine#3824, option 2), gated to the one QSA-selection form that needs it:
+// qwen4exp build_qsa_mask() builds `cumsum(fill(live, 1.0f))` for the unfused selection dump rows (the fused
+// TOP_K_MASK path is used at ctx <= 262144). Every other CUMSUM (dspark, sampler CDFs) stays on the CPU, so the
+// common path and its prefill speed are unchanged. Output and source are contiguous packed F32 with the same
+// shape and a non-aliasing output; each row of ne0 elements is scanned in order by one work item. Declines F16,
+// strided sources, aliasing, bounds >= 2^30 and any source not produced by FILL(1.0f).
 static bool match_cumsum_f32(const DispatchMatchContext & context, DispatchMatch & match) {
     const GraphNode * node = context.root_node;
     if (node == nullptr || node->op != GGML_OP_CUMSUM || node->inputs.size() != 1) {
@@ -62,6 +66,17 @@ static bool match_cumsum_f32(const DispatchMatchContext & context, DispatchMatch
         if (source->ne[i] != output->ne[i] || source->ne[i] <= 0) {
             return false;
         }
+    }
+    if (!context.graph.has_index()) {
+        return false;
+    }
+    const GraphNode * fill_node = context.graph.index().producer(source->id);
+    if (fill_node == nullptr || fill_node->op != GGML_OP_FILL) {
+        return false;
+    }
+    const FillParams * fill_params = op_params_as<FillParams>(fill_node->params);
+    if (fill_params == nullptr || fill_params->value != 1.0f) {
+        return false;
     }
     const int64_t ne0  = source->ne[0];
     const int64_t rows = source->ne[1] * source->ne[2] * source->ne[3];

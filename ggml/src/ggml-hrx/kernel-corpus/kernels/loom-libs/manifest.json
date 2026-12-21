@@ -16621,7 +16621,26 @@
     {
      "name": "input_size",
      "type": "index"
-    },
+    }
+   ],
+   "bindings": [
+    "input",
+    "amax"
+   ],
+   "binding_access": [
+    "read",
+    "write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/reduction/mul_mat_f32_f32_amax.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
   {
    "name": "ggml_cumsum_f32",
    "family": "loom_libs",
@@ -16665,7 +16684,6 @@
    },
    "compile_dependencies": []
   }
- ],
  ],
  "link_modules": [
   {

@@ -697,7 +697,7 @@ static void run_l2_norm_schedule_checks() {
 // Host only: plans are built for gfx1151 without a device.
 static void run_qsa_sel_ops_schedule_checks() {
     const auto schedule = [](ggml_context * ctx, ggml_tensor * out, std::vector<std::string> & kernels,
-                             ggml::hrx::KernelSpecialization & spec) {
+                             ggml::hrx::KernelSpecialization & spec, const char * want) {
         ggml_set_output(out);
         ggml_cgraph * graph = ggml_new_graph(ctx);
         ggml_build_forward_expand(graph, out);
@@ -708,13 +708,20 @@ static void run_qsa_sel_ops_schedule_checks() {
         kernels.clear();
         if (scheduled && !scheduler.plan().dispatches.empty()) {
             for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
-                kernels.push_back(kernel_name_for_id(dispatch.kernel.kernel_id));
+                const std::string name = kernel_name_for_id(dispatch.kernel.kernel_id);
+                kernels.push_back(name);
+                if (want != nullptr && name == want) {
+                    spec = dispatch.kernel;
+                }
             }
-            if (scheduler.plan().dispatches.size() == 1) {
+            if (want == nullptr && scheduler.plan().dispatches.size() == 1) {
                 spec = scheduler.plan().dispatches.front().kernel;
             }
         }
         return scheduled;
+    };
+    const auto has = [](const std::vector<std::string> & kernels, const char * name) {
+        return std::find(kernels.begin(), kernels.end(), name) != kernels.end();
     };
     const auto one = [](const std::vector<std::string> & kernels, const char * name) {
         return kernels.size() == 1 && kernels.front() == name;
@@ -729,27 +736,27 @@ static void run_qsa_sel_ops_schedule_checks() {
         params.no_alloc         = true;
         ggml_context * ctx      = ggml_init(params);
         REQUIRE(ctx != nullptr);
-        ggml_tensor * src = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 127, 5, 4, 3);
-        ggml_tensor * out = ggml_cumsum(ctx, src);
-        REQUIRE(schedule(ctx, out, kernels, spec));
-        REQUIRE(one(kernels, "loom_libs:ggml_cumsum_f32"));
+        ggml_tensor * base = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 127, 5, 4, 3);
+        ggml_tensor * src  = ggml_fill(ctx, base, 1.0f);
+        ggml_tensor * out  = ggml_cumsum(ctx, src);
+        REQUIRE(schedule(ctx, out, kernels, spec, "loom_libs:ggml_cumsum_f32"));
+        REQUIRE(has(kernels, "loom_libs:ggml_cumsum_f32"));
         REQUIRE(spec.workload_specialization == ggml::hrx::WorkloadSpecialization::Dynamic);
         REQUIRE(spec.integer_parameters.at("rows") == 60);
         REQUIRE(spec.integer_parameters.at("ne0") == 127);
         REQUIRE(spec.integer_parameters.at("elements") == 127 * 60);
         ggml_free(ctx);
     }
-    // A row-strided CUMSUM source is not this packed-rows route.
+    // A CUMSUM whose source is not FILL(1.0f) stays on the CPU (dspark/sampler CDFs; qwen4exp fill==1 is the route).
     {
         ggml_init_params params = {};
         params.mem_size         = 1024 * 1024;
         params.no_alloc         = true;
         ggml_context * ctx      = ggml_init(params);
         REQUIRE(ctx != nullptr);
-        ggml_tensor * parent = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 10);
-        ggml_tensor * src    = ggml_view_2d(ctx, parent, 32, 5, parent->nb[1], 0);
-        ggml_tensor * out    = ggml_cumsum(ctx, src);
-        REQUIRE(!schedule(ctx, out, kernels, spec) || !one(kernels, "loom_libs:ggml_cumsum_f32"));
+        ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 10);
+        ggml_tensor * out = ggml_cumsum(ctx, src);
+        REQUIRE(!schedule(ctx, out, kernels, spec, "loom_libs:ggml_cumsum_f32") || !has(kernels, "loom_libs:ggml_cumsum_f32"));
         ggml_free(ctx);
     }
     // I32 dim-0 concat (qwen4exp sel_idx || tail_idxs): a word-image copy, same kernel as F32 words.
@@ -762,7 +769,7 @@ static void run_qsa_sel_ops_schedule_checks() {
         ggml_tensor * lhs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2048, 7);
         ggml_tensor * rhs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, 7);
         ggml_tensor * out = ggml_concat(ctx, lhs, rhs, 0);
-        REQUIRE(schedule(ctx, out, kernels, spec));
+        REQUIRE(schedule(ctx, out, kernels, spec, "loom_libs:ggml_concat_dim0_f32"));
         REQUIRE(one(kernels, "loom_libs:ggml_concat_dim0_f32"));
         ggml_free(ctx);
     }
@@ -780,7 +787,7 @@ static void run_qsa_sel_ops_schedule_checks() {
         ggml_tensor * mul   = ggml_mul(ctx, sub, live);
         ggml_tensor * add   = ggml_add(ctx, mul, dump);
         ggml_tensor * out   = ggml_cast(ctx, add, GGML_TYPE_I32);
-        REQUIRE(schedule(ctx, out, kernels, spec));
+        REQUIRE(schedule(ctx, out, kernels, spec, "loom_libs:ggml_cast_f32_i32"));
         REQUIRE(std::find(kernels.begin(), kernels.end(), "loom_libs:ggml_cast_f32_i32") != kernels.end());
         ggml_free(ctx);
     }
@@ -793,7 +800,7 @@ static void run_qsa_sel_ops_schedule_checks() {
         REQUIRE(ctx != nullptr);
         ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 19, 7);
         ggml_tensor * out = ggml_cast(ctx, src, GGML_TYPE_I32);
-        REQUIRE(!schedule(ctx, out, kernels, spec) || !one(kernels, "loom_libs:ggml_cast_f32_i32"));
+        REQUIRE(!schedule(ctx, out, kernels, spec, "loom_libs:ggml_cast_f32_i32") || !has(kernels, "loom_libs:ggml_cast_f32_i32"));
         ggml_free(ctx);
     }
 }
@@ -7016,10 +7023,10 @@ static void run_qsa_sel_ops_cpu_reference_case() {
         ggml_context * cctx = ggml_init(p);
         ggml_context * hctx = ggml_init(p);
         REQUIRE(cctx != nullptr && hctx != nullptr);
-        ggml_tensor * cs = ggml_new_tensor_4d(cctx, GGML_TYPE_F32, 127, 5, 4, 3);
-        ggml_tensor * hs = ggml_new_tensor_4d(hctx, GGML_TYPE_F32, 127, 5, 4, 3);
-        ggml_tensor * co = ggml_cumsum(cctx, cs);
-        ggml_tensor * ho = ggml_cumsum(hctx, hs);
+        ggml_tensor * cbase = ggml_new_tensor_4d(cctx, GGML_TYPE_F32, 127, 5, 4, 3);
+        ggml_tensor * hbase = ggml_new_tensor_4d(hctx, GGML_TYPE_F32, 127, 5, 4, 3);
+        ggml_tensor * co = ggml_cumsum(cctx, ggml_fill(cctx, cbase, 1.0f));
+        ggml_tensor * ho = ggml_cumsum(hctx, ggml_fill(hctx, hbase, 1.0f));
         ggml_set_output(co);
         ggml_set_output(ho);
         ggml_cgraph * cg = ggml_new_graph(cctx);
@@ -7030,7 +7037,7 @@ static void run_qsa_sel_ops_cpu_reference_case() {
         ggml_backend_buffer_t hb = ggml_backend_alloc_ctx_tensors(hctx, hrx);
         REQUIRE(cb != nullptr && hb != nullptr);
         const std::vector<float> vals = make_pattern_f32(127u * 5u * 4u * 3u, 97, 0.125f);
-        set_tensor_pair_bytes(cpu, cs, hrx, hs, vals.data(), vals.size() * sizeof(float));
+        set_tensor_pair_bytes(cpu, cbase, hrx, hbase, vals.data(), vals.size() * sizeof(float));
         REQUIRE(ggml_backend_graph_compute(cpu, cg) == GGML_STATUS_SUCCESS);
         REQUIRE(ggml_backend_graph_compute(hrx, hg) == GGML_STATUS_SUCCESS);
         ggml_backend_synchronize(cpu);

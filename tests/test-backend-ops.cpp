@@ -12149,6 +12149,33 @@ struct test_cumsum : public test_case {
     }
 };
 
+// engine#3824: CUMSUM whose source is FILL(1.0f) — the one shape HRX claims for qwen4exp's QSA selection.
+struct test_qsa_cumsum : public test_case {
+    const ggml_type              type;
+    const std::array<int64_t, 4> ne;
+
+    std::string vars() override { return VARS_TO_STR2(type, ne); }
+
+    test_qsa_cumsum(ggml_type type = GGML_TYPE_F32, std::array<int64_t, 4> ne = { 259, 2, 1, 1 })
+        : type(type), ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
+        ggml_set_param(a);
+        ggml_set_name(a, "a");
+        ggml_tensor * filled = ggml_fill(ctx, a, 1.0f);
+        ggml_tensor * out = ggml_cumsum(ctx, filled);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -1.0f, 1.0f);
+        }
+    }
+};
+
 // GGML_OP_XIELU
 struct test_xielu : public test_case {
     const ggml_type              type;
@@ -16770,6 +16797,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_cumsum(GGML_TYPE_F32, { 201*1204, 1, 1, 1 }));
     test_cases.emplace_back(new test_cumsum(GGML_TYPE_F32, { 312*1205, 1, 1, 1 }));
     test_cases.emplace_back(new test_cumsum(GGML_TYPE_F32, { 20481, 4, 1, 1 }));
+    test_cases.emplace_back(new test_qsa_cumsum(GGML_TYPE_F32, { 259, 2, 1, 1 }));
+    test_cases.emplace_back(new test_qsa_cumsum(GGML_TYPE_F32, { 259, 512, 1, 1 }));
 
     test_cases.emplace_back(new test_xielu());
     test_cases.emplace_back(new test_xielu(GGML_TYPE_F16));
