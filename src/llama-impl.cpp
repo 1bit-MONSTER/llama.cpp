@@ -57,18 +57,47 @@ void llama_log_set(ggml_log_callback log_callback, void * user_data) {
     g_logger_state.log_callback_user_data = user_data;
 }
 
+// engine#3848 multi-instance: a per-thread callback lets a server instance's fit step filter its
+// own logs without swapping the process-global callback that another instance may be logging
+// through (common_fit_log_scope used to replace it, racing with the other server's threads).
+static thread_local llama_logger_state g_thread_logger_state;
+static thread_local bool                g_thread_logger_active = false;
+
+bool llama_log_get_thread(ggml_log_callback * log_callback, void ** user_data) {
+    if (g_thread_logger_active) {
+        if (log_callback) *log_callback = g_thread_logger_state.log_callback;
+        if (user_data)    *user_data    = g_thread_logger_state.log_callback_user_data;
+        return true;
+    }
+    if (log_callback) *log_callback = g_logger_state.log_callback;
+    if (user_data)    *user_data    = g_logger_state.log_callback_user_data;
+    return false;
+}
+
+void llama_log_set_thread(ggml_log_callback log_callback, void * user_data) {
+    if (log_callback == nullptr) {
+        g_thread_logger_active = false;
+        g_thread_logger_state = llama_logger_state{};
+        return;
+    }
+    g_thread_logger_state.log_callback = log_callback;
+    g_thread_logger_state.log_callback_user_data = user_data;
+    g_thread_logger_active = true;
+}
+
 static void llama_log_internal_v(ggml_log_level level, const char * format, va_list args) {
     va_list args_copy;
     va_copy(args_copy, args);
     char buffer[128];
     int len = vsnprintf(buffer, 128, format, args);
+    const llama_logger_state & logger = g_thread_logger_active ? g_thread_logger_state : g_logger_state;
     if (len < 128) {
-        g_logger_state.log_callback(level, buffer, g_logger_state.log_callback_user_data);
+        logger.log_callback(level, buffer, logger.log_callback_user_data);
     } else {
         char * buffer2 = new char[len + 1];
         vsnprintf(buffer2, len + 1, format, args_copy);
         buffer2[len] = 0;
-        g_logger_state.log_callback(level, buffer2, g_logger_state.log_callback_user_data);
+        logger.log_callback(level, buffer2, logger.log_callback_user_data);
         delete[] buffer2;
     }
     va_end(args_copy);
