@@ -54,36 +54,40 @@ func.def inline @ggml_mul_mat_f32_f32_wmma_tiled(%weight_format: index, %token_c
   %c64 = index.constant 64 : index
   %c255 = index.constant 255 : index
   %c256 = index.constant 256 : index
+  %c3 = index.constant 3 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %c23_i32 = scalar.constant 23 : i32
+  %c127_i32 = scalar.constant 127 : i32
+  %c255_i32 = scalar.constant 255 : i32
+  %c138_i32 = scalar.constant 138 : i32
+  %c126_i32 = scalar.constant 126 : i32
+  %cn126_i32 = scalar.constant -126 : i32
+  %cn6_i32 = scalar.constant -6 : i32
   %c0_offset = index.constant 0 : offset
   %weight_stage_bytes = index.constant 5120 : offset
   %activation_stage_bytes = index.constant 2560 : offset
   %wave_result_stage_bytes = index.constant 1024 : offset
   %result_stage_bytes = index.constant 2048 : offset
+  %c0_f32 = scalar.constant 0.0 : f32
   %c0_f32x4 = vector.splatf 0.0 : vector<4xf32>
   %c0_f16x4 = vector.splatf 0.0 : vector<4xf16>
-  // engine #1962 (the dense form of #1539): the activations go through f16 for the matrix multiply and f16 ends at
-  // 65504, so an unnormalised activation above that became inf and the product NaN. Narrow at 2^-6 and scale the f32
-  // accumulator back by 2^6 on publish: exact while the scaled value is a normal f16, window [3.9e-3, 4.19e6].
-  %activation_prescale = vector.splatf 0.015625 : vector<4xf32>
-  %result_unscale_activation = vector.splatf 64.0 : vector<4xf32>
+  // Dense activations and BF16/F32 weights go through f16 for the WMMA multiply. The activation tile
+  // prescale is chosen per workgroup as a power of two from the tile's own maximum absolute value,
+  // so both the large-activation window (engine #1962 / #1539) and small activations (NemoChonk's
+  // ReLU_SQR expert inputs) stay in the normal f16 range instead of underflowing at 2^-6.
   // Dense BF16/F32 weights are narrowed for f16 WMMA staging like the activations. Without a prescale a
   // weight above the f16 range (65504) narrows to inf and the product becomes NaN (BACKLOG 390;
   // test-backend-ops test_mul_mat_wide_range, weights up to 1e5). Prescale the two weight formats that
-  // can hold values f16 cannot by 2^-1 and unscale the tile by 2^7 instead of 2^6: the representable
-  // window moves to [1.22e-4, 1.31e5] with the same 2^-11 relative rounding while the value is a
-  // normal f16. F16 weights are already f16; quantized formats have their own ranges.
+  // can hold values f16 cannot by 2^-1: the representable window moves to [1.22e-4, 1.31e5] with the
+  // same 2^-11 relative rounding while the value is a normal f16. F16 weights are already f16; quantized
+  // formats have their own ranges.
   %bf16_weight_format = index.constant 30 : index
   %f32_weight_format = index.constant 32 : index
   %is_bf16_weight = index.cmp eq, %weight_format, %bf16_weight_format : index
   %is_f32_weight = index.cmp eq, %weight_format, %f32_weight_format : index
   %weight_prescaled = scalar.ori %is_bf16_weight, %is_f32_weight : i1
   %weight_prescale = vector.splatf 0.5 : vector<4xf32>
-  %result_unscale_dense = vector.splatf 128.0 : vector<4xf32>
-  %result_unscale = scf.if %weight_prescaled -> (vector<4xf32>) {
-    scf.yield %result_unscale_dense : vector<4xf32>
-  } else {
-    scf.yield %result_unscale_activation : vector<4xf32>
-  }
   %zero_accumulator = vector.splatf 0.0 : vector<4xf32>
   %m = index.constant 16 : index
   %n = index.constant 16 : index
@@ -121,6 +125,55 @@ func.def inline @ggml_mul_mat_f32_f32_wmma_tiled(%weight_format: index, %token_c
   %load_row = index.assume %load_row0 [range(%load_row0, 0, 15)] : index
   %subgroup_channel_add = index.mul %subgroup, %c32 : index
   %subgroup_channel1 = index.add %subgroup_channel_add, %c16 : index
+  // Dynamic activation prescale for dense BF16/F32 weights: max |x| over this token tile, reduced across
+  // the workgroup. Other weight formats keep the fixed 2^-6 window (engine #1962), unchanged.
+  %wg_size = kernel.workgroup.size<x> : index
+  %k_vec_count0 = index.add %bounded_input_size, %c3 : index
+  %k_vec_count = index.div %k_vec_count0, %c4 : index
+  %tile_vec_count = index.mul %c32, %k_vec_count : index
+  %scan_total = scf.select %weight_prescaled, %tile_vec_count, %workitem : index
+  %local_amax = scf.for %vi = [%workitem to %scan_total step %wg_size](%mx = %c0_f32 : f32) -> (f32) {
+    %local_token = index.div %vi, %k_vec_count : index
+    %k_vec = index.rem %vi, %k_vec_count : index
+    %token0 = index.add %token_tile_base, %local_token : index
+    %valid_token = index.cmp ult, %token0, %bounded_token_count : index
+    %input_k = index.mul %k_vec, %c4 : index
+    %valid_input = index.cmp ult, %input_k, %bounded_input_size : index
+    %valid = scalar.andi %valid_token, %valid_input : i1
+    %values = scf.if %valid -> (vector<4xf32>) {
+      %token, %input_token_count = index.assume %token0, %bounded_token_count [lt(%token0, %bounded_token_count)] : index, index
+      %mask = vector.mask.range [%input_k to %bounded_input_size step %c1] : index -> vector<4xi1>
+      %loaded = vector.load.mask %input_view[%token, %input_k], %mask, %c0_f32x4 : view<[%bounded_token_count]x[%bounded_input_size]xf32>, vector<4xi1>, vector<4xf32>
+      scf.yield %loaded : vector<4xf32>
+    } else {
+      scf.yield %c0_f32x4 : vector<4xf32>
+    }
+    %absolute = vector.absf %values : vector<4xf32>
+    %vmax = vector.reduce<maxnumf> %absolute, %c0_f32 : vector<4xf32>, f32
+    %next = scalar.maxnumf %mx, %vmax : f32
+    scf.yield %next : f32
+  }
+  %amax = kernel.workgroup.reduce<maxnumf> %local_amax : f32
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %amax_bits = scalar.bitcast %amax : f32 to i32
+  %amax_shifted = scalar.shrui %amax_bits, %c23_i32 : i32
+  %amax_e8 = scalar.andi %amax_shifted, %c255_i32 : i32
+  %scale_exp_raw = scalar.subi %c138_i32, %amax_e8 : i32
+  %too_small = scalar.cmpi slt, %scale_exp_raw, %cn126_i32 : i32
+  %scale_exp_low = scf.select %too_small, %cn126_i32, %scale_exp_raw : i32
+  %too_large = scalar.cmpi sgt, %scale_exp_low, %c126_i32 : i32
+  %scale_exp_sel = scf.select %too_large, %c126_i32, %scale_exp_low : i32
+  %scale_exp = scf.select %weight_prescaled, %scale_exp_sel, %cn6_i32 : i32
+  %scale_field = scalar.addi %scale_exp, %c127_i32 : i32
+  %scale_bits = scalar.shli %scale_field, %c23_i32 : i32
+  %activation_scale_s = scalar.bitcast %scale_bits : i32 to f32
+  %activation_scale = vector.from_elements %activation_scale_s, %activation_scale_s, %activation_scale_s, %activation_scale_s : vector<4xf32>
+  %unscale_bias = scf.select %weight_prescaled, %c1_i32, %c0_i32 : i32
+  %unscale_exp0 = scalar.subi %unscale_bias, %scale_exp : i32
+  %unscale_exp = scalar.addi %unscale_exp0, %c127_i32 : i32
+  %unscale_bits = scalar.shli %unscale_exp, %c23_i32 : i32
+  %result_unscale_s = scalar.bitcast %unscale_bits : i32 to f32
+  %result_unscale = vector.from_elements %result_unscale_s, %result_unscale_s, %result_unscale_s, %result_unscale_s : vector<4xf32>
   %init00 = vector.fragment<init> %zero_accumulator shape [%m, %n] : vector<4xf32>
   %init01 = vector.fragment<init> %zero_accumulator shape [%m, %n] : vector<4xf32>
   %init10 = vector.fragment<init> %zero_accumulator shape [%m, %n] : vector<4xf32>
@@ -189,7 +242,7 @@ func.def inline @ggml_mul_mat_f32_f32_wmma_tiled(%weight_format: index, %token_c
             %bounded_token, %input_token_count = index.assume %token, %bounded_token_count [lt(%token, %bounded_token_count)] : index, index
             %mask = vector.mask.range [%input_k to %bounded_input_size step %c1] : index -> vector<4xi1>
             %loaded = vector.load.mask %input_view[%bounded_token, %input_k], %mask, %c0_f32x4 : view<[%bounded_token_count]x[%bounded_input_size]xf32>, vector<4xi1>, vector<4xf32>
-            %prescaled = vector.mulf %loaded, %activation_prescale : vector<4xf32>
+            %prescaled = vector.mulf %loaded, %activation_scale : vector<4xf32>
             %converted = vector.fptrunc %prescaled : vector<4xf32> to vector<4xf16>
             scf.yield %converted : vector<4xf16>
           } else {

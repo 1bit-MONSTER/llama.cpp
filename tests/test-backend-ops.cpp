@@ -15734,6 +15734,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_mul_mat_large_activation(type_a, 2048, 22, 4096, 2.4e-2f));
     }
+    // NemoChonk's random fixture has norm weights ~N(0, 0.1), so its activations are ~0.1 and its ReLU_SQR
+    // expert/dense down-projections are smaller still. The F32/BF16 dense and routed WMMA cores now pick their
+    // activation prescale per workgroup/tile from the tile maximum: at the old fixed 2^-6 these cases underflowed
+    // to f16 subnormals and, for some seeds, gave NMSE 1e-3..6e-1 instead of the 1e-4 bar.
+    for (float magnitude : { 1e-4f, 1e-5f }) {
+        for (ggml_type type_a : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+            test_cases.emplace_back(new test_mul_mat_large_activation(type_a, 256, 64, 384, magnitude));
+            test_cases.emplace_back(new test_mul_mat_id_large_activation(type_a, 2, 2, 128, 64, 384, magnitude));
+        }
+    }
 
     // engine #1997: the registrations that read a packed weight layout, each reached with a resident weight.
     // q4_K at 512 tokens (packed prefill), q6_K at 512 (prefill), 8 (i8 prepacked; the skinny form at k = 512, m = 4096)

@@ -67,6 +67,14 @@ template.def<@ggml.mul_mat_id_f32_f32_wmma.core> device @ggml_mul_mat_id_f32_f32
   %c63 = index.constant 63 : index
   %c64 = index.constant 64 : index
   %c256 = index.constant 256 : index
+  %c3 = index.constant 3 : index
+  %c127_i32 = scalar.constant 127 : i32
+  %c255_i32 = scalar.constant 255 : i32
+  %c138_i32 = scalar.constant 138 : i32
+  %c126_i32 = scalar.constant 126 : i32
+  %cn126_i32 = scalar.constant -126 : i32
+  %cn6_i32 = scalar.constant -6 : i32
+  %c23_i32 = scalar.constant 23 : i32
   %c0_offset = index.constant 0 : offset
   %c4_bytes = index.constant 4 : offset
   %weight_stage_bytes = index.constant 5120 : offset
@@ -75,38 +83,20 @@ template.def<@ggml.mul_mat_id_f32_f32_wmma.core> device @ggml_mul_mat_id_f32_f32
   %wave_result_stage_bytes = index.constant 1024 : offset
   %result_stage_bytes = index.constant 2048 : offset
   %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
   %cn1_i32 = scalar.constant -1 : i32
+  %c0_f32 = scalar.constant 0.0 : f32
   %c0_f16x4 = vector.splatf 0.0 : vector<4xf16>
-  // engine #1539: the activations go through f16 for the matrix multiply, and f16 ends at 65504. An expert's
-  // down-projection reads the SwiGLU output, which is not normalised: flint's layer 46 reaches +-9.1e4 on an ordinary
-  // prompt, the narrowing made that inf, the route sum inf - inf = NaN, and the NaN was stored as that token's keys and
-  // values. So the activations are narrowed at 2^-6 of their value and the f32 accumulator is scaled back by 2^6 when a
-  // tile is published. Both factors are powers of two, so nothing is rounded differently while the scaled value is a
-  // normal f16: the representable window moves from [6.1e-5, 6.55e4] to [3.9e-3, 4.19e6]. Below 3.9e-3 an element is
-  // rounded to a multiple of 3.8e-6 instead of keeping 11 bits, which is far under the rounding already applied to the
-  // order-1 elements it is summed with (4.9e-4 at 1.0).
-  %activation_prescale = vector.splatf 0.015625 : vector<4xf32>
-  %result_unscale_activation = vector.splatf 64.0 : vector<4xf32>
-  // Dense F32/BF16 expert weights are narrowed for f16 WMMA staging like the activations. Without a
-  // prescale a BF16 weight above the f16 range (65504) narrows to inf and the route sum inf - inf = NaN
-  // (test-backend-ops test_mul_mat_id_wide_range, weights up to 1e5). Prescale the two weight formats
-  // that can hold values f16 cannot by 2^-1 and unscale the tile by 2^7 instead of 2^6: the representable
-  // window moves to [1.22e-4, 1.31e5] with the same 2^-11 relative rounding while the value is a normal
-  // f16. 2^-1 is the smallest power-of-two shift that keeps the wide-range test's 1e5 in range
-  // (f16 max 65504 * 2 = 131008); weights above 131008 still narrow to inf and are not covered here.
-  // F16 weights are already f16 (no change), quantized formats have their own ranges.
+  // Activation prescale is chosen per 32-row partition as a power of two from the partition's own
+  // maximum absolute activation, so both large activations (engine #1539: flint's 9.1e4 expert
+  // down-projection) and small activations (NemoChonk's ReLU_SQR inputs) stay normal f16 instead of
+  // underflowing at the old fixed 2^-6. Dense F32/BF16 weights keep their 2^-1 prescale (engine #701).
   %bf16_weight_format = index.constant 30 : index
   %f32_weight_format = index.constant 32 : index
   %is_bf16_weight = index.cmp eq, %weight_format, %bf16_weight_format : index
   %is_f32_weight = index.cmp eq, %weight_format, %f32_weight_format : index
   %weight_prescaled = scalar.ori %is_bf16_weight, %is_f32_weight : i1
   %weight_prescale = vector.splatf 0.5 : vector<4xf32>
-  %result_unscale_dense = vector.splatf 128.0 : vector<4xf32>
-  %result_unscale = scf.if %weight_prescaled -> (vector<4xf32>) {
-    scf.yield %result_unscale_dense : vector<4xf32>
-  } else {
-    scf.yield %result_unscale_activation : vector<4xf32>
-  }
   %zero_accumulator = vector.splatf 0.0 : vector<4xf32>
   %m = index.constant 16 : index
   %n = index.constant 16 : index
@@ -156,6 +146,10 @@ template.def<@ggml.mul_mat_id_f32_f32_wmma.core> device @ggml_mul_mat_id_f32_f32
   %partition_count_i32 = kernel.subgroup.broadcast.first %partition_count_reduced : i32
   %partition_count0 = index.cast %partition_count_i32 : i32 to index
   %partition_count, %partition_capacity = index.assume %partition_count0, %maximum_partition_count [le(%partition_count0, %maximum_partition_count)] : index, index
+  %wg_size = kernel.workgroup.size<x> : index
+  %k_vec_count0 = index.add %input_size, %c3 : index
+  %k_vec_count = index.div %k_vec_count0, %c4 : index
+  %tile_vec_count = index.mul %c32, %k_vec_count : index
   scf.for %active_partition = [%partition_ordinal to %partition_count step %launch_partition_count] {
     %descriptor_ordinal, %descriptor_count = index.assume %active_partition, %partition_count [lt(%active_partition, %partition_count)] : index, index
     %table_descriptor_ordinal, %table_descriptor_capacity = index.assume %descriptor_ordinal, %maximum_partition_count [lt(%descriptor_ordinal, %maximum_partition_count)] : index, index
@@ -188,6 +182,58 @@ template.def<@ggml.mul_mat_id_f32_f32_wmma.core> device @ggml_mul_mat_id_f32_f32
       view.store %assignment_i32, %route_stage_view[%local_route] : i32, view<32xi32>
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    // Dynamic activation prescale for dense BF16/F32 expert weights: max |x| over this partition's
+    // 32 assignment rows. Other weight formats keep the fixed 2^-6 window (engine #1539), unchanged.
+    %scan_total = scf.select %weight_prescaled, %tile_vec_count, %workitem : index
+    %local_amax = scf.for %vi = [%workitem to %scan_total step %wg_size](%mx = %c0_f32 : f32) -> (f32) {
+      %local_route = index.div %vi, %k_vec_count : index
+      %k_vec = index.rem %vi, %k_vec_count : index
+      %assignment_i32_scan = view.load %route_stage_view[%local_route] : view<32xi32> -> i32
+      %valid_assignment = scalar.cmpi sge, %assignment_i32_scan, %c0_i32 : i32
+      %input_k = index.mul %k_vec, %c4 : index
+      %valid_input = index.cmp ult, %input_k, %input_size : index
+      %valid = scalar.andi %valid_assignment, %valid_input : i1
+      %values = scf.if %valid -> (vector<4xf32>) {
+        %assignment0 = index.cast %assignment_i32_scan : i32 to index
+        %assignment = index.assume %assignment0 [range(%assignment0, 0, 65535)] : index
+        %bounded_assignment, %bounded_assignment_count = index.assume %assignment, %assignment_count [lt(%assignment, %assignment_count)] : index, index
+        %token0 = index.div %bounded_assignment, %bounded_route_count : index
+        %route0 = index.rem %bounded_assignment, %bounded_route_count : index
+        %token, %input_token_count = index.assume %token0, %bounded_token_count [lt(%token0, %bounded_token_count)] : index, index
+        %input_route0 = index.rem %route0, %bounded_input_route_count : index
+        %input_route = index.assume %input_route0 [range(%input_route0, 0, 31), lt(%input_route0, %bounded_input_route_count)] : index
+        %mask = vector.mask.range [%input_k to %input_size step %c1] : index -> vector<4xi1>
+        %loaded = vector.load.mask %input_view[%token, %input_route, %input_k], %mask, %c0_f32x4 : view<[%bounded_token_count]x[%bounded_input_route_count]x[%input_size]xf32>, vector<4xi1>, vector<4xf32>
+        scf.yield %loaded : vector<4xf32>
+      } else {
+        scf.yield %c0_f32x4 : vector<4xf32>
+      }
+      %absolute = vector.absf %values : vector<4xf32>
+      %vmax = vector.reduce<maxnumf> %absolute, %c0_f32 : vector<4xf32>, f32
+      %next = scalar.maxnumf %mx, %vmax : f32
+      scf.yield %next : f32
+    }
+    %amax = kernel.workgroup.reduce<maxnumf> %local_amax : f32
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %amax_bits = scalar.bitcast %amax : f32 to i32
+    %amax_shifted = scalar.shrui %amax_bits, %c23_i32 : i32
+    %amax_e8 = scalar.andi %amax_shifted, %c255_i32 : i32
+    %scale_exp_raw = scalar.subi %c138_i32, %amax_e8 : i32
+    %too_small = scalar.cmpi slt, %scale_exp_raw, %cn126_i32 : i32
+    %scale_exp_low = scf.select %too_small, %cn126_i32, %scale_exp_raw : i32
+    %too_large = scalar.cmpi sgt, %scale_exp_low, %c126_i32 : i32
+    %scale_exp_sel = scf.select %too_large, %c126_i32, %scale_exp_low : i32
+    %scale_exp = scf.select %weight_prescaled, %scale_exp_sel, %cn6_i32 : i32
+    %scale_field = scalar.addi %scale_exp, %c127_i32 : i32
+    %scale_bits = scalar.shli %scale_field, %c23_i32 : i32
+    %activation_scale_s = scalar.bitcast %scale_bits : i32 to f32
+    %activation_scale = vector.from_elements %activation_scale_s, %activation_scale_s, %activation_scale_s, %activation_scale_s : vector<4xf32>
+    %unscale_bias = scf.select %weight_prescaled, %c1_i32, %c0_i32 : i32
+    %unscale_exp0 = scalar.subi %unscale_bias, %scale_exp : i32
+    %unscale_exp = scalar.addi %unscale_exp0, %c127_i32 : i32
+    %unscale_bits = scalar.shli %unscale_exp, %c23_i32 : i32
+    %result_unscale_s = scalar.bitcast %unscale_bits : i32 to f32
+    %result_unscale = vector.from_elements %result_unscale_s, %result_unscale_s, %result_unscale_s, %result_unscale_s : vector<4xf32>
     %load_packet = index.rem %workitem, %c8 : index
     %load_k = index.mul %load_packet, %c4 : index
     %load_row0 = index.div %workitem, %c8 : index
@@ -253,7 +299,7 @@ template.def<@ggml.mul_mat_id_f32_f32_wmma.core> device @ggml_mul_mat_id_f32_f32
               %input_k = index.add %k_origin, %load_k : index
               %mask = vector.mask.range [%input_k to %input_size step %c1] : index -> vector<4xi1>
               %loaded = vector.load.mask %input_view[%token, %input_route, %input_k], %mask, %c0_f32x4 : view<[%bounded_token_count]x[%bounded_input_route_count]x[%input_size]xf32>, vector<4xi1>, vector<4xf32>
-              %prescaled = vector.mulf %loaded, %activation_prescale : vector<4xf32>
+              %prescaled = vector.mulf %loaded, %activation_scale : vector<4xf32>
               %converted = vector.fptrunc %prescaled : vector<4xf32> to vector<4xf16>
               scf.yield %converted : vector<4xf16>
             } else {
