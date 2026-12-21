@@ -96,6 +96,26 @@ w.add_key_value(f"{ARCH}.attention.indexer.types", [0 if il % 2 else 1 for il in
 def add(name, *ne):
     w.add_tensor(name, np.zeros(tuple(reversed(ne)), dtype=np.float32))
 
+
+# engine#3849: HYV4_APE=f32|bf16 writes the k-pool position bias with the same non-zero values (all exact in BF16)
+# as F32 or BF16, so the BF16 twin proves the loader's BF16 -> F32 widening of an ADD operand against the F32 one.
+# Unset: zeros in F32, the fixture as before.
+APE = __import__("os").environ.get("HYV4_APE", "")
+
+
+def add_ape(name, *ne):
+    if APE not in ("f32", "bf16"):
+        add(name, *ne)
+        return
+    shape = tuple(reversed(ne))
+    vals = (np.arange(int(np.prod(shape)), dtype=np.float32) % 7 - 3) * np.float32(0.25)   # -0.75 .. 0.75
+    vals = vals.reshape(shape)
+    if APE == "f32":
+        w.add_tensor(name, vals)
+    else:
+        bits = (vals.view(np.uint32) >> 16).astype(np.uint16)   # exact: every value above is a BF16 value
+        w.add_tensor(name, bits, raw_dtype=gguf.GGMLQuantizationType.BF16)
+
 add("token_embd.weight", n_embd, n_vocab)
 add("output_norm.weight", n_embd)
 add("output.weight", n_embd, n_vocab)
@@ -141,7 +161,7 @@ for il in range(n_layer):
             ("indexer.attn_q_b.weight", (n_lora_q, n_idx * n_head_idx)),
             ("indexer.proj.weight", (n_embd, n_head_idx)),
         ):
-            add(p + n, *shape)
+            (add_ape if n == "indexer_compressor_ape.weight" else add)(p + n, *shape)
     if il < n_dense:
         for n, shape in (("ffn_gate.weight", (n_embd, n_ff)),
                          ("ffn_down.weight", (n_ff, n_embd)),

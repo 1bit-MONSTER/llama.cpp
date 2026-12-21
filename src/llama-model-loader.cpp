@@ -1293,9 +1293,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
+    bool is_widened = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const ctx_key key { buft, is_lazy, is_widened };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -1640,7 +1641,34 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         t_meta.nb[3] = t_meta.ne[2] * t_meta.nb[2];
     }
 
-    ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
+    ggml_backend_buffer_type_t buft = nullptr;
+    try {
+        buft = buft_for_tensor(&t_meta);
+    } catch (const std::runtime_error &) {
+        // engine#3849 (widen_bf16_f32): a BF16 weight priced as an ADD operand finds no buffer type when no backend has an
+        // F32 + BF16 ADD (the GLM-5.3 ds4 file's indexer k-pool bias). Only then -- never for a tensor that places today --
+        // is it created as F32 and widened from the file's BF16 in load_all_data; BF16 -> F32 is exact.
+        bool add_operand = false;
+        if (t_meta.type == GGML_TYPE_BF16 && !is_lazy) {
+            try {
+                add_operand = llm_tensor_info_for(tn.tensor).op == GGML_OP_ADD;
+            } catch (const std::out_of_range &) {
+            }
+        }
+        if (!add_operand) {
+            throw;
+        }
+        t_meta.type  = GGML_TYPE_F32;
+        t_meta.nb[0] = ggml_type_size(GGML_TYPE_F32);
+        for (size_t d = 1; d < GGML_MAX_DIMS; ++d) {
+            t_meta.nb[d] = t_meta.ne[d - 1] * t_meta.nb[d - 1];
+        }
+        buft = buft_for_tensor(&t_meta);   // throws its own named error if F32 does not place either
+        is_widened = true;
+        widen_bf16_f32.insert(tn.str());
+        LLAMA_LOG_INFO("%s: %s: BF16 ADD operand with no buffer type (no backend adds F32 + BF16); widened to F32 "
+                "at load, %.1f KiB\n", __func__, tn.str().c_str(), ggml_nbytes(&t_meta) / 1024.0);
+    }
     if (buft == nullptr) {
         return nullptr;
     }
@@ -1808,7 +1836,9 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             continue;
         }
         own.insert(weight);
-        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+        // the span in the FILE (the weight's own size): a widened tensor (widen_bf16_f32) is larger in memory than on
+        // disk, and its memory size would run over the next tensor's data (engine#3849)
+        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(weight->tensor) });
     }
 
     for (const auto & it : ctx_map) {
@@ -1821,7 +1851,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             if (!weight || weight->idx != idx || own.count(weight)) {
                 continue;
             }
-            other.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+            other.push_back({ weight->offs, weight->offs + ggml_nbytes(weight->tensor) });   // file span, as above
         }
     }
 
@@ -2237,6 +2267,26 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        // a BF16 ADD operand created as F32 (engine#3849, widen_bf16_f32): read the BF16 values and widen them
+        if (widen_bf16_f32.count(ggml_get_name(cur))) {
+            GGML_ASSERT(cur->type == GGML_TYPE_F32 && weight->tensor->type == GGML_TYPE_BF16);
+            const int64_t n = ggml_nelements(cur);
+            GGML_ASSERT(ggml_nelements(weight->tensor) == n);
+            std::vector<ggml_bf16_t> src((size_t) n);
+            const auto & file_w = files.at(weight->idx);
+            file_w->seek(weight->offs, SEEK_SET);
+            file_w->read_raw(src.data(), src.size() * sizeof(ggml_bf16_t));
+            std::vector<float> dst((size_t) n);
+            ggml_bf16_to_fp32_row(src.data(), dst.data(), n);
+            if (ggml_backend_buffer_is_host(cur->buffer)) {
+                memcpy(cur->data, dst.data(), n_size);
+            } else {
+                ggml_backend_tensor_set(cur, dst.data(), 0, n_size);
+            }
+            size_done += ggml_nbytes(weight->tensor);   // size_data counts the file's bytes
+            continue;
+        }
 
         // a tensor materialised by --dequant-rocmfp4 f16: read the 4-bit rows and convert them, never map them
         {
