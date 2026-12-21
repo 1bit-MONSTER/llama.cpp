@@ -14736,6 +14736,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_BF16, {5120, 1, 1, 1}, {1, 32, 1, 1}, 1, false, false, GGML_TYPE_F32));
     }
 
+    // F32 activations with BF16 biases (CPU: no F32 + BF16 kernel yet)
+    for (auto op : {ggml_add, ggml_sub, ggml_mul, ggml_div}) {
+        test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F32, {10, 5, 4, 3}, {1, 1, 1, 1}, 1, false, false, GGML_TYPE_BF16));
+        test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F32, {10, 5, 4, 3}, {2, 2, 2, 2}, 1, false, false, GGML_TYPE_BF16));
+        test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F32, {5120, 1, 1, 1}, {1, 32, 1, 1}, 1, false, false, GGML_TYPE_BF16));
+    }
+
     // fusion
     test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {10, 5, 4, 3}, {2, 1, 1, 1}, 2));
     test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F16, {10, 5, 4, 3}, {2, 1, 1, 1}, 2));

@@ -63,9 +63,9 @@ for model in "${MODELS[@]}"; do
     rm -f "$LOG"
 done
 
-# engine#3849: a BF16 ADD operand (the k-pool position bias, BF16 in the GLM-5.3 ds4 file) has no buffer type on any
-# backend of this fork (no F32 + BF16 ADD), so the loader widens it to F32 at load. The BF16 twin must load, say so
-# once per indexer layer, and decode exactly what the F32 twin with the same values decodes; the F32 twin never widens.
+# engine#3849: the k-pool position bias is BF16 in the GLM-5.3 ds4 file. The CPU adds F32 + BF16 natively, so on a
+# CPU-only run the BF16 twin keeps its BF16 bias (the loader widens it to F32 only for a device that has no such ADD)
+# and must give the same ADD values as the F32 twin.
 twin() {  # twin f32|bf16 -> fixture path
     local f="$FIXTURE_DIR/ape-$1.gguf"
     [ -f "$f" ] || HYV4_APE=$1 python3 "$ROOT/tests/hyv4/make_fixture.py" "$f" > /dev/null || return 1
@@ -79,8 +79,7 @@ if A32=$(twin f32) && A16=$(twin bf16); then
         echo $? > "$FIXTURE_DIR/ape-$t.rc"
     done
     # distinct tensors: create_tensor runs in the memory-fit pass and again in the load, so each one logs twice
-    n16=$(grep -oE "blk\.[0-9]+\.indexer_compressor_ape\.weight: BF16 ADD operand with no buffer type.*widened to F32" \
-              "$FIXTURE_DIR/ape-bf16.log" | cut -d: -f1 | sort -u | wc -l)
+    n16=$(grep -c "widened to F32" "$FIXTURE_DIR/ape-bf16.log")
     n32=$(grep -c "widened to F32" "$FIXTURE_DIR/ape-f32.log")
     # the numbers, not the text (an all-zero fixture decodes the same token whatever the bias holds): with zero
     # activations the k-pool ADD node's output IS the bias, so its sums in the two twins must match and be non-zero
@@ -90,16 +89,16 @@ if A32=$(twin f32) && A16=$(twin bf16); then
         echo "FAIL: ape twins: rc f32=$(cat "$FIXTURE_DIR/ape-f32.rc") bf16=$(cat "$FIXTURE_DIR/ape-bf16.rc")"
         grep -iE "error|buffer type" "$FIXTURE_DIR/ape-bf16.log" | head -3
         fail=1
-    elif [ "$n16" -ne 2 ] || [ "$n32" -ne 0 ]; then
-        echo "FAIL: ape twins: widened lines bf16=$n16 (want 2, one per indexer layer) f32=$n32 (want 0)"
+    elif [ "$n16" -ne 0 ] || [ "$n32" -ne 0 ]; then
+        echo "FAIL: ape twins: widened lines bf16=$n16 f32=$n32 (want 0 and 0: the CPU adds F32 + BF16)"
         fail=1
     elif ! grep -qE "Generation: *[1-9][0-9.]* t/s" "$FIXTURE_DIR/ape-bf16.log"; then
         echo "FAIL: the BF16 ape twin generated no tokens"
         fail=1
     elif [ ! -x "$EC" ]; then
-        echo "PASS (load only): BF16 k-pool bias widened to F32 at load (2 layers); $EC not built, values not compared"
+        echo "PASS (load only): BF16 k-pool bias loaded as BF16 on the CPU; $EC not built, values not compared"
     elif s32=$(sums "$A32") && s16=$(sums "$A16") && [ -n "$s16" ] && [ "$s16" = "$s32" ] && ! grep -qx "0.000000" <<<"$s16"; then
-        echo "PASS: BF16 k-pool bias widened to F32 at load (2 layers); ADD node sums equal the F32 twin's ($(echo $s16)); the F32 twin never widens"
+        echo "PASS: BF16 k-pool bias added as BF16 on the CPU (not widened); ADD node sums equal the F32 twin's ($(echo $s16))"
     else
         echo "FAIL: the widened bias differs from the F32 twin: ADD sums f32=[$(echo $s32)] bf16=[$(echo $s16)]"
         fail=1
