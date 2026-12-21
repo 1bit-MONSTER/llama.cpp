@@ -740,6 +740,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    // this graph has no routing predictor: clear any readback tensors the decoder graph left behind
+    onebit::moe::graph_begin(ctx0, gf, 0, 0, 0);
+
     // h is the flattened [hc*n_embd, n_tokens] trunk residual: normalise over that width, then shape it back
     // per stream. Normalising the 3-D view instead would put one RMS per stream (upstream #33778).
     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
