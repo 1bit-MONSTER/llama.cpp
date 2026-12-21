@@ -864,6 +864,38 @@ static CommandProgramBindings materialize_host_bindings(const CommandProgramExec
             return CommandProgramBindings::from_bindings({}, status);
         }
     }
+    // BACKLOG K-alias-realloc (engine#4641): staging is keyed on the HOST BYTE RANGE, not on the value. Two values over
+    // the same host bytes (an in-place writer's result and the storage root it is a view of: SET_ROWS into a mask, then
+    // a copy that binds the root) used to get one staging buffer each, both uploaded before the program, so the reader
+    // saw the bytes as they were before the write. A binding whose host range lies inside another staged binding's
+    // range now shares that binding's buffer at its offset. Only containment is merged: two ranges that overlap with
+    // neither inside the other keep their own buffers, as before.
+    const std::vector<CommandProgramBinding> & all_bindings = bindings.bindings();
+    // Addresses as integers: the bindings come from unrelated host allocations, and relational comparison of
+    // unrelated pointers is not defined (review of #738). The containment test below must be exact.
+    const auto host_begin = [](const CommandProgramBinding & b) { return reinterpret_cast<uintptr_t>(b.host_data) + b.offset; };
+    const auto staging_candidate = [&](const CommandProgramBinding & b) {
+        return b.host_data != nullptr && b.length != 0 && !b.weight && b.requires_materialization() &&
+               access_by_value.find(b.value.value) != access_by_value.end();
+    };
+    const auto staging_leader = [&](size_t index) {
+        size_t leader = index;
+        const CommandProgramBinding & self = all_bindings[index];
+        for (size_t other = 0; other < all_bindings.size(); ++other) {
+            const CommandProgramBinding & candidate = all_bindings[other];
+            if (other == index || !staging_candidate(candidate)) {
+                continue;
+            }
+            const bool contains = host_begin(candidate) <= host_begin(self) &&
+                                  host_begin(candidate) + candidate.length >= host_begin(self) + self.length;
+            const CommandProgramBinding & best = all_bindings[leader];
+            if (contains && (candidate.length > best.length || (candidate.length == best.length && other < leader))) {
+                leader = other;
+            }
+        }
+        return leader;
+    };
+    std::unordered_map<size_t, size_t> staging_of_leader;  // binding index of a range's leader -> prepared.host_staging index
     for (const CommandProgramBinding & binding : bindings.bindings()) {
         const auto             found_access = access_by_value.find(binding.value.value);
         const GraphValueAccess access =
@@ -994,31 +1026,42 @@ static CommandProgramBindings materialize_host_bindings(const CommandProgramExec
             continue;
         }
 
-        HostStagingBuffer staging;
-        Status            allocation_status = allocate_host_staging_buffer(context.device, binding.length, staging,
-                                                         context.pool_budget);
-        if (!allocation_status.success()) {
-            status.log("allocate host staging for value %d failed", binding.value.value);
-            status.append(allocation_status);
-            materialized.push_back(binding);
-            continue;
+        const size_t                  binding_index  = static_cast<size_t>(&binding - all_bindings.data());
+        const size_t                  leader_index   = staging_candidate(binding) ? staging_leader(binding_index) : binding_index;
+        const CommandProgramBinding & leader_binding = all_bindings[leader_index];
+        auto                          shared         = staging_of_leader.find(leader_index);
+        if (shared == staging_of_leader.end()) {
+            HostStagingBuffer staging;
+            Status            allocation_status = allocate_host_staging_buffer(context.device, leader_binding.length, staging,
+                                                             context.pool_budget);
+            if (!allocation_status.success()) {
+                status.log("allocate host staging for value %d failed", binding.value.value);
+                status.append(allocation_status);
+                materialized.push_back(binding);
+                continue;
+            }
+            staging.value     = leader_binding.value.value;
+            staging.host_data = static_cast<uint8_t *>(leader_binding.host_data) + leader_binding.offset;
+            prepared.host_staging.push_back(std::move(staging));
+            shared = staging_of_leader.emplace(leader_index, prepared.host_staging.size() - 1).first;
         }
-        staging.value                        = binding.value.value;
-        staging.host_data                    = static_cast<uint8_t *>(binding.host_data) + binding.offset;
-        staging.upload                       = access.read;
+        HostStagingBuffer & staging = prepared.host_staging[shared->second];
+        // A buffer more than one value is bound into, or one that is wider than the value that asked for it, must
+        // hold the host bytes first: a partial write is written back over the whole range.
+        const bool shared_range = leader_index != binding_index;
+        staging.upload          = staging.upload || access.read || shared_range;
         // ours: never write a graph input back to the caller's host tensor (ggml reuses that memory). AMD: only main
         // graph writes are observable; initializers may synthesize device metadata from caller inputs.
-        staging.download                     = access.main_write && !binding.graph_input;
-        if (staging.upload && context.host_buffers != nullptr) {
+        staging.download        = staging.download || (access.main_write && !binding.graph_input);
+        if (staging.upload && !staging.source_host_buffer.valid() && context.host_buffers != nullptr) {
             staging.source_host_buffer = context.host_buffers->find(staging.host_data, staging.length);
         }
         CommandProgramBinding device_binding = binding;
         device_binding.buffer                = staging.buffer;
         device_binding.host_data             = nullptr;
-        device_binding.offset                = 0;
-        device_binding.capacity              = binding.length;
+        device_binding.offset                = static_cast<size_t>(host_begin(binding) - host_begin(leader_binding));
+        device_binding.capacity              = leader_binding.length;
         materialized.push_back(device_binding);
-        prepared.host_staging.push_back(std::move(staging));
     }
     // engine #674: what the staging round trip actually carries. A graph whose weight ops all run on the CPU turns
     // every weight into a staging buffer, so the set's shape and byte totals are the thing to look at.
