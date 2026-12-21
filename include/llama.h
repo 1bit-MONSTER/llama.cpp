@@ -529,11 +529,16 @@ extern "C" {
     LLAMA_API struct llama_model_quantize_params llama_model_quantize_default_params(void);
 
     // Initialize the llama + ggml backend
-    // Call once at the start of the program
+    // Call once per host instance at the start of a program; reference-counted, so nested
+    // llama_backend_init/free pairs (several embedded servers in one process, engine#3848) release the
+    // backend only on the last free.
     LLAMA_API void llama_backend_init(void);
 
-    // Call once at the end of the program - currently only used for MPI
+    // Release one llama_backend_init() reference; only the last pair frees the backend.
     LLAMA_API void llama_backend_free(void);
+
+    // Active llama_backend_init() references (0 when the backend is free). For multi-instance hosts/tests.
+    LLAMA_API int llama_backend_refcount(void);
 
     // Optional: enable numa optimizations
     // TODO: deprecate and make part of llama_backend_init()
