@@ -895,6 +895,9 @@
   },
   {
    "path": "ops/get_rows_general_f32.loom"
+  },
+  {
+   "path": "ops/l2_norm_f32.loom"
   }
  ],
  "exports": [
@@ -16487,6 +16490,77 @@
     "mode": "direct",
     "primary_sources": [
      "ops/get_rows_general_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "ggml_l2_norm_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_l2_norm_f32",
+   "source": "ops/l2_norm_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "rows",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "rows",
+     "type": "index"
+    },
+    {
+     "name": "elements",
+     "type": "index"
+    },
+    {
+     "name": "ne0",
+     "type": "index"
+    },
+    {
+     "name": "ne1",
+     "type": "index"
+    },
+    {
+     "name": "ne2",
+     "type": "index"
+    },
+    {
+     "name": "stride0",
+     "type": "index"
+    },
+    {
+     "name": "stride1",
+     "type": "index"
+    },
+    {
+     "name": "stride2",
+     "type": "index"
+    },
+    {
+     "name": "stride3",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "source",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/l2_norm_f32.loom"
     ],
     "library_sources": []
    },

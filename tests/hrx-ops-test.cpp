@@ -615,6 +615,83 @@ static void run_pad_general_schedule_checks() {
             !one(kernels, "loom_libs:ggml_pad_f32"));
 }
 
+// orchestrator 2026-12-19 (option 1, gap op 2): common.l2_norm_f32 serves standalone f32 L2_NORM - packed rows,
+// element-strided views and permuted non-contiguous rows, one program per eps with shape/strides as launch scalars.
+// Host only: plans are built for gfx1151 without a device.
+static void run_l2_norm_schedule_checks() {
+    const auto plan = [](ggml_type type, const std::array<int64_t, 4> & ne, float eps, int shape_kind,
+                         std::vector<std::string> & kernels, ggml::hrx::KernelSpecialization & spec) {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * src = nullptr;
+        if (shape_kind == 0) {
+            src = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
+        } else if (shape_kind == 1) {
+            src = ggml_new_tensor_4d(ctx, type, ne[1], ne[0], ne[2], ne[3]);
+            src = ggml_permute(ctx, src, 1, 0, 2, 3);
+        } else {
+            ggml_tensor * parent = ggml_new_tensor_4d(ctx, type, ne[0], ne[1] * 2, ne[2], ne[3]);
+            src = ggml_view_4d(ctx, parent, ne[0], ne[1], ne[2], ne[3], parent->nb[1], parent->nb[2],
+                               parent->nb[3], 0);
+        }
+        ggml_tensor * out   = ggml_l2_norm(ctx, src, eps);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler scheduler;
+        const bool scheduled = scheduler.schedule_graph(imported.graph, { "gfx1151" });
+        kernels.clear();
+        if (scheduled && !scheduler.plan().dispatches.empty()) {
+            for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
+                kernels.push_back(kernel_name_for_id(dispatch.kernel.kernel_id));
+            }
+            if (scheduler.plan().dispatches.size() == 1) {
+                spec = scheduler.plan().dispatches.front().kernel;
+            }
+        }
+        ggml_free(ctx);
+        return scheduled;
+    };
+    const auto one = [](const std::vector<std::string> & kernels, const char * name) {
+        return kernels.size() == 1 && kernels.front() == name;
+    };
+    std::vector<std::string> kernels;
+    ggml::hrx::KernelSpecialization packed;
+    ggml::hrx::KernelSpecialization permuted;
+    ggml::hrx::KernelSpecialization view;
+    ggml::hrx::KernelSpecialization other_eps;
+    // packed rows
+    REQUIRE(plan(GGML_TYPE_F32, { 64, 5, 4, 3 }, 1e-5f, 0, kernels, packed));
+    REQUIRE(one(kernels, "loom_libs:ggml_l2_norm_f32"));
+    REQUIRE(packed.workload_specialization == ggml::hrx::WorkloadSpecialization::Dynamic);
+    REQUIRE(packed.integer_parameters.at("rows") == 60);
+    REQUIRE(packed.integer_parameters.at("elements") == 64 * 60);
+    REQUIRE(packed.compile_parameters.count("ggml.l2_norm_f32.eps") == 1);
+    // permuted non-contiguous rows (noncontig_rows shape)
+    REQUIRE(plan(GGML_TYPE_F32, { 64, 5, 4, 3 }, 1e-5f, 1, kernels, permuted));
+    REQUIRE(one(kernels, "loom_libs:ggml_l2_norm_f32"));
+    REQUIRE(permuted.compile_parameters == packed.compile_parameters);
+    REQUIRE(permuted.integer_parameters.at("ne0") == 64);
+    REQUIRE(permuted.integer_parameters.at("stride0") == 5);
+    REQUIRE(permuted.integer_parameters.at("stride1") == 1);
+    // strided view (v shape): current row keeps its parent strides
+    REQUIRE(plan(GGML_TYPE_F32, { 64, 5, 4, 3 }, 1e-5f, 2, kernels, view));
+    REQUIRE(one(kernels, "loom_libs:ggml_l2_norm_f32"));
+    REQUIRE(view.compile_parameters == packed.compile_parameters);
+    // one program per eps: a different eps is a different compile spec
+    REQUIRE(plan(GGML_TYPE_F32, { 64, 5, 4, 3 }, 0.1f, 0, kernels, other_eps));
+    REQUIRE(one(kernels, "loom_libs:ggml_l2_norm_f32"));
+    REQUIRE(other_eps.compile_parameters != packed.compile_parameters);
+    // f16 is not this route
+    REQUIRE(!plan(GGML_TYPE_F16, { 64, 5, 4, 3 }, 1e-5f, 0, kernels, packed) ||
+            kernels.empty() || !one(kernels, "loom_libs:ggml_l2_norm_f32"));
+}
+
+
 // engine#3491: Inkling's MoE SITU activation scales and sigmoids `gate` / `up`, views of the fused gate_up output
 // (1152 of every 2304 columns). common.scale_strided_f32 / common.unary_strided_f32 densify the view and run the packed
 // kernel; a packed input keeps the packed matcher. Host only: the plan is built for gfx1151 without a device.
@@ -11179,6 +11256,7 @@ static void register_basic_ops_cases(Suite & suite) {
     suite.host_case("strided_elementwise.schedule", [] { run_strided_elementwise_schedule_checks(); });   // engine#3491
     suite.host_case("pad_tail.schedule", [] { run_pad_tail_schedule_checks(); });   // engine#3577
     suite.host_case("pad_general.schedule", [] { run_pad_general_schedule_checks(); });   // orchestrator 2026-12-19
+    suite.host_case("l2_norm.schedule", [] { run_l2_norm_schedule_checks(); });   // orchestrator 2026-12-19
     suite.host_case("rmsnorm.strided.schedule", [] { run_rmsnorm_strided_schedule_checks(); });   // engine#3554
     // engine#3383: the fallback takes an alternate only through a full ordered layout alias, never through a reordering
     // view or a write that reuses the storage.

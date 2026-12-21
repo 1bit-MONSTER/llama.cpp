@@ -18,6 +18,7 @@
 #include "dispatch-scale.h"
 #include "dispatch-grouped-mul-mat.h"
 #include "dispatch-pad.h"
+#include "dispatch-l2-norm.h"
 #include "dispatch-small-rows.h"
 #include "dispatch-strided-elementwise.h"
 #include "dispatch-rmsnorm-strided.h"
@@ -60,6 +61,7 @@ void register_common_dispatches(DispatchRegistryBuilder & registry) {
     register_scale_dispatch(registry);
     register_small_rows_dispatches(registry);
     register_pad_dispatches(registry);
+    register_l2_norm_dispatches(registry);
     register_strided_elementwise_dispatches(registry);
     register_rmsnorm_strided_dispatches(registry);
     register_mul_mat_id_decode_dispatches(registry);
