@@ -25,8 +25,9 @@ namespace ggml::hrx {
 // input and output are token-major, so the tail is the same buffers bound at
 // the head's byte offset. Returns false (appending nothing) for an empty head
 // or a tail shorter than 2 tokens.
-bool common_append_mul_mat_token_tail(const CommonMulMatMatch & match,
-                                      int64_t                   head_tokens,
-                                      DispatchMatch &           dispatch_match);
+bool common_append_mul_mat_token_tail(const DispatchMatchContext & context,
+                                      const CommonMulMatMatch &    match,
+                                      int64_t                      head_tokens,
+                                      DispatchMatch &              dispatch_match);
 
 }  // namespace ggml::hrx

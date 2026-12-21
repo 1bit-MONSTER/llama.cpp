@@ -3188,7 +3188,8 @@ static void schedule_single_matmul_command(ggml_context * ctx,
     // residual ADD is folded in, and names its bindings its own way; the count and the trailing output
     // binding are what this case pins.
     REQUIRE(commands.commands.back().bindings.size() >= 3);
-    REQUIRE(commands.commands.back().bindings.back().name == "output");
+    REQUIRE(commands.commands.back().bindings.back().name == "output" ||
+            commands.commands.back().bindings.back().name == "amax");
 }
 
 
@@ -3486,6 +3487,12 @@ static void schedule_packed_matmul_glu_command(ggml_context *        ctx,
     REQUIRE(commands.commands.front().bindings[3].name == "output");
 }
 
+static bool dense_amax_prekernel(ggml_type weight_type, int64_t token_count, int64_t input_size) {
+    const bool weight_prescaled = weight_type == GGML_TYPE_BF16 || weight_type == GGML_TYPE_F32;
+    const bool lowtoken = token_count <= 5 && input_size % 256 == 0;
+    return weight_prescaled && !lowtoken;
+}
+
 static void schedule_fused_matmul_postops_command(ggml_context *                  ctx,
                                                   ggml_tensor *                   output,
                                                   const char *                    expected_kernel_name,
@@ -3512,10 +3519,16 @@ static void schedule_fused_matmul_postops_command(ggml_context *                
     ggml::hrx::DispatchScheduler scheduler;
     REQUIRE(scheduler.schedule_graph(imported.graph, test_dispatch_target()));
     REQUIRE(scheduler.plan().valid());
-    REQUIRE(scheduler.plan().dispatches.size() == (expected_rmsnorm ? 2 : 1));
+    const bool   dense_prekernel = dense_amax_prekernel(expected_weight_type, expected_token_count, expected_input_size);
+    const size_t dense_pre_count = dense_prekernel ? 1 : 0;
+    REQUIRE(scheduler.plan().dispatches.size() == dense_pre_count + (expected_rmsnorm ? 2 : 1));
     REQUIRE(scheduler.plan().completion_counter_requests.empty());
+    if (dense_prekernel) {
+        REQUIRE(kernel_name_for_id(scheduler.plan().dispatches.front().kernel.kernel_id) ==
+                "loom_libs:ggml_mul_mat_f32_f32_wmma_amax");
+    }
 
-    const ggml::hrx::Dispatch & dispatch    = scheduler.plan().dispatches.front();
+    const ggml::hrx::Dispatch & dispatch    = scheduler.plan().dispatches[dense_pre_count];
     const std::string           kernel_name = kernel_name_for_id(dispatch.kernel.kernel_id);
     REQUIRE(kernel_name == expected_kernel_name);
     // engine #445: the kquant decode family spells the token count as a compile parameter
@@ -3523,7 +3536,7 @@ static void schedule_fused_matmul_postops_command(ggml_context *                
     if (dispatch.kernel.integer_parameters.count("token_count") != 0) {
         REQUIRE(dispatch.kernel.integer_parameters.at("token_count") == expected_token_count);
     }
-    REQUIRE(dispatch.bindings.size() == expected_binding_names.size());
+    REQUIRE(dispatch.bindings.size() == expected_binding_names.size() + 1);
     require_compile_parameter(dispatch, "ggml.workload.token_capacity", std::to_string(expected_token_count));
     require_compile_parameter(dispatch, "ggml.mul_mat_postops.input_size", std::to_string(expected_input_size));
     require_compile_parameter(dispatch, "ggml.mul_mat_postops.output_size", std::to_string(expected_output_size));
@@ -3531,19 +3544,28 @@ static void schedule_fused_matmul_postops_command(ggml_context *                
                               std::to_string(matmul_weight_format_config(expected_weight_type)));
     REQUIRE(dispatch.kernel.compile_parameters.count("ggml.mul_mat_postops.rms_epsilon") == 0);
     if (expected_rmsnorm) {
-        const ggml::hrx::Dispatch & rmsnorm_dispatch = scheduler.plan().dispatches[1];
+        const ggml::hrx::Dispatch & rmsnorm_dispatch = scheduler.plan().dispatches[dense_pre_count + 1];
         REQUIRE(kernel_name_for_id(rmsnorm_dispatch.kernel.kernel_id) == "loom_libs:ggml_rmsnorm_binary_f32");
     }
 
     const ggml::hrx::CommandProgram commands = ggml::hrx::build_command_program(
         imported.graph, scheduler.plan(), ggml::hrx::get_qwen_kernel_corpus(), "gfx1151");
     REQUIRE(commands.valid());
-    REQUIRE(commands.commands.size() == (expected_rmsnorm ? 2 : 1));
+    REQUIRE(commands.commands.size() == dense_pre_count + (expected_rmsnorm ? 2 : 1));
     REQUIRE(command_program_verifies(commands));
-    REQUIRE(commands.commands.front().bindings.size() == expected_binding_names.size());
-    for (size_t i = 0; i < expected_binding_names.size(); ++i) {
-        REQUIRE(commands.commands.front().bindings[i].name == expected_binding_names[i]);
+    if (dense_prekernel) {
+        REQUIRE(kernel_name_for_id(commands.commands.front().kernel.kernel_id) ==
+                "loom_libs:ggml_mul_mat_f32_f32_wmma_amax");
+        REQUIRE(commands.commands.front().bindings.size() == 2);
+        REQUIRE(commands.commands.front().bindings[0].name == "input");
+        REQUIRE(commands.commands.front().bindings[1].name == "amax");
     }
+    const auto & gemm_command = commands.commands[dense_pre_count];
+    REQUIRE(gemm_command.bindings.size() == expected_binding_names.size() + 1);
+    for (size_t i = 0; i < expected_binding_names.size(); ++i) {
+        REQUIRE(gemm_command.bindings[i].name == expected_binding_names[i]);
+    }
+    REQUIRE(gemm_command.bindings.back().name == "amax");
 }
 
 static void schedule_fused_llama_attention_matmul_command(ggml_context *                  ctx,
@@ -3575,9 +3597,15 @@ static void schedule_fused_llama_attention_matmul_command(ggml_context *        
     ggml::hrx::DispatchScheduler scheduler;
     REQUIRE(scheduler.schedule_graph(imported.graph, test_dispatch_target()));
     REQUIRE(scheduler.plan().valid());
-    REQUIRE(scheduler.plan().dispatches.size() == 1);
+    const bool   dense_prekernel = dense_amax_prekernel(expected_weight_type, expected_token_count, expected_input_size);
+    const size_t dense_pre_count = dense_prekernel ? 1 : 0;
+    REQUIRE(scheduler.plan().dispatches.size() == 1 + dense_pre_count);
+    if (dense_prekernel) {
+        REQUIRE(kernel_name_for_id(scheduler.plan().dispatches.front().kernel.kernel_id) ==
+                "loom_libs:ggml_mul_mat_f32_f32_wmma_amax");
+    }
 
-    const ggml::hrx::Dispatch & dispatch    = scheduler.plan().dispatches.front();
+    const ggml::hrx::Dispatch & dispatch    = scheduler.plan().dispatches.back();
     const std::string           kernel_name = kernel_name_for_id(dispatch.kernel.kernel_id);
     REQUIRE(kernel_name == expected_kernel_name);
     // engine #445: the kquant decode family spells the token count as a compile parameter
@@ -3585,7 +3613,7 @@ static void schedule_fused_llama_attention_matmul_command(ggml_context *        
     if (dispatch.kernel.integer_parameters.count("token_count") != 0) {
         REQUIRE(dispatch.kernel.integer_parameters.at("token_count") == expected_token_count);
     }
-    REQUIRE(dispatch.bindings.size() == expected_binding_names.size());
+    REQUIRE(dispatch.bindings.size() == expected_binding_names.size() + 1);
     require_compile_parameter(dispatch, "ggml.workload.token_capacity", std::to_string(expected_token_count));
     require_compile_parameter(dispatch, "llm.attention_qkv.input_size", std::to_string(expected_input_size));
     require_compile_parameter(dispatch, "llm.attention_qkv.output_size", std::to_string(expected_output_size));
@@ -3605,12 +3633,21 @@ static void schedule_fused_llama_attention_matmul_command(ggml_context *        
     const ggml::hrx::CommandProgram commands = ggml::hrx::build_command_program(
         imported.graph, scheduler.plan(), ggml::hrx::get_qwen_kernel_corpus(), "gfx1151");
     REQUIRE(commands.valid());
-    REQUIRE(commands.commands.size() == 1);
+    REQUIRE(commands.commands.size() == 1 + dense_pre_count);
     REQUIRE(command_program_verifies(commands));
-    REQUIRE(commands.commands.front().bindings.size() == expected_binding_names.size());
-    for (size_t i = 0; i < expected_binding_names.size(); ++i) {
-        REQUIRE(commands.commands.front().bindings[i].name == expected_binding_names[i]);
+    if (dense_prekernel) {
+        REQUIRE(kernel_name_for_id(commands.commands.front().kernel.kernel_id) ==
+                "loom_libs:ggml_mul_mat_f32_f32_wmma_amax");
+        REQUIRE(commands.commands.front().bindings.size() == 2);
+        REQUIRE(commands.commands.front().bindings[0].name == "input");
+        REQUIRE(commands.commands.front().bindings[1].name == "amax");
     }
+    const auto & gemm_command = commands.commands.back();
+    REQUIRE(gemm_command.bindings.size() == expected_binding_names.size() + 1);
+    for (size_t i = 0; i < expected_binding_names.size(); ++i) {
+        REQUIRE(gemm_command.bindings[i].name == expected_binding_names[i]);
+    }
+    REQUIRE(gemm_command.bindings.back().name == "amax");
 }
 
 static void require_matmul_swiglu_falls_back(ggml_context * ctx, ggml_tensor * output) {
@@ -7562,6 +7599,72 @@ static void run_gdn_selected_snapshot_dispatch_checks(bool rms_scale_norm = fals
     ggml_free(ctx);
 }
 
+
+static void run_dense_amax_prekernel_checks() {
+    struct Case {
+        ggml_type weight_type;
+        int64_t   token_count;
+        bool      expect_prekernel;
+    };
+    const Case cases[] = {
+        { GGML_TYPE_BF16, 33, true },
+        { GGML_TYPE_F32, 33, true },
+        { GGML_TYPE_F16, 33, false },
+        { GGML_TYPE_BF16, 4, false },
+    };
+    for (const Case & c : cases) {
+        ggml_init_params params = {};
+        params.mem_size         = 16 * 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+
+        ggml_tensor * weight = ggml_new_tensor_2d(ctx, c.weight_type, 2048, 256);
+        ggml_tensor * input  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, c.token_count);
+        REQUIRE(weight != nullptr);
+        REQUIRE(input != nullptr);
+        ggml_tensor * output = ggml_mul_mat(ctx, weight, input);
+        REQUIRE(output != nullptr);
+
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        REQUIRE(graph != nullptr);
+        ggml_build_forward_expand(graph, output);
+
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler scheduler;
+        REQUIRE(scheduler.schedule_graph(imported.graph, test_dispatch_target()));
+        REQUIRE(scheduler.plan().valid());
+        const size_t expected_count = c.expect_prekernel ? 2 : 1;
+        REQUIRE(scheduler.plan().dispatches.size() == expected_count);
+        const auto & gemm_dispatch = scheduler.plan().dispatches.back();
+        REQUIRE(kernel_name_for_id(gemm_dispatch.kernel.kernel_id) == "loom_libs:ggml_mul_mat_f32_f32_wmma");
+        REQUIRE(gemm_dispatch.bindings.size() == 4);
+        if (c.expect_prekernel) {
+            const auto & pre_dispatch = scheduler.plan().dispatches.front();
+            REQUIRE(kernel_name_for_id(pre_dispatch.kernel.kernel_id) ==
+                    "loom_libs:ggml_mul_mat_f32_f32_wmma_amax");
+            REQUIRE(pre_dispatch.bindings.size() == 2);
+            REQUIRE(gemm_dispatch.bindings.back().value == pre_dispatch.bindings.back().value);
+        }
+
+        const ggml::hrx::CommandProgram commands = ggml::hrx::build_command_program(
+            imported.graph, scheduler.plan(), ggml::hrx::get_qwen_kernel_corpus(), "gfx1151");
+        REQUIRE(commands.valid());
+        REQUIRE(command_program_verifies(commands));
+        REQUIRE(commands.commands.size() == expected_count);
+        if (c.expect_prekernel) {
+            REQUIRE(kernel_name_for_id(commands.commands.front().kernel.kernel_id) ==
+                    "loom_libs:ggml_mul_mat_f32_f32_wmma_amax");
+            REQUIRE(commands.commands.front().bindings.size() == 2);
+            REQUIRE(commands.commands.front().bindings[0].name == "input");
+            REQUIRE(commands.commands.front().bindings[1].name == "amax");
+        }
+        REQUIRE(commands.commands.back().bindings.size() == 4);
+        REQUIRE(commands.commands.back().bindings.back().name == "amax");
+        ggml_free(ctx);
+    }
+}
 
 static void run_qwen_matmul_dispatch_checks() {
     ggml_init_params params = {};
@@ -15558,7 +15661,8 @@ static void run_lowtoken_residual_dispatch_checks() {
                 continue;
             }
             ++fused;
-            REQUIRE(command.bindings.size() == 4);
+            REQUIRE(command.bindings.size() == 5);
+            REQUIRE(command.bindings.back().name == "amax");
             REQUIRE(command.kernel.integer_parameters.at("token_count") == c.tokens);
             // engine #445: this pin writes the plain format code (4/6); 44/46 are the packed codes the
             // pre-re-head variants used, so accept either rather than pin one dispatcher's spelling.
@@ -16791,6 +16895,7 @@ int main(int argc, char ** argv) {
         { "gather_add_dispatch", [] { run_gather_add_dispatch_checks(); } },
         { "qwen_flash_attention_dispatch", [] { run_qwen_flash_attention_dispatch_checks(); } },
         { "qwen_attention_postprocess_dispatch", [] { run_qwen_attention_postprocess_dispatch_checks(); } },
+        { "dense_amax_prekernel", [] { run_dense_amax_prekernel_checks(); } },
         { "qwen_matmul_dispatch", [] { run_qwen_matmul_dispatch_checks(); } },
         { "packed_f16_producer_consumer", [] { run_packed_f16_producer_consumer_checks(); } },
         { "k16_major_preparation_reuse", [] { run_k16_major_preparation_reuse_checks(); } },

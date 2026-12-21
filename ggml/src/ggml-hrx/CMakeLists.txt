@@ -320,6 +320,7 @@ ggml_add_backend_library(ggml-hrx
     dispatch_registration/common/dispatch-mul-mat-rocmfp4.h
     dispatch_registration/common/dispatch-mul-mat-tail.cpp
     dispatch_registration/common/dispatch-mul-mat-tail.h
+    dispatch_registration/common/dispatch-mul-mat-amax.h
     dispatch_registration/common/dispatch-mul-mat-common.h
     dispatch_registration/common/dispatch-mul-mat-weight-format.h
     dispatch_registration/common/dispatch-mul-mat.h

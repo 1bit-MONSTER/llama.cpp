@@ -16,7 +16,7 @@ config.decl @ggml.workload.token_capacity : %value: index where [range(%value, 1
 // Op wrappers provide publication and tile-finalization hooks by defining:
 //   ggml.mul_mat_f32_f32_wmma.publish_vector4
 //   ggml.mul_mat_f32_f32_wmma.finish_tile
-template.decl @ggml.mul_mat_f32_f32_wmma.core(%weight_format: index, %token_count: index, %input_size0: index, %output_size0: index, %output_accumulation: index, %output_unary_op: index, %epsilon: f32, %channel_tile: index, %token_tile: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %residual_input: buffer, %residual_output: buffer, %norm_weight: buffer, %normalized_output: buffer, %completion_counters: buffer)
+template.decl @ggml.mul_mat_f32_f32_wmma.core(%weight_format: index, %token_count: index, %input_size0: index, %output_size0: index, %output_accumulation: index, %output_unary_op: index, %epsilon: f32, %channel_tile: index, %token_tile: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %residual_input: buffer, %residual_output: buffer, %norm_weight: buffer, %normalized_output: buffer, %completion_counters: buffer, %amax_tiles: buffer)
 
 template.decl @ggml.mul_mat_f32_f32_wmma.finish_tile(%arg0: index, %arg1: index, %arg2: index, %arg3: index, %arg4: index, %arg5: index, %arg6: f32, %arg7: index, %arg8: index, %arg9: buffer, %arg10: buffer, %arg11: buffer, %arg12: buffer, %arg13: buffer, %arg14: buffer, %arg15: buffer)
 
@@ -34,7 +34,7 @@ func.decl @ggml_iq3s_grid_f32_halves() -> (vector<32xf32>, vector<32xf32>, vecto
 
 func.decl @ggml_dequant_f16_vector4(%iq4nl_table: vector<16xi8>, %iq3s_grid_low0: vector<32xf32>, %iq3s_grid_low1: vector<32xf32>, %iq3s_grid_low2: vector<32xf32>, %iq3s_grid_low3: vector<32xf32>, %iq3s_grid_low4: vector<32xf32>, %iq3s_grid_low5: vector<32xf32>, %iq3s_grid_low6: vector<32xf32>, %iq3s_grid_low7: vector<32xf32>, %iq3s_grid_low8: vector<32xf32>, %iq3s_grid_low9: vector<32xf32>, %iq3s_grid_low10: vector<32xf32>, %iq3s_grid_low11: vector<32xf32>, %iq3s_grid_low12: vector<32xf32>, %iq3s_grid_low13: vector<32xf32>, %iq3s_grid_low14: vector<32xf32>, %iq3s_grid_low15: vector<32xf32>, %iq3s_grid_high0: vector<32xf32>, %iq3s_grid_high1: vector<32xf32>, %iq3s_grid_high2: vector<32xf32>, %iq3s_grid_high3: vector<32xf32>, %iq3s_grid_high4: vector<32xf32>, %iq3s_grid_high5: vector<32xf32>, %iq3s_grid_high6: vector<32xf32>, %iq3s_grid_high7: vector<32xf32>, %iq3s_grid_high8: vector<32xf32>, %iq3s_grid_high9: vector<32xf32>, %iq3s_grid_high10: vector<32xf32>, %iq3s_grid_high11: vector<32xf32>, %iq3s_grid_high12: vector<32xf32>, %iq3s_grid_high13: vector<32xf32>, %iq3s_grid_high14: vector<32xf32>, %iq3s_grid_high15: vector<32xf32>, %weight_format: index, %weight: buffer, %row_byte_base: offset, %input_size: index, %quant_block: index, %quant_group: index, %packet: index, %k: index) -> (vector<4xf16>)
 
-func.def inline @ggml_mul_mat_f32_f32_wmma_tiled(%weight_format: index, %token_count: index, %input_size0: index, %output_size0: index, %output_accumulation: index, %output_unary_op: index, %epsilon: f32, %channel_tile: index, %token_tile: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %residual_input: buffer, %residual_output: buffer, %norm_weight: buffer, %normalized_output: buffer, %completion_counters: buffer) {
+func.def inline @ggml_mul_mat_f32_f32_wmma_tiled(%weight_format: index, %token_count: index, %input_size0: index, %output_size0: index, %output_accumulation: index, %output_unary_op: index, %epsilon: f32, %channel_tile: index, %token_tile: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %residual_input: buffer, %residual_output: buffer, %norm_weight: buffer, %normalized_output: buffer, %completion_counters: buffer, %amax_tiles: buffer) {
   %bounded_token_count = index.assume %token_count [range(%token_count, 1, 2048)] : index
   %bounded_input_size = index.assume %input_size0 [range(%input_size0, 4, 32768), multiple_of(%input_size0, 4)] : index
   %bounded_output_size = index.assume %output_size0 [range(%output_size0, 1, 262144)] : index
@@ -54,7 +54,6 @@ func.def inline @ggml_mul_mat_f32_f32_wmma_tiled(%weight_format: index, %token_c
   %c64 = index.constant 64 : index
   %c255 = index.constant 255 : index
   %c256 = index.constant 256 : index
-  %c3 = index.constant 3 : index
   %c0_i32 = scalar.constant 0 : i32
   %c1_i32 = scalar.constant 1 : i32
   %c23_i32 = scalar.constant 23 : i32
@@ -125,36 +124,16 @@ func.def inline @ggml_mul_mat_f32_f32_wmma_tiled(%weight_format: index, %token_c
   %load_row = index.assume %load_row0 [range(%load_row0, 0, 15)] : index
   %subgroup_channel_add = index.mul %subgroup, %c32 : index
   %subgroup_channel1 = index.add %subgroup_channel_add, %c16 : index
-  // Dynamic activation prescale for dense BF16/F32 weights: max |x| over this token tile, reduced across
-  // the workgroup. Other weight formats keep the fixed 2^-6 window (engine #1962), unchanged.
-  %wg_size = kernel.workgroup.size<x> : index
-  %k_vec_count0 = index.add %bounded_input_size, %c3 : index
-  %k_vec_count = index.div %k_vec_count0, %c4 : index
-  %tile_vec_count = index.mul %c32, %k_vec_count : index
-  %scan_total = scf.select %weight_prescaled, %tile_vec_count, %workitem : index
-  %local_amax = scf.for %vi = [%workitem to %scan_total step %wg_size](%mx = %c0_f32 : f32) -> (f32) {
-    %local_token = index.div %vi, %k_vec_count : index
-    %k_vec = index.rem %vi, %k_vec_count : index
-    %token0 = index.add %token_tile_base, %local_token : index
-    %valid_token = index.cmp ult, %token0, %bounded_token_count : index
-    %input_k = index.mul %k_vec, %c4 : index
-    %valid_input = index.cmp ult, %input_k, %bounded_input_size : index
-    %valid = scalar.andi %valid_token, %valid_input : i1
-    %values = scf.if %valid -> (vector<4xf32>) {
-      %token, %input_token_count = index.assume %token0, %bounded_token_count [lt(%token0, %bounded_token_count)] : index, index
-      %mask = vector.mask.range [%input_k to %bounded_input_size step %c1] : index -> vector<4xi1>
-      %loaded = vector.load.mask %input_view[%token, %input_k], %mask, %c0_f32x4 : view<[%bounded_token_count]x[%bounded_input_size]xf32>, vector<4xi1>, vector<4xf32>
-      scf.yield %loaded : vector<4xf32>
-    } else {
-      scf.yield %c0_f32x4 : vector<4xf32>
-    }
-    %absolute = vector.absf %values : vector<4xf32>
-    %vmax = vector.reduce<maxnumf> %absolute, %c0_f32 : vector<4xf32>, f32
-    %next = scalar.maxnumf %mx, %vmax : f32
-    scf.yield %next : f32
+  // Dynamic activation prescale for dense BF16/F32 weights: read the per-token-tile max |x| the
+  // `ggml_mul_mat_f32_f32_wmma_amax` pre-kernel wrote once for this token tile. Other weight formats keep
+  // the fixed 2^-6 window (engine #1962), unchanged.
+  %amax_view = buffer.view %amax_tiles[%c0_offset] : buffer -> view<[%token_tile_count]xf32>
+  %amax = scf.if %weight_prescaled -> (f32) {
+    %loaded_amax = view.load %amax_view[%token_tile] : view<[%token_tile_count]xf32> -> f32
+    scf.yield %loaded_amax : f32
+  } else {
+    scf.yield %c0_f32 : f32
   }
-  %amax = kernel.workgroup.reduce<maxnumf> %local_amax : f32
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %amax_bits = scalar.bitcast %amax : f32 to i32
   %amax_shifted = scalar.shrui %amax_bits, %c23_i32 : i32
   %amax_e8 = scalar.andi %amax_shifted, %c255_i32 : i32
@@ -1695,7 +1674,7 @@ func.def inline @ggml_mul_mat_q6_q8_1_x4_lowtoken_dot(%weight_format: index, %to
   func.return
 }
 
-template.def<@ggml.mul_mat_f32_f32_wmma.core> device @ggml_mul_mat_f32_f32_wmma_core(%weight_format: index, %token_count: index, %input_size0: index, %output_size0: index, %output_accumulation: index, %output_unary_op: index, %epsilon: f32, %channel_tile: index, %token_tile: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %residual_input: buffer, %residual_output: buffer, %norm_weight: buffer, %normalized_output: buffer, %completion_counters: buffer) {
+template.def<@ggml.mul_mat_f32_f32_wmma.core> device @ggml_mul_mat_f32_f32_wmma_core(%weight_format: index, %token_count: index, %input_size0: index, %output_size0: index, %output_accumulation: index, %output_unary_op: index, %epsilon: f32, %channel_tile: index, %token_tile: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %residual_input: buffer, %residual_output: buffer, %norm_weight: buffer, %normalized_output: buffer, %completion_counters: buffer, %amax_tiles: buffer) {
   %token_capacity = config.get @ggml.workload.token_capacity : index
   %lowtoken = func.call pure @ggml_mul_mat_uses_lowtoken_dot(%token_capacity, %input_size0) : (index, index) -> (i1)
   %activation_format = config.get @ggml.mul_mat.activation_format : index
@@ -1714,7 +1693,7 @@ template.def<@ggml.mul_mat_f32_f32_wmma.core> device @ggml_mul_mat_f32_f32_wmma_
       func.call @ggml_mul_mat_f32_f32_lowtoken_dot(%weight_format, %token_count, %input_size0, %output_size0, %output_accumulation, %output_unary_op, %epsilon, %channel_tile, %token_tile, %input, %weight, %bias, %output, %residual_input, %residual_output, %norm_weight, %normalized_output, %completion_counters) : (index, index, index, index, index, index, f32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
     }
   } else {
-    func.call @ggml_mul_mat_f32_f32_wmma_tiled(%weight_format, %token_count, %input_size0, %output_size0, %output_accumulation, %output_unary_op, %epsilon, %channel_tile, %token_tile, %input, %weight, %bias, %output, %residual_input, %residual_output, %norm_weight, %normalized_output, %completion_counters) : (index, index, index, index, index, index, f32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    func.call @ggml_mul_mat_f32_f32_wmma_tiled(%weight_format, %token_count, %input_size0, %output_size0, %output_accumulation, %output_unary_op, %epsilon, %channel_tile, %token_tile, %input, %weight, %bias, %output, %residual_input, %residual_output, %norm_weight, %normalized_output, %completion_counters, %amax_tiles) : (index, index, index, index, index, index, f32, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   }
   template.return
 }

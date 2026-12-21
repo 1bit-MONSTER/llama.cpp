@@ -6,6 +6,7 @@
 
 #include <cstdlib>
 
+#include "dispatch-mul-mat-amax.h"
 #include "dispatch-mul-mat-common.h"
 #include "dispatch-q4k-packed-tail.h"
 #include "dispatch-token-chunks.h"
@@ -1281,7 +1282,7 @@ static bool match_packed_q8_1_x4_prefill_dispatch(const DispatchMatchContext & c
 
     dispatch_match.covered_nodes.push_back(context.root_index);
     dispatch_match.dispatches.push_back(std::move(dispatch));
-    if (split_tail && !common_append_mul_mat_token_tail(match, q8_tokens, dispatch_match)) {
+    if (split_tail && !common_append_mul_mat_token_tail(context, match, q8_tokens, dispatch_match)) {
         return false;
     }
     return true;
@@ -1564,15 +1565,23 @@ static bool build_mul_mat_dispatch(const DispatchMatchContext & context,
         const size_t output_row = static_cast<size_t>(match.output->nb[1]);
         const size_t input_last  = static_cast<size_t>(match.input_size) * sizeof(float);
         const size_t output_last = static_cast<size_t>(match.output_size) * sizeof(float);
+        // Reserve the trailing amax argument; the chunk callback binds each chunk's own transient.
+        dispatch.bindings.push_back(activation);
         return append_token_chunked_dispatches(dispatch, match.token_count, kMulMatPrefillMaxTokens,
                                               { { 0, input_row, input_last }, { 2, output_row, output_last } },
                                               "token_count",
-                                              [](Dispatch & part, int64_t count) {
+                                              [&](Dispatch & part, int64_t count) {
                                                   part.kernel.compile_parameters["ggml.workload.token_capacity"] =
                                                       common_to_config_value(count);
+                                                  const DispatchBinding chunk_activation = part.bindings[0];
+                                                  part.bindings.back() = common_mul_mat_amax_prepare(
+                                                      context, match.weight_format, count, match.input_size,
+                                                      chunk_activation, dispatch_match);
                                               },
                                               dispatch_match);
     }
+    dispatch.bindings.push_back(common_mul_mat_amax_prepare(context, match.weight_format, match.token_count,
+                                                            match.input_size, activation, dispatch_match));
     dispatch_match.dispatches.push_back(std::move(dispatch));
     return true;
 }
@@ -1679,6 +1688,8 @@ static bool match_mul_mat_postops_dispatch(const DispatchMatchContext & context,
         dispatch.bindings.push_back({ match.residual_input->id, 0, match.residual_input->byte_count });
     }
     dispatch.bindings.push_back({ match.residual_output->id, 0, match.residual_output->byte_count });
+    dispatch.bindings.push_back(common_mul_mat_amax_prepare(context, match.weight_format, match.token_count,
+                                                            match.input_size, activation, dispatch_match));
 
     if (!append_covered_node_index_once(context.graph, context.covered_nodes, context.root_node,
                                         dispatch_match.covered_nodes)) {
@@ -1882,17 +1893,26 @@ static bool build_batched_mul_mat_dispatch(const DispatchMatchContext & context,
             const size_t output_row = static_cast<size_t>(match.output->nb[1]);
             const size_t input_last  = static_cast<size_t>(match.input_size) * sizeof(float);
             const size_t output_last = static_cast<size_t>(match.output_size) * sizeof(float);
+            dispatch.bindings.push_back({ match.input->id, input_offset, match.input->byte_count - input_offset });
             if (!append_token_chunked_dispatches(dispatch, match.token_count, kMulMatPrefillMaxTokens,
                                                  { { 0, input_row, input_last }, { 2, output_row, output_last } },
                                                  "token_count",
                                                  [&](Dispatch & part, int64_t count) {
                                                      part.kernel.compile_parameters[token_capacity_key] =
                                                          common_to_config_value(count);
+                                                     const DispatchBinding chunk_activation = part.bindings[0];
+                                                     part.bindings.back() = common_mul_mat_amax_prepare(
+                                                         context, match.weight_format, count, match.input_size,
+                                                         chunk_activation, dispatch_match);
                                                  },
                                                  dispatch_match)) {
                 return false;
             }
             continue;
+        }
+        if (!decode) {
+            dispatch.bindings.push_back(common_mul_mat_amax_prepare(context, match.weight_format, match.token_count,
+                                                                    match.input_size, dispatch.bindings[0], dispatch_match));
         }
         dispatch_match.dispatches.push_back(std::move(dispatch));
     }

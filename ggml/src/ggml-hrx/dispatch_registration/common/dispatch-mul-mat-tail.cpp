@@ -15,6 +15,8 @@
 
 #include "dispatch-mul-mat-tail.h"
 
+#include "dispatch-mul-mat-amax.h"
+
 #include "graph/op-params.h"
 
 #include <string>
@@ -28,9 +30,10 @@ constexpr KernelCatalogRef kMulMatTailKernel = GGML_HRX_KERNEL_REF("loom_libs", 
 
 }  // namespace
 
-bool common_append_mul_mat_token_tail(const CommonMulMatMatch & match,
-                                      int64_t                   head_tokens,
-                                      DispatchMatch &           dispatch_match) {
+bool common_append_mul_mat_token_tail(const DispatchMatchContext & context,
+                                      const CommonMulMatMatch &    match,
+                                      int64_t                      head_tokens,
+                                      DispatchMatch &              dispatch_match) {
     const int64_t tail_tokens = match.token_count - head_tokens;
     if (head_tokens <= 0 || tail_tokens < 2) {
         return false;
@@ -50,11 +53,14 @@ bool common_append_mul_mat_token_tail(const CommonMulMatMatch & match,
     dispatch.kernel.compile_parameters.emplace(
         "ggml.mul_mat.weight_format",
         common_to_config_value(common_mul_mat_format_config_value(match.weight_format)));
-    dispatch.bindings.push_back({ match.input->id, static_cast<size_t>(head_tokens) * input_row,
-                                  static_cast<size_t>(tail_tokens) * input_row });
+    const DispatchBinding tail_activation = { match.input->id, static_cast<size_t>(head_tokens) * input_row,
+                                               static_cast<size_t>(tail_tokens) * input_row };
+    dispatch.bindings.push_back(tail_activation);
     dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count });
     dispatch.bindings.push_back({ match.output->id, static_cast<size_t>(head_tokens) * output_row,
                                   static_cast<size_t>(tail_tokens) * output_row });
+    dispatch.bindings.push_back(common_mul_mat_amax_prepare(context, match.weight_format, tail_tokens,
+                                                            match.input_size, tail_activation, dispatch_match));
     dispatch_match.dispatches.push_back(std::move(dispatch));
     return true;
 }
