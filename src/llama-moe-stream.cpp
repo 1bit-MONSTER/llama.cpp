@@ -644,8 +644,8 @@ ggml_tensor * llama_moe_stream_select(ggml_context * ctx, llama_moe_stream * s, 
 }
 
 bool llama_moe_stream_test_cpu_layer(const char * file, int slots, int il, const int32_t * ids, int64_t n_used,
-                                     int64_t n_tok, const float * cur, int64_t n_embd, float * out) {
-    if (!file || !ids || !cur || !out || n_used <= 0 || n_tok <= 0 || n_embd <= 0 || slots <= 0) return false;
+                                     int64_t n_tok, const float * cur, int64_t n_embd, float * act_out, float * out) {
+    if (!file || !ids || !cur || !act_out || !out || n_used <= 0 || n_tok <= 0 || n_embd <= 0 || slots <= 0) return false;
     try {
         auto st = std::make_unique<llama_moe_stream>();
         st->index = onebit::moe::GgufIndex::open(file);
@@ -685,11 +685,13 @@ bool llama_moe_stream_test_cpu_layer(const char * file, int slots, int il, const
         ggml_init_params ip = { ggml_tensor_overhead() * 8 + 256, nullptr, true };
         ggml_context * ctx = ggml_init(ip);
         if (!ctx) return false;
+        std::vector<int32_t> id_buf(ids, ids + n_used * n_tok);
+        std::vector<float> cur_buf(cur, cur + n_embd * n_tok);
         ggml_tensor * t_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
         ggml_tensor * t_cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tok);
         ggml_tensor * pinned = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-        t_ids->data = (void *) ids;
-        t_cur->data = (void *) cur;
+        t_ids->data = id_buf.data();
+        t_cur->data = cur_buf.data();
         int32_t dummy = 0;
         pinned->data = &dummy;
         pinned->src[0] = t_ids;
@@ -697,8 +699,7 @@ bool llama_moe_stream_test_cpu_layer(const char * file, int slots, int il, const
         op_acquire(pinned, 0, 1, &L);
 
         ggml_tensor * act = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, L.n_ff, n_used, n_tok);
-        std::vector<float> act_buf((size_t) (L.n_ff * n_used * n_tok));
-        act->data = act_buf.data();
+        act->data = act_out;
         act->src[0] = t_ids;
         op_gate_up(act, 0, 1, &L);
 
@@ -740,7 +741,7 @@ ggml_tensor * llama_moe_stream_select(ggml_context *, llama_moe_stream *, int, g
 }
 
 bool llama_moe_stream_test_cpu_layer(const char *, int, int, const int32_t *, int64_t, int64_t, const float *, int64_t,
-                                     float *) {
+                                     float *, float *) {
     return false;
 }
 

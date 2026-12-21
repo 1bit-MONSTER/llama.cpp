@@ -78,4 +78,4 @@ ggml_tensor * llama_moe_stream_build(ggml_context * ctx, llama_moe_stream * s, i
 // as llama_moe_stream_build (gate/up dot + SwiGLU + down dot), with a caller-owned output
 // [n_embd, n_used, n_tok] F32. Returns false if unavailable or the fixture does not match.
 bool llama_moe_stream_test_cpu_layer(const char * file, int slots, int il, const int32_t * ids, int64_t n_used,
-                                     int64_t n_tok, const float * cur, int64_t n_embd, float * out);
+                                     int64_t n_tok, const float * cur, int64_t n_embd, float * act_out, float * out);

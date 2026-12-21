@@ -103,6 +103,7 @@ int main() {
 
     // Reference: the backend's own MUL_MAT_ID + SwiGLU + MUL_MAT_ID on the same bytes.
     std::vector<float> ref((size_t) (n_embd * n_used * n_tok), 0.0f);
+    std::vector<float> ref_act((size_t) (n_ff * n_used * n_tok), 0.0f);
     bool ref_ok = false;
     {
         ggml_backend_t backend = ggml_backend_cpu_init();
@@ -128,7 +129,10 @@ int main() {
             ggml_backend_tensor_set(x, cur.data(), 0, cur.size() * sizeof(float));
             ggml_backend_tensor_set(id, ids, 0, sizeof(ids));
             ref_ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
-            if (ref_ok) ggml_backend_tensor_get(out, ref.data(), 0, ref.size() * sizeof(float));
+            if (ref_ok) {
+                ggml_backend_tensor_get(act, ref_act.data(), 0, ref_act.size() * sizeof(float));
+                ggml_backend_tensor_get(out, ref.data(), 0, ref.size() * sizeof(float));
+            }
         }
         if (buf) ggml_backend_buffer_free(buf);
         ggml_free(ctx);
@@ -137,15 +141,22 @@ int main() {
     check(ref_ok, "reference mul_mat_id graph ran");
 
     std::vector<float> got(ref.size(), 0.0f);
+    std::vector<float> got_act(ref_act.size(), 0.0f);
     const bool ran = llama_moe_stream_test_cpu_layer(fixture.string().c_str(), 16, 0, ids, n_used, n_tok,
-                                                     cur.data(), n_embd, got.data());
+                                                     cur.data(), n_embd, got_act.data(), got.data());
     check(ran, "streamed CPU layer ran on the mixed-type fixture");
     if (ran && ref_ok) {
-        float max_diff = 0.0f;
+        float max_act = 0.0f, max_diff = 0.0f;
+        for (size_t i = 0; i < ref_act.size(); ++i) max_act = std::max(max_act, std::fabs(ref_act[i] - got_act[i]));
         for (size_t i = 0; i < ref.size(); ++i) max_diff = std::max(max_diff, std::fabs(ref[i] - got[i]));
-        bool exact = std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
-        check(exact, "streamed layer matches MUL_MAT_ID + SwiGLU + MUL_MAT_ID bit for bit (max diff " +
-                     std::to_string(max_diff) + ")");
+        const bool act_exact = std::memcmp(ref_act.data(), got_act.data(), ref_act.size() * sizeof(float)) == 0;
+        const bool exact = std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
+        // The gate/up (SwiGLU) output is compared before down re-quantises it: a scalar expf
+        // SiLU differs here at ~1e-7 and only sometimes crosses a Q8_K bin in the final output.
+        check(act_exact, "streamed SwiGLU activation matches ggml_swiglu_split bit for bit (max diff " +
+                         std::to_string(max_act) + ")");
+        check(exact && act_exact, "streamed layer matches MUL_MAT_ID + SwiGLU + MUL_MAT_ID bit for bit (max diff " +
+                                  std::to_string(max_diff) + ")");
     }
 
     fs::remove_all(root);
