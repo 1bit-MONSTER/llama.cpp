@@ -1,0 +1,70 @@
+// Per-token-tile max |x| for the dense F32/BF16 WMMA matmul kernels.
+//
+// Fork #758 chose the activation prescale from the maximum over a 32-token activation tile. Every workgroup along the
+// output-channel dimension read the same 32xK tile again to find that maximum, which doubled the activation traffic of
+// a BF16/F32 prefill (the scan reads as many bytes as the BF16 weight tile). This kernel runs once before the GEMM and
+// writes one f32 amax per 32-token tile, so every channel workgroup reads one scalar instead of the tile.
+amdgpu.target<gfx11-generic> @ggml_mul_mat_amax_gfx11_wave64 {subgroup_size = 64}
+
+kernel.def target(@ggml_mul_mat_amax_gfx11_wave64) export("ggml_mul_mat_f32_f32_wmma_amax") @ggml_mul_mat_f32_f32_wmma_amax(%token_count: index, %input_size: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %padded_token_count = index.add %token_count, %c31 : index
+  %token_tile_count = index.div %padded_token_count, %c32 : index
+  kernel.launch.config workgroups(%token_tile_count, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%token_count: index, %input_size: index, %input: buffer, %amax: buffer) where [range(%token_count, 1, 2048), range(%input_size, 4, 32768), multiple_of(%input_size, 4)] {
+  %tokens = index.assume %token_count [range(%token_count, 1, 2048)] : index
+  %width = index.assume %input_size [range(%input_size, 4, 32768), multiple_of(%input_size, 4)] : index
+  %tile = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c31 = index.constant 31 : index
+  %c32 = index.constant 32 : index
+  %c256 = index.constant 256 : index
+  %c0_offset = index.constant 0 : offset
+  %c0_f32 = scalar.constant 0.0 : f32
+  %c0_f32x4 = vector.splatf 0.0 : vector<4xf32>
+  %padded_token_count = index.add %tokens, %c31 : index
+  %token_tile_count = index.div %padded_token_count, %c32 : index
+  %token_tile_base = index.mul %tile, %c32 : index
+  %k_vec_count0 = index.add %width, %c3 : index
+  %k_vec_count = index.div %k_vec_count0, %c4 : index
+  %tile_vec_count = index.mul %c32, %k_vec_count : index
+  %input_noalias = buffer.assume.noalias %input : buffer
+  %input_view = buffer.view %input_noalias[%c0_offset] : buffer -> view<[%tokens]x[%width]xf32>
+  %amax_view = buffer.view %amax[%c0_offset] : buffer -> view<[%token_tile_count]xf32>
+  %local_amax = scf.for %vi = [%lane to %tile_vec_count step %c256](%mx = %c0_f32 : f32) -> (f32) {
+    %local_token = index.div %vi, %k_vec_count : index
+    %k_vec = index.rem %vi, %k_vec_count : index
+    %token0 = index.add %token_tile_base, %local_token : index
+    %valid_token = index.cmp ult, %token0, %tokens : index
+    %input_k = index.mul %k_vec, %c4 : index
+    %valid_input = index.cmp ult, %input_k, %width : index
+    %valid = scalar.andi %valid_token, %valid_input : i1
+    %values = scf.if %valid -> (vector<4xf32>) {
+      %token, %token_count_bound = index.assume %token0, %tokens [lt(%token0, %tokens)] : index, index
+      %mask = vector.mask.range [%input_k to %width step %c1] : index -> vector<4xi1>
+      %loaded = vector.load.mask %input_view[%token, %input_k], %mask, %c0_f32x4 : view<[%tokens]x[%width]xf32>, vector<4xi1>, vector<4xf32>
+      scf.yield %loaded : vector<4xf32>
+    } else {
+      scf.yield %c0_f32x4 : vector<4xf32>
+    }
+    %absolute = vector.absf %values : vector<4xf32>
+    %vmax = vector.reduce<maxnumf> %absolute, %c0_f32 : vector<4xf32>, f32
+    %next = scalar.maxnumf %mx, %vmax : f32
+    scf.yield %next : f32
+  }
+  %tile_amax = kernel.workgroup.reduce<maxnumf> %local_amax : f32
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %is_first = index.cmp eq, %lane, %c0 : index
+  scf.if %is_first {
+    view.store %tile_amax, %amax_view[%tile] : f32, view<[%token_tile_count]xf32>
+  }
+  kernel.return
+}

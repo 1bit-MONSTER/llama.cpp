@@ -1,5 +1,6 @@
 #include "dispatch-attention-qkv.h"
 
+#include "../common/dispatch-mul-mat-amax.h"
 #include "../common/dispatch-mul-mat-common.h"
 #include "ggml.h"
 #include "graph/graph-matcher.h"
@@ -680,6 +681,15 @@ static bool match_attention_qkv_dispatch(const DispatchMatchContext & context, D
     } else {
         dispatch.bindings.push_back({ match.set_rows.indices->id, 0, match.set_rows.indices->byte_count });
         dispatch.bindings.push_back({ match.set_rows.output->id, 0, match.set_rows.output->byte_count });
+    }
+
+    const bool dense_wmma = match.kernel.id == kAttentionQMatMulRopeF32F32WmmaKernel.id ||
+                            match.kernel.id == kAttentionKMatMulRopeSetRowsF32F32WmmaKernel.id ||
+                            match.kernel.id == kAttentionVMatMulSetRowsF32F32WmmaKernel.id;
+    if (dense_wmma) {
+        dispatch.bindings.push_back(common_mul_mat_amax_prepare(context, match.root.weight_format,
+                                                                match.root.token_count, match.root.input_size,
+                                                                dispatch.bindings[0], dispatch_match));
     }
 
     dispatch_match.dispatches.push_back(std::move(dispatch));

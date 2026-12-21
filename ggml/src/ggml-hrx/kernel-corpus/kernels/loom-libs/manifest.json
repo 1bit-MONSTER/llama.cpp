@@ -759,6 +759,9 @@
    "path": "ops/reduction/amax_scale_f32.loom"
   },
   {
+   "path": "ops/reduction/mul_mat_f32_f32_amax.loom"
+  },
+  {
    "path": "ops/res_scale_pair_f32.loom"
   },
   {
@@ -3097,12 +3100,14 @@
    "bindings": [
     "input",
     "weight",
-    "output"
+    "output",
+    "amax"
    ],
    "binding_access": [
     "read",
     "read",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -3876,7 +3881,8 @@
     "positions",
     "theta",
     "freq_factors",
-    "output"
+    "output",
+    "amax"
    ],
    "binding_access": [
     "read",
@@ -3884,7 +3890,8 @@
     "read",
     "read",
     "read",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -3950,7 +3957,8 @@
     "indices",
     "theta",
     "freq_factors",
-    "cache"
+    "cache",
+    "amax"
    ],
    "binding_access": [
     "read",
@@ -3959,7 +3967,8 @@
     "read",
     "read",
     "read",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -4022,13 +4031,15 @@
     "input",
     "weight",
     "indices",
-    "cache"
+    "cache",
+    "amax"
    ],
    "binding_access": [
     "read",
     "read",
     "read",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -11020,14 +11031,16 @@
     "weight",
     "partial",
     "output",
-    "completion_counters"
+    "completion_counters",
+    "amax"
    ],
    "binding_access": [
     "read",
     "read",
     "read_write",
     "write",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -11094,7 +11107,8 @@
     "positions",
     "theta",
     "freq_factors",
-    "output"
+    "output",
+    "amax"
    ],
    "binding_access": [
     "read",
@@ -11102,7 +11116,8 @@
     "read",
     "read",
     "read",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -11168,7 +11183,8 @@
     "indices",
     "theta",
     "freq_factors",
-    "cache"
+    "cache",
+    "amax"
    ],
    "binding_access": [
     "read",
@@ -11177,7 +11193,8 @@
     "read",
     "read",
     "read",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -11240,13 +11257,15 @@
     "input",
     "weight",
     "indices",
-    "cache"
+    "cache",
+    "amax"
    ],
    "binding_access": [
     "read",
     "read",
     "read",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -11874,7 +11893,8 @@
     "residual_output",
     "norm_weight",
     "normalized_output",
-    "completion_counters"
+    "completion_counters",
+    "amax"
    ],
    "binding_access": [
     "read",
@@ -11883,7 +11903,8 @@
     "read_write",
     "read",
     "read_write",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -11942,13 +11963,15 @@
     "input",
     "weight",
     "bias",
-    "output"
+    "output",
+    "amax"
    ],
    "binding_access": [
     "read",
     "read",
     "read",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -12007,13 +12030,15 @@
     "input",
     "weight",
     "residual_input",
-    "residual_output"
+    "residual_output",
+    "amax"
    ],
    "binding_access": [
     "read",
     "read",
     "read",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -12073,14 +12098,16 @@
     "weight",
     "bias",
     "residual_input",
-    "residual_output"
+    "residual_output",
+    "amax"
    ],
    "binding_access": [
     "read",
     "read",
     "read",
     "read",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -12143,7 +12170,8 @@
     "residual_output",
     "norm_weight",
     "normalized_output",
-    "completion_counters"
+    "completion_counters",
+    "amax"
    ],
    "binding_access": [
     "read",
@@ -12153,7 +12181,8 @@
     "read_write",
     "read",
     "read_write",
-    "read_write"
+    "read_write",
+    "read"
    ],
    "target_selector": "",
    "compile_recipe": {
@@ -16561,6 +16590,49 @@
     "mode": "direct",
     "primary_sources": [
      "ops/l2_norm_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "ggml_mul_mat_f32_f32_wmma_amax",
+   "family": "loom_libs",
+   "symbol": "ggml_mul_mat_f32_f32_wmma_amax",
+   "source": "ops/reduction/mul_mat_f32_f32_amax.loom",
+   "workload_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    },
+    {
+     "name": "input_size",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "token_count",
+     "type": "index"
+    },
+    {
+     "name": "input_size",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "input",
+    "amax"
+   ],
+   "binding_access": [
+    "read",
+    "write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/reduction/mul_mat_f32_f32_amax.loom"
     ],
     "library_sources": []
    },
