@@ -871,7 +871,9 @@ static CommandProgramBindings materialize_host_bindings(const CommandProgramExec
     // range now shares that binding's buffer at its offset. Only containment is merged: two ranges that overlap with
     // neither inside the other keep their own buffers, as before.
     const std::vector<CommandProgramBinding> & all_bindings = bindings.bindings();
-    const auto host_begin = [](const CommandProgramBinding & b) { return static_cast<const uint8_t *>(b.host_data) + b.offset; };
+    // Addresses as integers: the bindings come from unrelated host allocations, and relational comparison of
+    // unrelated pointers is not defined (review of #738). The containment test below must be exact.
+    const auto host_begin = [](const CommandProgramBinding & b) { return reinterpret_cast<uintptr_t>(b.host_data) + b.offset; };
     const auto staging_candidate = [&](const CommandProgramBinding & b) {
         return b.host_data != nullptr && b.length != 0 && !b.weight && b.requires_materialization() &&
                access_by_value.find(b.value.value) != access_by_value.end();
