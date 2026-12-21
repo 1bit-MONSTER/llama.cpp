@@ -13853,7 +13853,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // engine#4641 alias regressions: SET_ROWS -> VIEW(nonzero view_offs) -> CONT/CPY/DUP, F32 and F16, and
     // FILL -> VIEW -> SET_ROWS -> read. `-b HRX0` runs with the writer on HRX; `-b CPU` runs with the writer on CPU.
-    // GGML_HRX_TEST_F16_CONT_INPLACE=1 re-enables the #706 F16 copy route so the F16 cases are RED without #728.
+    // The F16 CONT/DUP cases run on the default HRX route (#756 host byte-range staging; the #728 CPU fallback is removed).
     {
         const ggml_type dst_types[3] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16 };
         const ggml_type src_types[3] = { GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F16 };
