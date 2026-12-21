@@ -128,6 +128,21 @@ int main() {
 
         const auto st = cache.stats();
         check(st.misses >= 4 && st.reads >= 12, "misses and part reads were counted");
+
+        // caller-owned slot regions (the device host-buffer path in llama-moe-stream.cpp)
+        std::vector<std::vector<uint8_t>> regions(2);
+        CacheOptions opt2 = opt;
+        opt2.io_threads = 1;
+        opt2.region = [&](int list, size_t bytes) -> uint8_t * {
+            regions[(size_t) list].assign(bytes, 0);
+            return regions[(size_t) list].data();
+        };
+        ExpertCache cache2(idx, opt2);
+        check(cache2.layout(0).base == regions[0].data() && cache2.layout(1).base == regions[1].data(),
+              "caller-owned slot regions are laid out in place");
+        auto rr = cache2.acquire(0, { 1 });
+        check(verify(rr, 0, { 1 }), "a caller-owned region receives the streamed expert bytes");
+        cache2.release(0, { 1 });
     } catch (const std::exception& e) {
         check(false, std::string("unexpected exception: ") + e.what());
     }
