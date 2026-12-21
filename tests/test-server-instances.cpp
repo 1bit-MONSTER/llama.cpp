@@ -192,6 +192,10 @@ struct instance {
         params.port                = port;
         params.cpuparams.n_threads = 2;
         thread = std::thread([this] {
+            // one init/start per embedded instance, exactly as 1bit serve does (engine#3848); the server's
+            // cleanup calls the matching free/stop when this instance exits
+            llama_backend_init();
+            server_stream_session_manager_start();
             rc.store(llama_server_run_with_handle(params, g_argc, g_argv.data(), &handle));
         });
     }
@@ -245,6 +249,8 @@ static void test_two_instances() {
         }
 
         check("two instances serve at once (both /health)", health_ok(p1) && health_ok(p2));
+        check("two instances hold two backend and two stream-manager references",
+              llama_backend_refcount() == 2 && server_stream_session_manager_refcount() == 2);
 
         llama_server_stop(a_handle);
         // the handle says so too, and it says so synchronously: a row that only watched the port would pass
@@ -261,6 +267,8 @@ static void test_two_instances() {
         }
         check("the stop is recorded on the handle, not merely survived", recorded);
         check("the first instance is closed", wait_down(p1, 15));
+        check("stopping the first leaves one backend and one stream-manager reference for the survivor",
+              llama_backend_refcount() == 1 && server_stream_session_manager_refcount() == 1);
         check("the SECOND instance is still serving", health_ok(p2));
 
         // a second stop must be a no-op: not a crash, and not a stop of somebody else
@@ -274,6 +282,8 @@ static void test_two_instances() {
             b.release();
         }
         check("the second instance is closed", wait_down(p2, 15));
+        check("after both stop, backend and stream-manager references are back to zero",
+              llama_backend_refcount() == 0 && server_stream_session_manager_refcount() == 0);
         return;
     }
     check("two instances serve at once (both /health)", false);
@@ -292,10 +302,14 @@ static void test_stop_before_ready() {
     // request the stop BEFORE the thread starts: nothing is registered yet, and the request must survive
     llama_server_stop(&a->handle);
     a->thread = std::thread([&a] {
+        llama_backend_init();
+        server_stream_session_manager_start();
         a->rc.store(llama_server_run_with_handle(a->params, g_argc, g_argv.data(), &a->handle));
     });
     const bool out = a->join(30);
     check("stop before ready is honoured: the instance exits instead of serving forever", out);
+    check("a stopped-before-ready instance releases its backend and stream-manager references",
+          llama_backend_refcount() == 0 && server_stream_session_manager_refcount() == 0);
     if (!out) {
         a.release();
     }
@@ -388,15 +402,13 @@ int main(int /*argc*/, char ** /*argv*/) {
     }
 #endif
     common_init();
-    llama_backend_init();
-    server_stream_session_manager_start();
 
     test_two_instances();
     test_stop_before_ready();
     test_concurrent_stop_race();
 
-    server_stream_session_manager_stop();
-    llama_backend_free();
+    check("all test instances released the backend and stream-manager references",
+          llama_backend_refcount() == 0 && server_stream_session_manager_refcount() == 0);
 #if defined(_WIN32)
     ::WSACleanup();
 #endif

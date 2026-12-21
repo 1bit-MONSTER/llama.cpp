@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -119,7 +120,18 @@ const char * llama_version(void) {
     return LLAMA_VERSION;
 }
 
+// engine#3848 multi-instance RAG: embedded hosts (1bit) start one llama-server per model in this process.
+// Each server's clean_up calls llama_backend_free(); a plain free would tear the process-wide backend down
+// when the first of several instances stops. Reference-count init/free so only the last free runs it.
+static std::mutex g_backend_lifecycle_mu;
+static int        g_backend_lifecycle_refs = 0;
+
 void llama_backend_init(void) {
+    std::lock_guard<std::mutex> lock(g_backend_lifecycle_mu);
+    if (g_backend_lifecycle_refs++ > 0) {
+        return;
+    }
+
     ggml_time_init();
 
     // needed to initialize f16 tables
@@ -132,6 +144,11 @@ void llama_backend_init(void) {
     if (!ggml_backend_reg_count()) {
         ggml_backend_load_all();
     }
+}
+
+int llama_backend_refcount(void) {
+    std::lock_guard<std::mutex> lock(g_backend_lifecycle_mu);
+    return g_backend_lifecycle_refs;
 }
 
 void llama_numa_init(enum ggml_numa_strategy numa) {
@@ -147,6 +164,13 @@ void llama_numa_init(enum ggml_numa_strategy numa) {
 }
 
 void llama_backend_free(void) {
+    std::lock_guard<std::mutex> lock(g_backend_lifecycle_mu);
+    if (g_backend_lifecycle_refs > 0) {
+        --g_backend_lifecycle_refs;
+        if (g_backend_lifecycle_refs > 0) {
+            return;
+        }
+    }
     ggml_quantize_free();
 }
 

@@ -91,6 +91,9 @@ private:
 void server_stream_session_manager_start();
 void server_stream_session_manager_stop();
 
+// Active start/stop references (engine#3848 multi-instance RAG); 0 when the GC is stopped.
+int server_stream_session_manager_refcount();
+
 // route handler factories wired under /v1/stream/* by server.cpp
 // child-side handlers for the resumable stream routes. the conv id travels in the conv_id
 // query string because it can embed a model name containing slashes (org/repo), which the

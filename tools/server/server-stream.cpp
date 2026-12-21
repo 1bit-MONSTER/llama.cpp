@@ -56,15 +56,36 @@ private:
     std::condition_variable                             gc_wake_cv;
 };
 
-// process wide manager, lifecycle controlled by llama-server main() via start_gc/stop_gc
+// process wide manager, lifecycle controlled by llama-server main() via start_gc/stop_gc.
+// engine#3848 multi-instance RAG: several embedded servers share this manager, and each one's clean_up
+// calls server_stream_session_manager_stop(); reference-count start/stop so stopping one server does not
+// stop the GC or finalize the sessions of the others.
 static stream_session_manager g_stream_sessions;
+static std::mutex             g_stream_lifecycle_mu;
+static int                    g_stream_lifecycle_refs = 0;
 
 void server_stream_session_manager_start() {
+    std::lock_guard<std::mutex> lock(g_stream_lifecycle_mu);
+    if (g_stream_lifecycle_refs++ > 0) {
+        return;
+    }
     g_stream_sessions.start_gc();
 }
 
 void server_stream_session_manager_stop() {
+    std::lock_guard<std::mutex> lock(g_stream_lifecycle_mu);
+    if (g_stream_lifecycle_refs > 0) {
+        --g_stream_lifecycle_refs;
+        if (g_stream_lifecycle_refs > 0) {
+            return;
+        }
+    }
     g_stream_sessions.stop_gc();
+}
+
+int server_stream_session_manager_refcount() {
+    std::lock_guard<std::mutex> lock(g_stream_lifecycle_mu);
+    return g_stream_lifecycle_refs;
 }
 
 stream_session::stream_session(std::string conversation_id_, size_t max_bytes_)
