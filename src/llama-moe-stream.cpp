@@ -39,6 +39,10 @@
 #include <unordered_map>
 #include <vector>
 
+// ggml-cpu's own vectorized SwiGLU (ggml/src/ggml-cpu/vec.cpp): same rounding as the backend's
+// ggml_swiglu_split, so a streamed expert matches the unstreamed CPU MoE path bit for bit.
+extern "C" void ggml_vec_swiglu_f32(int n, float * y, const float * x, const float * g);
+
 namespace {
 
 // What one layer's streamed FFN keeps between its three ops of one graph run.
@@ -382,7 +386,9 @@ void op_acquire(ggml_tensor * dst, int ith, int nth, void * ud) {
     *(int32_t *) dst->data = (int32_t) L.held.size();
 }
 
-// op 2, all threads: act[r, k, t] = silu(gate_e[r] . x_t) * (up_e[r] . x_t), rows split across threads
+// op 2, all threads: act[:, k, t] = swiglu(gate_e . x_t, up_e . x_t), one (token, expert) block
+// per thread chunk; SwiGLU goes through ggml-cpu's own vector kernel so it rounds like the CPU
+// backend's ggml_swiglu_split (a scalar expf here flipped Q8_K activation bins downstream).
 void op_gate_up(ggml_tensor * dst, int ith, int nth, void * ud) {
     layer_state & L = *(layer_state *) ud;
     const ggml_tensor * ids = dst->src[0];
@@ -391,16 +397,21 @@ void op_gate_up(ggml_tensor * dst, int ith, int nth, void * ud) {
     const auto * tu = ggml_get_type_traits_cpu(L.t_up);
     const size_t row_g = ggml_row_size(L.t_gate, L.n_embd), row_u = ggml_row_size(L.t_up, L.n_embd);
     const size_t qrow_g = ggml_row_size(tg->vec_dot_type, L.n_embd), qrow_u = ggml_row_size(tu->vec_dot_type, L.n_embd);
-    const int64_t total = n_tok * n_used * n_ff;
-    const int64_t per = (total + nth - 1) / nth, r0 = ith * per, r1 = std::min(total, r0 + per);
-    for (int64_t r = r0; r < r1; ++r) {
-        const int64_t row = r % n_ff, k = (r / n_ff) % n_used, t = r / (n_ff * n_used);
+    const int64_t total = n_tok * n_used;
+    const int64_t per = (total + nth - 1) / nth, tk0 = ith * per, tk1 = std::min(total, tk0 + per);
+    std::vector<float> gv((size_t) n_ff), uv((size_t) n_ff);
+    for (int64_t tk = tk0; tk < tk1; ++tk) {
+        const int64_t k = tk % n_used, t = tk / n_used;
         const auto & res = L.res[L.slot_of.at(id_at(ids, k, t))];
-        float g = 0, u = 0;
-        tg->vec_dot((int) L.n_embd, &g, 0, res.parts[L.part_gate] + row * row_g, 0, L.qx_gate.data() + t * qrow_g, 0, 1);
-        tu->vec_dot((int) L.n_embd, &u, 0, res.parts[L.part_up] + row * row_u, 0, L.qx_up.data() + t * qrow_u, 0, 1);
-        const float silu = g / (1.0f + expf(-g));
-        *(float *) ((char *) dst->data + t * dst->nb[2] + k * dst->nb[1] + row * dst->nb[0]) = silu * u;
+        for (int64_t row = 0; row < n_ff; ++row) {
+            float g = 0, u = 0;
+            tg->vec_dot((int) L.n_embd, &g, 0, res.parts[L.part_gate] + row * row_g, 0, L.qx_gate.data() + t * qrow_g, 0, 1);
+            tu->vec_dot((int) L.n_embd, &u, 0, res.parts[L.part_up] + row * row_u, 0, L.qx_up.data() + t * qrow_u, 0, 1);
+            gv[(size_t) row] = g;
+            uv[(size_t) row] = u;
+        }
+        float * out = (float *) ((char *) dst->data + t * dst->nb[2] + k * dst->nb[1]);
+        ggml_vec_swiglu_f32((int) n_ff, out, gv.data(), uv.data());
     }
 }
 
@@ -632,6 +643,77 @@ ggml_tensor * llama_moe_stream_select(ggml_context * ctx, llama_moe_stream * s, 
                           &args[il]);
 }
 
+bool llama_moe_stream_test_cpu_layer(const char * file, int slots, int il, const int32_t * ids, int64_t n_used,
+                                     int64_t n_tok, const float * cur, int64_t n_embd, float * out) {
+    if (!file || !ids || !cur || !out || n_used <= 0 || n_tok <= 0 || n_embd <= 0 || slots <= 0) return false;
+    try {
+        auto st = std::make_unique<llama_moe_stream>();
+        st->index = onebit::moe::GgufIndex::open(file);
+        onebit::moe::CacheOptions opt;
+        opt.slots = slots;
+        opt.per_layer = false;
+        opt.io_threads = 1;
+        opt.pin = false;
+        st->cache = std::make_unique<onebit::moe::ExpertCache>(st->index, opt);
+
+        layer_state L;
+        L.s = st.get();
+        L.il = il;
+        L.part_gate = part_named(st->index, il, "ffn_gate_exps");
+        L.part_up = part_named(st->index, il, "ffn_up_exps");
+        L.part_down = part_named(st->index, il, "ffn_down_exps");
+        if (L.part_gate < 0 || L.part_up < 0 || L.part_down < 0) return false;
+        auto meta = [&](const char * suffix, ggml_type & t, int64_t & ne0, int64_t & ne1) {
+            const std::string name = "blk." + std::to_string(il) + "." + suffix + ".weight";
+            for (const auto & tn : st->index.tensors) {
+                if (tn.name == name && tn.ne.size() >= 2) {
+                    t = (ggml_type) tn.type;
+                    ne0 = (int64_t) tn.ne[0];
+                    ne1 = (int64_t) tn.ne[1];
+                    return true;
+                }
+            }
+            return false;
+        };
+        int64_t g0 = 0, g1 = 0, u0 = 0, u1 = 0, d0 = 0, d1 = 0;
+        if (!meta("ffn_gate_exps", L.t_gate, g0, g1) || !meta("ffn_up_exps", L.t_up, u0, u1) ||
+            !meta("ffn_down_exps", L.t_down, d0, d1)) return false;
+        if (g0 != n_embd || u0 != n_embd || g1 != u1 || d0 != g1 || d1 != n_embd) return false;
+        L.n_embd = g0;
+        L.n_ff = g1;
+
+        ggml_init_params ip = { ggml_tensor_overhead() * 8 + 256, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        if (!ctx) return false;
+        ggml_tensor * t_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+        ggml_tensor * t_cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tok);
+        ggml_tensor * pinned = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        t_ids->data = (void *) ids;
+        t_cur->data = (void *) cur;
+        int32_t dummy = 0;
+        pinned->data = &dummy;
+        pinned->src[0] = t_ids;
+        pinned->src[1] = t_cur;
+        op_acquire(pinned, 0, 1, &L);
+
+        ggml_tensor * act = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, L.n_ff, n_used, n_tok);
+        std::vector<float> act_buf((size_t) (L.n_ff * n_used * n_tok));
+        act->data = act_buf.data();
+        act->src[0] = t_ids;
+        op_gate_up(act, 0, 1, &L);
+
+        ggml_tensor * dst = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, L.n_embd, n_used, n_tok);
+        dst->data = out;
+        dst->src[0] = act;
+        dst->src[1] = t_ids;
+        op_down(dst, 0, 1, &L);
+        ggml_free(ctx);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 #else  // not built with the expert cache (non-Linux)
 
 llama_moe_stream * llama_moe_stream_get() { return nullptr; }
@@ -655,6 +737,11 @@ ggml_tensor * llama_moe_stream_build(ggml_context *, llama_moe_stream *, int, gg
 ggml_tensor * llama_moe_stream_select(ggml_context *, llama_moe_stream *, int, ggml_tensor *, ggml_tensor *, int64_t,
                                       const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) {
     return nullptr;
+}
+
+bool llama_moe_stream_test_cpu_layer(const char *, int, int, const int32_t *, int64_t, int64_t, const float *, int64_t,
+                                     float *) {
+    return false;
 }
 
 #endif

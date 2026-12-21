@@ -73,3 +73,9 @@ ggml_tensor * llama_moe_stream_select(ggml_context * ctx, llama_moe_stream * s, 
 ggml_tensor * llama_moe_stream_build(ggml_context * ctx, llama_moe_stream * s, int il, ggml_tensor * cur,
                                      ggml_tensor * ids, ggml_tensor * gate_exps, ggml_tensor * up_exps,
                                      ggml_tensor * down_exps);
+
+// Host test hook (Linux): run one CPU-streamed layer over a crafted GGUF through the same custom ops
+// as llama_moe_stream_build (gate/up dot + SwiGLU + down dot), with a caller-owned output
+// [n_embd, n_used, n_tok] F32. Returns false if unavailable or the fixture does not match.
+bool llama_moe_stream_test_cpu_layer(const char * file, int slots, int il, const int32_t * ids, int64_t n_used,
+                                     int64_t n_tok, const float * cur, int64_t n_embd, float * out);
