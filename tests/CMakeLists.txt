@@ -612,6 +612,11 @@ llama_test(test-backend-ops NAME test-backend-ops-selftest ARGS --selftest)
 # 1bit MoE streaming host policy + GGUF expert index (CPU only, no model, no device)
 llama_build(test-onebit-moe-predict.cpp)
 target_include_directories(test-onebit-moe-predict PRIVATE ${PROJECT_SOURCE_DIR}/src)
+if (WIN32 AND BUILD_SHARED_LIBS)
+    # Windows shared builds export only LLAMA_API symbols; this host-side policy test calls
+    # internal onebit::moe functions directly, so compile the implementation into the test.
+    target_sources(test-onebit-moe-predict PRIVATE ../src/onebit-moe-predict.cpp)
+endif()
 llama_test(test-onebit-moe-predict)
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test-moe-gguf-index test-moe-gguf-index.cpp ../src/moe-gguf-index.cpp)
