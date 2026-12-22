@@ -957,6 +957,7 @@ int test_mul_mat_id(ggml_backend_t backend, bool strict_cpu, int & report_only) 
     const int64_t NE = 8;
     const int64_t TOPK = 2;
     const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    const bool strict_kquant_env = std::getenv("HRX_BATCH_STRICT_KQUANT") != nullptr;
     int failures = 0;
     uint32_t seed = 101;
     for (int64_t K : Ks) {
@@ -1022,8 +1023,69 @@ int test_mul_mat_id(ggml_backend_t backend, bool strict_cpu, int & report_only) 
                                              got.begin() + static_cast<long>((t + 1) * per_tok));
                     merge_diff(all, compare(slice, refs[t]));
                 }
-                record_row("MUL_MAT_ID", ggml_type_name(type), shape, T, all, strict_cpu, failures, report_only);
+                record_row("MUL_MAT_ID", ggml_type_name(type), shape, T, all, strict_cpu, failures, report_only,
+                           strict_kquant_env && T <= 8);
             }
+        }
+    }
+    return failures;
+}
+
+// Top-8 expert MoE rows at the decode row-cap boundary (T=8 -> 8*8 = 64 routed rows).
+int test_mul_mat_id_top8(ggml_backend_t backend, bool strict_cpu, int & report_only) {
+    const int64_t K = 512, N = 256, NE = 8, TOPK = 8;
+    const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    const bool strict_kquant_env = std::getenv("HRX_BATCH_STRICT_KQUANT") != nullptr;
+    int failures = 0;
+    uint32_t seed = 1301;
+    for (ggml_type type : types) {
+        std::mt19937 rng(seed++);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> w(static_cast<size_t>(K * N * NE));
+        for (float & v : w) v = dist(rng);
+        const std::vector<uint8_t> wq = quantize_weights(type, w, K, N * NE);
+        std::vector<float> x(static_cast<size_t>(K * kMaxT));
+        for (float & v : x) v = dist(rng);
+        std::vector<int32_t> ids(static_cast<size_t>(kMaxT * TOPK));
+        for (int t = 0; t < kMaxT; ++t) {
+            for (int r = 0; r < TOPK; ++r) {
+                ids[static_cast<size_t>(t * TOPK + r)] = (r + t) % NE;
+            }
+        }
+        std::vector<std::vector<float>> refs(kMaxT);
+        Status ref_status = Status::Ok;
+        const size_t per_tok = static_cast<size_t>(N * TOPK);
+        for (int t = 0; t < kMaxT; ++t) {
+            ref_status = run_mul_mat_id(backend, type, K, N, NE, TOPK, 1, wq,
+                                        x.data() + static_cast<size_t>(t * K),
+                                        ids.data() + static_cast<size_t>(t * TOPK), refs[t]);
+            if (ref_status != Status::Ok) break;
+        }
+        char shape[96];
+        std::snprintf(shape, sizeof(shape), "K=%lld,N=%lld,E=%lld,top%lld", static_cast<long long>(K),
+                      static_cast<long long>(N), static_cast<long long>(NE), static_cast<long long>(TOPK));
+        for (int T : kTList) {
+            if (ref_status != Status::Ok) {
+                print_unsupported("MUL_MAT_ID", ggml_type_name(type), shape, T);
+                ++failures;
+                continue;
+            }
+            std::vector<float> got;
+            const Status st = run_mul_mat_id(backend, type, K, N, NE, TOPK, T, wq, x.data(), ids.data(), got);
+            if (st != Status::Ok) {
+                std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT_ID",
+                            ggml_type_name(type), shape, T, "-", "-", "-", "-");
+                ++failures;
+                continue;
+            }
+            Diff all;
+            for (int t = 0; t < T; ++t) {
+                std::vector<float> slice(got.begin() + static_cast<long>(t * per_tok),
+                                         got.begin() + static_cast<long>((t + 1) * per_tok));
+                merge_diff(all, compare(slice, refs[t]));
+            }
+            record_row("MUL_MAT_ID", ggml_type_name(type), shape, T, all, strict_cpu, failures, report_only,
+                       strict_kquant_env && T <= 8);
         }
     }
     return failures;
@@ -1201,6 +1263,7 @@ int main(int argc, char ** argv) {
         failures += test_mul_mat_model_shapes(backend, strict_cpu, report_only);
     }
     failures += test_mul_mat_id(backend, strict_cpu, report_only);
+    failures += test_mul_mat_id_top8(backend, strict_cpu, report_only);
     failures += test_flash_attn(backend, strict_cpu, report_only);
 
     ggml_backend_free(backend);
