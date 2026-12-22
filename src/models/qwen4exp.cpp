@@ -1,4 +1,5 @@
 #include "models.h"
+#include "onebit-moe-predict.h"
 #include <cstdlib>
 #include "qwen4exp-draft-vocab.h"
 #include "llama-impl.h"
@@ -412,7 +413,8 @@ llama_model_qwen4exp::graph::build_hc_mix(
         ggml_tensor *  w_up,
         ggml_tensor *  w_inject,
         ggml_tensor *  w_down_inject,
-        int            il) {
+        int            il,
+        bool           spec) {
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
@@ -442,7 +444,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
-    if (cparams.fused_dsv4_hc_pre && il >= 0) {
+    if (cparams.fused_dsv4_hc_pre && il >= 0 && !spec) {
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
@@ -478,7 +480,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         ggml_tensor * residual,
         ggml_tensor * block_out,
         ggml_tensor * inject,
-        int           il) {
+        int           il,
+        bool          spec) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
 
@@ -488,7 +491,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     w = ggml_scale(ctx0, w, 2.0f);
 
     ggml_tensor * cur = nullptr;
-    if (cparams.fused_dsv4_hc_post && il >= 0) {
+    if (cparams.fused_dsv4_hc_post && il >= 0 && !spec) {
         // identity comb: every stream adds the same block output, scaled by its own weight
         cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
@@ -530,6 +533,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    // next-layer routing predictor (src/onebit-moe-predict.*): single-token steps only, and only
+    // when ONEBIT_MOE_PREDICT asks for it; it allocates this graph's readback tensors
+    onebit::moe::graph_begin(ctx0, gf, n_tokens == 1 ? n_layer : 0, onebit::moe::depth((int) n_expert_used), (int) n_expert_used);
+
     ggml_tensor * ple_emb = nullptr;
     if (hparams.ple_n_heads > 0) {
         ple_emb = build_inp_ple(mctx_hyb);
@@ -555,6 +562,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(res_hc, "hc_init", -1);
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
+
+    const bool predict_ok = static_cast<const llama_model_qwen4exp &>(model).loop.n_pass <= 1;
 
     // one decoder layer on the hc-wide residual; il is the real layer, or a loop pass's virtual copy of one (same
     // weights through model.layers[il], its own caches through the memories)
@@ -597,6 +606,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
 
         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+
+        // predict layer il+1's routing from this residual, before this layer's MoE output exists,
+        // so its expert reads overlap this layer's compute (ONEBIT_MOE_PREDICT)
+        if (predict_ok && n_tokens == 1 && il + 1 < n_layer && onebit::moe::wanted(il + 1)) {
+            build_moe_predict(inp->get_recr(), inp->get_attn(), mctx_hyb, inp_kpool, ple_emb, res_hc,
+                              inp_pos, il);
+        }
 
         hc_mix ffn_mix = build_hc_mix(res_hc,
                 model.layers[il].hc_ffn_norm,
@@ -723,6 +739,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    // this graph has no routing predictor: clear any readback tensors the decoder graph left behind
+    onebit::moe::graph_begin(ctx0, gf, 0, 0, 0);
 
     // h is the flattened [hc*n_embd, n_tokens] trunk residual: normalise over that width, then shape it back
     // per stream. Normalising the 3-D view instead would put one RMS per stream (upstream #33778).
@@ -1027,7 +1046,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         llm_graph_input_kpool *                 inp_kpool,
         ggml_tensor *                           cur,
         ggml_tensor *                           inp_pos,
-        int                                     il) {
+        int                                     il,
+        bool                                    spec) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
@@ -1073,7 +1093,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
-    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, il);
+    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, il, spec);
 }
 
 // same as build_qsa_sel, without memory: the ubatch holds the whole sequence
@@ -1081,7 +1101,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
         llm_graph_input_kpool * inp_kpool,
         ggml_tensor *           cur,
         ggml_tensor *           inp_pos,
-        int                     il) {
+        int                     il,
+        bool                    spec) {
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t kpool   = inp_kpool->kpool;
     const int64_t n_pool  = inp_kpool->pool_mask->ne[0];
@@ -1108,7 +1129,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
     pooled = build_rope(pooled, inp_kpool->new_pool_pos, il);
     cb(pooled, "indexer_k", il);
 
-    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, il);
+    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, il, spec);
 }
 
 // score the pooled keys [idx_dim, 1, n_pool], keep the top blocks and the tail
@@ -1117,7 +1138,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         ggml_tensor *           pooled,
         ggml_tensor *           cur,
         ggml_tensor *           inp_pos,
-        int                     il) {
+        int                     il,
+        bool                    spec) {
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
@@ -1150,7 +1172,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         ggml_tensor * keep = inp_kpool->keep; // zeros [n_kv], set on the host (build_inp_kpool)
         GGML_ASSERT(keep != nullptr && keep->type == type_mask && keep->ne[0] == inp_kpool->n_kv);
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
-        res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+        // a speculative pass is not part of a layer's fused dispatch (see build_layer_attn_linear)
+        if (!spec) {
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+        }
         cb(sel, "indexer_sel", il);
 
         return sel;
@@ -1277,7 +1302,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_kpool *   inp_kpool,
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
-        int                       il) {
+        int                       il,
+        bool                      spec) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -1286,7 +1312,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     ggml_tensor * sel = nullptr;
     if (qsa) {
-        sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il);
+        sel = mctx_hyb ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il, spec) : build_qsa_sel_no_mem(inp_kpool, cur, inp_pos, il, spec);
     }
 
     // Qwen3Next uses a single Q projection that outputs query + gate
@@ -1361,8 +1387,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         llm_graph_input_rs * inp,
         ggml_tensor *        cur,
-        int                  il) {
+        int                  il,
+        ggml_tensor *        ssm_override,
+        ggml_tensor *        conv_override,
+        bool                 spec) {
     const auto * mctx_cur = inp ? inp->mctx : nullptr;
+    (void) spec;  // current delta-net path registers no fused-node manifest entry
 
     // without memory, the ubatch is one sequence that starts from a zero state
     const int64_t d_inner      = hparams.ssm_d_inner;
@@ -1429,8 +1459,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
 
-    ggml_tensor * conv_states_all = mctx_cur ? mctx_cur->get_r_l(il) : nullptr;
-    ggml_tensor * ssm_states_all  = mctx_cur ? mctx_cur->get_s_l(il) : nullptr;
+    // the routing predictor's speculative pass writes this layer's new state and conv tail into
+    // scratch: the exact block later reads the state this token has to update
+    ggml_tensor * conv_states_all = conv_override != nullptr ? conv_override : (mctx_cur ? mctx_cur->get_r_l(il) : nullptr);
+    ggml_tensor * ssm_states_all  = ssm_override  != nullptr ? ssm_override  : (mctx_cur ? mctx_cur->get_s_l(il) : nullptr);
 
     ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
     const int64_t conv_kernel_size = conv_kernel->ne[0];
@@ -1519,6 +1551,99 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cur = ggml_reshape_2d(ctx0, cur, n_embd, n_seq_tokens * n_seqs);
 
     return cur;
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_moe_predict_scratch(ggml_tensor * proto, ggml_tensor ** slot) {
+    if (proto == nullptr) {
+        return nullptr;
+    }
+    if (*slot != nullptr) {
+        const bool same = (*slot)->type == proto->type &&
+                          (*slot)->ne[0] == proto->ne[0] && (*slot)->ne[1] == proto->ne[1] &&
+                          (*slot)->ne[2] == proto->ne[2] && (*slot)->ne[3] == proto->ne[3];
+        // a different geometry: skip the prediction rather than write a state of the wrong shape
+        return same ? *slot : nullptr;
+    }
+    ggml_tensor * t = ggml_new_tensor_4d(ctx0, proto->type,
+            proto->ne[0], proto->ne[1], proto->ne[2], proto->ne[3]);
+    cb(t, "moe_predict_scratch", -1);
+    *slot = t;
+    return t;
+}
+
+// Predict layer j = il + 1's routing from this layer's residual, which is missing this layer's MoE
+// output. The cheap form (mode=router) applies j's FFN mixer and router to it; the full form
+// (mode=block) runs j's own mixer block first, because that block's output is the largest term of
+// j's router input that a residual-only predictor cannot see. State writes of the speculative
+// pass are redirected: the recurrent state and the conv histories go to scratch (the exact block
+// reads what this token has to update), and an attention successor needs nothing because the
+// exact block rewrites the same cache cell before anything reads it. Nothing here changes the
+// output of the model: only which experts a prefetch reads.
+void llama_model_qwen4exp::graph::build_moe_predict(
+        llm_graph_input_rs * inp_recr,
+        llm_graph_input_attn_kv * inp_attn,
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        llm_graph_input_kpool * inp_kpool,
+        ggml_tensor * ple_emb,
+        ggml_tensor * res_hc,
+        ggml_tensor * inp_pos,
+        int il) {
+    const int j = il + 1;
+    if (j >= n_layer || res_hc == nullptr) {
+        return;
+    }
+
+    const auto & cfg = onebit::moe::config();
+    const bool block = cfg.mode == onebit::moe::predict_mode::block &&
+                       (hparams.is_recr(j) || cfg.attn);
+
+    // j's PLE injection sits before its attention mixer in the layer, and its conv history is
+    // read-modify-write like the recurrent state: always to scratch, block or not
+    ggml_tensor * rp = res_hc;
+    if (hparams.is_ple(j) && ple_emb != nullptr && inp_recr != nullptr) {
+        rp = build_ple(inp_recr, ple_emb, rp, j,
+                       build_moe_predict_scratch(inp_recr->mctx->get_p_l(j), &pred_ple_));
+    }
+
+    if (block) {
+        hc_mix attn_probe = build_hc_mix(rp,
+                model.layers[j].hc_attn_norm, model.layers[j].hc_attn_down,
+                model.layers[j].hc_attn_up,   model.layers[j].hc_attn_inject,
+                model.layers[j].hc_attn_down_inject, j, /*spec=*/true);
+        ggml_tensor * blk = nullptr;
+        if (hparams.is_recr(j) && inp_recr != nullptr) {
+            ggml_tensor * ssm  = build_moe_predict_scratch(inp_recr->mctx->get_s_l(j), &pred_ssm_);
+            ggml_tensor * conv = build_moe_predict_scratch(inp_recr->mctx->get_r_l(j), &pred_conv_);
+            if (ssm != nullptr && conv != nullptr) {
+                blk = build_layer_attn_linear(inp_recr, attn_probe.cur, j, ssm, conv, /*spec=*/true);
+            }
+        } else {
+            blk = build_layer_attn(inp_attn, mctx_hyb, inp_kpool, attn_probe.cur, inp_pos, j, /*spec=*/true);
+        }
+        if (blk != nullptr) {
+            rp = build_hc_combine(rp, blk, attn_probe.inject, j, /*spec=*/true);
+            cb(rp, "moe_predict_res", j);
+        }
+    }
+
+    // j's FFN mixer, then its router; only the ranking of the logits is used
+    hc_mix ffn_probe = build_hc_mix(rp,
+            model.layers[j].hc_ffn_norm, model.layers[j].hc_ffn_down,
+            model.layers[j].hc_ffn_up,   model.layers[j].hc_ffn_inject,
+            model.layers[j].hc_ffn_down_inject, j, /*spec=*/true);
+    ggml_tensor * logits = build_lora_mm(model.layers[j].ffn_gate_inp, ffn_probe.cur);   // [n_expert, 1]
+    cb(logits, "moe_predict_logits", j);
+
+    const int k = onebit::moe::depth((int) n_expert_used);
+    ggml_tensor * ids = ggml_argsort_top_k(ctx0, logits, k);   // [k, 1], best first
+    cb(ids, "moe_predict_ids", j);
+    // the candidates' own logits, for the margin gate
+    ggml_tensor * scores = ggml_get_rows(ctx0,
+            ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], logits->ne[1]), ids);   // [1, k, 1]
+    scores = ggml_reshape_2d(ctx0, scores, k, 1);
+    cb(scores, "moe_predict_scores", j);
+
+    onebit::moe::graph_prediction(ctx0, gf, j, ids, scores);
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
@@ -1814,7 +1939,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         llm_graph_input_rs * inp,
         ggml_tensor *        emb,
         ggml_tensor *        hidden,
-        int                  il) {
+        int                  il,
+        ggml_tensor *        conv_override) {
     const int64_t hc      = hparams.dsv4_hc_mult;
     const int64_t hc_dim  = hc * n_embd;
 
@@ -1864,7 +1990,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t n_seq_tokens = inp ? ubatch.n_seq_tokens : ubatch.n_tokens;
 
     // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
-    ggml_tensor * padded = build_conv_state_at(inp, inp ? inp->mctx->get_p_l(il) : nullptr,
+    ggml_tensor * padded = build_conv_state_at(inp,
+            conv_override != nullptr ? conv_override : (inp ? inp->mctx->get_p_l(il) : nullptr),
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
 
