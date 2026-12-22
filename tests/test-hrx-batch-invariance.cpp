@@ -120,16 +120,17 @@ const char * class_name(RowClass c) {
 }
 
 bool record_row(const char * op, const char * type, const char * shape, int T, const Diff & d, bool strict_cpu,
-                int & failures, int & report_only) {
+                int & failures, int & report_only, bool force_strict = false) {
     const RowClass c = classify(d);
     const bool nonfinite = c == RowClass::NonFinite;
-    const bool cpu_mismatch = strict_cpu && c != RowClass::Exact;
-    const bool report_fail = !strict_cpu && c == RowClass::Fail;
+    const bool exact_required = strict_cpu || force_strict;
+    const bool cpu_mismatch = exact_required && c != RowClass::Exact;
+    const bool report_fail = !exact_required && c == RowClass::Fail;
     const char * suffix = "";
     if (nonfinite) {
         suffix = " (HARD)";
     } else if (cpu_mismatch) {
-        suffix = " (CPU requires EXACT)";
+        suffix = strict_cpu ? " (CPU requires EXACT)" : " (strict requires EXACT)";
     } else if (report_fail) {
         suffix = " (report-only)";
     }
@@ -205,6 +206,7 @@ int test_mul_mat(ggml_backend_t backend, bool strict_cpu, int & report_only) {
     const int64_t Ks[] = { 2048, 5120 };
     const int64_t N = 256;
     const ggml_type types[] = { GGML_TYPE_F16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    const bool strict_kquant_env = std::getenv("HRX_BATCH_STRICT_KQUANT") != nullptr;
     int failures = 0;
     uint32_t seed = 1;
     for (int64_t K : Ks) {
@@ -250,7 +252,9 @@ int test_mul_mat(ggml_backend_t backend, bool strict_cpu, int & report_only) {
                     std::vector<float> slice(got.begin() + static_cast<long>(t * N), got.begin() + static_cast<long>((t + 1) * N));
                     merge_diff(all, compare(slice, refs[t]));
                 }
-                record_row("MUL_MAT", ggml_type_name(type), shape, T, all, strict_cpu, failures, report_only);
+                const bool strict_kquant = strict_kquant_env && type != GGML_TYPE_F16 && T <= 8;
+                record_row("MUL_MAT", ggml_type_name(type), shape, T, all, strict_cpu, failures, report_only,
+                           strict_kquant);
             }
         }
     }
