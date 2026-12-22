@@ -16919,8 +16919,10 @@ int main(int argc, char ** argv) {
     const std::vector<std::string> only(argv + 1, argv + argc);
     std::vector<std::string>       unmatched = only;  // a name that selects nothing is an error, not a no-op: running
                                                      // zero cases and exiting 0 is how a filter typo looks like a pass
-    const auto keep_named = [&unmatched](const std::vector<Case> & cases) {
-        if (unmatched.empty()) {
+    const auto keep_named = [&only, &unmatched](const std::vector<Case> & cases) {
+        // "No filter" is decided by what was asked for, not by what is still unmatched: once every name had matched in
+        // the host list, the device list used to run in full (a single host case name ran all device cases on the GPU).
+        if (only.empty()) {
             return cases;
         }
         std::vector<Case> kept;
