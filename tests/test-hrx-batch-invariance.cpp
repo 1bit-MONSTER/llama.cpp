@@ -795,6 +795,116 @@ int test_mul_mat_swiglu(ggml_backend_t backend, bool strict_cpu, int & report_on
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// MoE SwiGLU pair: two MUL_MAT_ID (gate/up) + ggml_swiglu_split; T<=5 skinny pair kernel vs T>=6 tiled.
+Status run_mul_mat_id_swiglu(ggml_backend_t backend, ggml_type type, int64_t K, int64_t N, int64_t NE,
+                             int64_t topk, int T, const std::vector<uint8_t> & wq_gate,
+                             const std::vector<uint8_t> & wq_up, const float * x_token,
+                             const int32_t * ids_token, std::vector<float> & out) {
+    ggml_init_params ip = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) return Status::ComputeFailed;
+    ggml_tensor * gate_w = ggml_new_tensor_3d(ctx, type, K, N, NE);
+    ggml_tensor * up_w = ggml_new_tensor_3d(ctx, type, K, N, NE);
+    ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, T);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, topk, T);
+    ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_w, b, ids);
+    ggml_tensor * up = ggml_mul_mat_id(ctx, up_w, b, ids);
+    ggml_tensor * c = ggml_swiglu_split(ctx, gate, up);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, c);
+    if (!ggml_backend_supports_op(backend, c)) { ggml_free(ctx); return Status::Unsupported; }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buf) { ggml_free(ctx); return Status::ComputeFailed; }
+    ggml_backend_tensor_set(gate_w, wq_gate.data(), 0, wq_gate.size());
+    ggml_backend_tensor_set(up_w, wq_up.data(), 0, wq_up.size());
+    std::vector<float> bbuf(static_cast<size_t>(K) * T);
+    std::memcpy(bbuf.data(), x_token, bbuf.size() * sizeof(float));
+    ggml_backend_tensor_set(b, bbuf.data(), 0, bbuf.size() * sizeof(float));
+    std::vector<int32_t> ibuf(static_cast<size_t>(topk) * T);
+    std::memcpy(ibuf.data(), ids_token, ibuf.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(ids, ibuf.data(), 0, ibuf.size() * sizeof(int32_t));
+    const bool ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+    if (ok) {
+        out.resize(static_cast<size_t>(ggml_nelements(c)));
+        ggml_backend_tensor_get(c, out.data(), 0, out.size() * sizeof(float));
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok ? Status::Ok : Status::ComputeFailed;
+}
+
+int test_mul_mat_id_swiglu(ggml_backend_t backend, bool strict_cpu, int & report_only) {
+    const int64_t K = 512, N = 256, NE = 8, TOPK = 2;
+    const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
+                                GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    const bool strict_kquant_env = std::getenv("HRX_BATCH_STRICT_KQUANT") != nullptr;
+    int failures = 0;
+    uint32_t seed = 1101;
+    for (ggml_type type : types) {
+        std::mt19937 rng(seed++);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> wg(static_cast<size_t>(K * N * NE)), wu(static_cast<size_t>(K * N * NE));
+        for (float & v : wg) v = dist(rng);
+        for (float & v : wu) v = dist(rng);
+        const std::vector<uint8_t> wq_gate = quantize_weights(type, wg, K, N * NE);
+        const std::vector<uint8_t> wq_up = quantize_weights(type, wu, K, N * NE);
+        std::vector<float> x(static_cast<size_t>(K * kMaxT));
+        for (float & v : x) v = dist(rng);
+        std::vector<int32_t> ids(static_cast<size_t>(kMaxT * TOPK));
+        for (int t = 0; t < kMaxT; ++t) {
+            ids[static_cast<size_t>(t * TOPK + 0)] = (t * 2 + 1) % NE;
+            ids[static_cast<size_t>(t * TOPK + 1)] = (t * 2 + 4) % NE;
+            if (ids[static_cast<size_t>(t * TOPK + 0)] == ids[static_cast<size_t>(t * TOPK + 1)]) {
+                ids[static_cast<size_t>(t * TOPK + 1)] = (ids[static_cast<size_t>(t * TOPK + 0)] + 1) % NE;
+            }
+        }
+        std::vector<std::vector<float>> refs(kMaxT);
+        Status ref_status = Status::Ok;
+        const size_t per_tok = static_cast<size_t>(N * TOPK);
+        for (int t = 0; t < kMaxT; ++t) {
+            ref_status = run_mul_mat_id_swiglu(backend, type, K, N, NE, TOPK, 1, wq_gate, wq_up,
+                                               x.data() + static_cast<size_t>(t * K),
+                                               ids.data() + static_cast<size_t>(t * TOPK), refs[t]);
+            if (ref_status != Status::Ok) break;
+        }
+        char shape[96];
+        std::snprintf(shape, sizeof(shape), "K=%lld,N=%lld,E=%lld,top%lld", static_cast<long long>(K),
+                      static_cast<long long>(N), static_cast<long long>(NE), static_cast<long long>(TOPK));
+        for (int T : kTList) {
+            if (ref_status != Status::Ok) {
+                print_unsupported("MUL_MAT_ID_SW", ggml_type_name(type), shape, T);
+                ++failures;
+                continue;
+            }
+            std::vector<float> got;
+            const Status st = run_mul_mat_id_swiglu(backend, type, K, N, NE, TOPK, T, wq_gate, wq_up,
+                                                    x.data(), ids.data(), got);
+            if (st != Status::Ok) {
+                std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT_ID_SW",
+                            ggml_type_name(type), shape, T, "-", "-", "-", "-");
+                ++failures;
+                continue;
+            }
+            Diff all;
+            if (got.size() != per_tok * static_cast<size_t>(T)) {
+                ++all.nonfinite;
+                all.ndiff += 1;
+                all.max_abs = INFINITY;
+                all.max_rel = INFINITY;
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    std::vector<float> slice(got.begin() + static_cast<long>(t * per_tok),
+                                             got.begin() + static_cast<long>((t + 1) * per_tok));
+                    merge_diff(all, compare(slice, refs[t]));
+                }
+            }
+            record_row("MUL_MAT_ID_SW", ggml_type_name(type), shape, T, all, strict_cpu, failures, report_only,
+                       strict_kquant_env && T <= 8);
+        }
+    }
+    return failures;
+}
+
 // MUL_MAT_ID: 8 experts, top-2; weights [K, N, NE], b [K, 1, T] broadcast, ids [2, T] -> out [N, 2, T].
 // Each token column t is compared against its T=1 call with the same token's activation and top-2 ids.
 // ---------------------------------------------------------------------------------------------------------------
@@ -1085,6 +1195,7 @@ int main(int argc, char ** argv) {
     failures += test_mul_mat_q6k_lm_head(backend, strict_cpu, report_only);
     failures += test_attention_qkv(backend, strict_cpu, report_only);
     failures += test_gdn_verify(backend, strict_cpu, report_only);
+    failures += test_mul_mat_id_swiglu(backend, strict_cpu, report_only);
     failures += test_mul_mat_swiglu(backend, strict_cpu, report_only);
     if (std::getenv("HRX_TEST_MODEL_SHAPES") != nullptr) {
         failures += test_mul_mat_model_shapes(backend, strict_cpu, report_only);
