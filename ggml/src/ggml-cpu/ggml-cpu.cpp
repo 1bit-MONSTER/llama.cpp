@@ -3,6 +3,7 @@
 #include "ggml-cpu.h"
 #include "repack.h"
 #include "traits.h"
+#include "vec.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
 
@@ -856,6 +857,15 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
         return (void *)ggml_backend_cpu_set_use_ref;
+    }
+    // 1bit MoE streaming: llama-moe-stream.cpp needs the CPU vec_dot traits and the vectorized
+    // SwiGLU to round like ggml_swiglu_split; in GGML_BACKEND_DL builds it obtains these through
+    // the CPU backend registry instead of linking this MODULE_LIBRARY.
+    if (strcmp(name, "ggml_get_type_traits_cpu") == 0) {
+        return (void *)ggml_get_type_traits_cpu;
+    }
+    if (strcmp(name, "ggml_vec_swiglu_f32") == 0) {
+        return (void *)ggml_vec_swiglu_f32;
     }
 
     // threadpool - TODO:  move to ggml-base

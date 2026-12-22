@@ -41,9 +41,54 @@
 
 // ggml-cpu's own vectorized SwiGLU (ggml/src/ggml-cpu/vec.cpp): same rounding as the backend's
 // ggml_swiglu_split, so a streamed expert matches the unstreamed CPU MoE path bit for bit.
+#if !defined(GGML_BACKEND_DL)
 extern "C" void ggml_vec_swiglu_f32(int n, float * y, const float * x, const float * g);
+#endif
 
 namespace {
+
+// In GGML_BACKEND_DL builds ggml-cpu is a MODULE_LIBRARY (or a set of per-variant modules), so
+// llama cannot link it. Resolve the two CPU entry points from the loaded CPU backend instead.
+#if defined(GGML_BACKEND_DL)
+using cpu_traits_fn = const ggml_type_traits_cpu * (*)(enum ggml_type);
+using cpu_swiglu_fn = void (*)(int, float *, const float *, const float *);
+
+static cpu_traits_fn cpu_traits_proc() {
+    static cpu_traits_fn fn = nullptr;
+    if (!fn) {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg) fn = (cpu_traits_fn) ggml_backend_reg_get_proc_address(reg, "ggml_get_type_traits_cpu");
+    }
+    return fn;
+}
+
+static cpu_swiglu_fn cpu_swiglu_proc() {
+    static cpu_swiglu_fn fn = nullptr;
+    if (!fn) {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg) fn = (cpu_swiglu_fn) ggml_backend_reg_get_proc_address(reg, "ggml_vec_swiglu_f32");
+    }
+    return fn;
+}
+
+static const ggml_type_traits_cpu * cpu_traits(ggml_type t) {
+    cpu_traits_fn fn = cpu_traits_proc();
+    return fn ? fn(t) : nullptr;
+}
+
+static void cpu_swiglu(int n, float * y, const float * x, const float * g) {
+    cpu_swiglu_fn fn = cpu_swiglu_proc();
+    if (fn) fn(n, y, x, g);
+}
+
+static bool cpu_procs_ready() { return cpu_traits_proc() != nullptr && cpu_swiglu_proc() != nullptr; }
+#else
+static const ggml_type_traits_cpu * cpu_traits(ggml_type t) { return ggml_get_type_traits_cpu(t); }
+static void cpu_swiglu(int n, float * y, const float * x, const float * g) { ggml_vec_swiglu_f32(n, y, x, g); }
+static bool cpu_procs_ready() { return true; }
+#endif
 
 // What one layer's streamed FFN keeps between its three ops of one graph run.
 struct layer_state {
@@ -207,6 +252,10 @@ llama_moe_stream * llama_moe_stream_get() {
             return;
         }
         try {
+            if (!cpu_procs_ready()) {
+                LLAMA_LOG_ERROR("%s: CPU backend vec_dot procs are not loaded (ggml-cpu module missing); expert streaming disabled\n", __func__);
+                return;
+            }
             auto st = std::make_unique<llama_moe_stream>();
             st->index = onebit::moe::GgufIndex::open(file);
             onebit::moe::CacheOptions opt;
@@ -368,11 +417,11 @@ void op_acquire(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
     L.res = cache.acquire(L.il, L.held);
     auto convert = [&](ggml_type t, std::vector<uint8_t> & buf) {
-        const auto * tr = ggml_get_type_traits_cpu(t);
+        const auto * tr = cpu_traits(t);
         const ggml_type vt = tr->vec_dot_type;
         const size_t row = ggml_row_size(vt, L.n_embd);
         buf.resize(row * cur->ne[1]);
-        const auto * vtr = ggml_get_type_traits_cpu(vt);
+        const auto * vtr = cpu_traits(vt);
         for (int64_t i = 0; i < cur->ne[1]; ++i) {
             const float * x = (const float *) ((const char *) cur->data + i * cur->nb[1]);
             if (vt == GGML_TYPE_F32) memcpy(buf.data() + i * row, x, row);
@@ -393,8 +442,8 @@ void op_gate_up(ggml_tensor * dst, int ith, int nth, void * ud) {
     layer_state & L = *(layer_state *) ud;
     const ggml_tensor * ids = dst->src[0];
     const int64_t n_used = ids->ne[0], n_tok = ids->ne[1], n_ff = L.n_ff;
-    const auto * tg = ggml_get_type_traits_cpu(L.t_gate);
-    const auto * tu = ggml_get_type_traits_cpu(L.t_up);
+    const auto * tg = cpu_traits(L.t_gate);
+    const auto * tu = cpu_traits(L.t_up);
     const size_t row_g = ggml_row_size(L.t_gate, L.n_embd), row_u = ggml_row_size(L.t_up, L.n_embd);
     const size_t qrow_g = ggml_row_size(tg->vec_dot_type, L.n_embd), qrow_u = ggml_row_size(tu->vec_dot_type, L.n_embd);
     const int64_t total = n_tok * n_used;
@@ -411,7 +460,7 @@ void op_gate_up(ggml_tensor * dst, int ith, int nth, void * ud) {
             uv[(size_t) row] = u;
         }
         float * out = (float *) ((char *) dst->data + t * dst->nb[2] + k * dst->nb[1]);
-        ggml_vec_swiglu_f32((int) n_ff, out, gv.data(), uv.data());
+        cpu_swiglu((int) n_ff, out, gv.data(), uv.data());
     }
 }
 
@@ -421,9 +470,9 @@ void op_down(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * act = dst->src[0];
     const ggml_tensor * ids = dst->src[1];
     const int64_t n_used = ids->ne[0], n_tok = ids->ne[1], n_embd = L.n_embd, n_ff = L.n_ff;
-    const auto * td = ggml_get_type_traits_cpu(L.t_down);
+    const auto * td = cpu_traits(L.t_down);
     const ggml_type vt = td->vec_dot_type;
-    const auto * vtr = ggml_get_type_traits_cpu(vt);
+    const auto * vtr = cpu_traits(vt);
     const size_t row_d = ggml_row_size(L.t_down, n_ff), qrow = ggml_row_size(vt, n_ff);
     std::vector<uint8_t> qa(qrow);
     int64_t have = -1;  // the (t, k) whose act is in qa
@@ -646,6 +695,7 @@ ggml_tensor * llama_moe_stream_select(ggml_context * ctx, llama_moe_stream * s, 
 bool llama_moe_stream_test_cpu_layer(const char * file, int slots, int il, const int32_t * ids, int64_t n_used,
                                      int64_t n_tok, const float * cur, int64_t n_embd, float * act_out, float * out) {
     if (!file || !ids || !cur || !act_out || !out || n_used <= 0 || n_tok <= 0 || n_embd <= 0 || slots <= 0) return false;
+    if (!cpu_procs_ready()) return false;
     try {
         auto st = std::make_unique<llama_moe_stream>();
         st->index = onebit::moe::GgufIndex::open(file);
