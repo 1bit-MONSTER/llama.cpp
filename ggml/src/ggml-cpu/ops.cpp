@@ -9644,7 +9644,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    // Batch-invariant attention: the split-KV path runs only for a single query token and reduces
+    // per-thread partials in a different rounding order from the one-chunk path used for
+    // multi-token batches, so the same token decoded alone vs in a verify batch got different
+    // values. Keep single-token decode on the one-chunk path as well.
+    const bool use_split_kv_path = false;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;

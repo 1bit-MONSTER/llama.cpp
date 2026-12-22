@@ -4354,7 +4354,12 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
 
     // only enable sgemm for prompt processing
 #if !defined(__MMA__)
-    if (n < 2)
+    // Batches below 64 tokens (decode and speculative verification) must stay on the vec_dot
+    // path: tinyBLAS accumulates in a different order, so a token in a multi-token batch
+    // otherwise gets different values than the same token decoded alone. A single mismatch in
+    // a router matmul is enough to amplify through a deep MoE model's quantised activations.
+    static constexpr int64_t LLAMAFILE_SGEMM_MIN_N = 64;
+    if (n < LLAMAFILE_SGEMM_MIN_N)
         return false;
 #endif
 
