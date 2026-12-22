@@ -309,21 +309,46 @@ bool match_kquant_swiglu_decode(const DispatchMatchContext & context, DispatchMa
         }
     }
 
-    Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(root.token_count == 1 ? kKQuantSwiGLUDecodeKernel :
-                                                                         kKQuantSwiGLUDecodeTokensKernel);
+    auto make_swiglu_dispatch = [&](KernelCatalogRef kernel) {
+        Dispatch d;
+        d.kernel = make_kernel_specialization(kernel);
+        d.kernel.compile_parameters.emplace("ggml.kquant_swiglu_decode.input_size",
+                                            std::to_string(root.input_size));
+        d.kernel.compile_parameters.emplace("ggml.kquant_swiglu_decode.output_size",
+                                            std::to_string(root.output_size));
+        d.kernel.compile_parameters.emplace("ggml.kquant_swiglu_decode.gate_weight_format",
+                                            std::to_string(kquant_format_value(gate)));
+        d.kernel.compile_parameters.emplace("ggml.kquant_swiglu_decode.up_weight_format",
+                                            std::to_string(kquant_format_value(up)));
+        return d;
+    };
+
+    // 2..8 tokens (speculative verify / MTP): run the one-token SwiGLU kernel once per token on its input and
+    // output rows instead of the tokens kernel. This keeps the exact T=1 per-token accumulation order; both
+    // weights stay one shared binding per token.
+    if (root.token_count > 1 && root.token_count <= kMaxTokens && root.input->contiguous && output->contiguous &&
+        gate.weight->contiguous && up.weight->contiguous) {
+        const size_t input_row   = static_cast<size_t>(root.input->nb[1]);
+        const size_t input_last  = static_cast<size_t>(root.input_size) * sizeof(float);
+        const size_t output_row  = static_cast<size_t>(output->nb[1]);
+        const size_t output_last = static_cast<size_t>(root.output_size) * sizeof(float);
+        for (int64_t t = 0; t < root.token_count; ++t) {
+            Dispatch part = make_swiglu_dispatch(kKQuantSwiGLUDecodeKernel);
+            part.bindings.push_back({ root.input->id, static_cast<size_t>(t) * input_row, input_last });
+            part.bindings.push_back(kquant_weight_binding(gate));
+            part.bindings.push_back(kquant_weight_binding(up));
+            part.bindings.push_back({ output->id, static_cast<size_t>(t) * output_row, output_last });
+            dispatch_match.dispatches.push_back(std::move(part));
+        }
+        return true;
+    }
+
+    Dispatch dispatch = make_swiglu_dispatch(root.token_count == 1 ? kKQuantSwiGLUDecodeKernel :
+                                                                      kKQuantSwiGLUDecodeTokensKernel);
     if (root.token_count > 1) {
         dispatch.kernel.compile_parameters.emplace("ggml.kquant_decode.token_count",
                                                    std::to_string(root.token_count));
     }
-    dispatch.kernel.compile_parameters.emplace("ggml.kquant_swiglu_decode.input_size",
-                                               std::to_string(root.input_size));
-    dispatch.kernel.compile_parameters.emplace("ggml.kquant_swiglu_decode.output_size",
-                                               std::to_string(root.output_size));
-    dispatch.kernel.compile_parameters.emplace("ggml.kquant_swiglu_decode.gate_weight_format",
-                                               std::to_string(kquant_format_value(gate)));
-    dispatch.kernel.compile_parameters.emplace("ggml.kquant_swiglu_decode.up_weight_format",
-                                               std::to_string(kquant_format_value(up)));
     dispatch.bindings.push_back({ root.input->id, 0, root.input->byte_count });
     dispatch.bindings.push_back(kquant_weight_binding(gate));
     dispatch.bindings.push_back(kquant_weight_binding(up));
