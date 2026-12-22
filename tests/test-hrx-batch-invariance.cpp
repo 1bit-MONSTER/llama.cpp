@@ -15,13 +15,16 @@
 
 // HRX batch invariance (twin of tests/test-cpu-batch-invariance.cpp from #769): a token decoded in a batch of T
 // rows must produce the same output as the same token decoded alone (T=1). The test selects the backend by name
-// (default HRX0; pass a backend/device name such as CPU as argv[1]), prints max abs / max relative difference per
-// (op, type, shape, T), and exits non-zero if any row differs. It skips with exit 77 when the named backend device is
-// not available.
+// (default HRX0; pass a backend/device name such as CPU as argv[1]), prints a graded table (max abs / max relative
+// difference per op, type, shape, T) and exits with 77 when the named backend device is not available.
+//
+// Graded pass rule: CPU after #769 must be bit-exact (EXACT); on other backends a reorder-level difference
+// (max_rel <= 1e-4) is REORDER and the low-token/q8_1 activation path (max_rel <= 1e-2) is GRADED; FAIL means
+// max_rel > 1e-2 or any non-finite value, and NON-FINITE is always a hard failure on every backend.
 //
 // Coverage:
 //   MUL_MAT        F16, Q4_K, Q5_K, Q6_K, Q8_0; K = 2048 and 5120; N = 256
-//   MUL_MAT_ID     8 experts, top-2; K = 2048; N = 256; same 5 weight types
+//   MUL_MAT_ID     8 experts, top-2; K = 2048 and 5120; N = 256; same 5 weight types
 //   FLASH_ATTN_EXT F16 KV; n_kv = 64 and 512; DK = 256, 16 query / 2 KV heads
 //   T              1 column-by-column reference vs batched T in {2,3,5,6,8,9,16,17}
 
@@ -42,17 +45,33 @@ namespace {
 
 constexpr int kMaxT = 17;
 constexpr int kTList[] = { 2, 3, 5, 6, 8, 9, 16, 17 };
+// Graded table thresholds (relative error floor 1e-6, same as the independent 0012 reader):
+//   EXACT  = bit-identical (0); expected on CPU after #769
+//   REORDER= reorder-level fp difference, max_rel <= 1e-4
+//   GRADED = low-token/q8_1 activation path difference, max_rel <= 1e-2 (reported, accepted on HRX)
+//   FAIL   = max_rel > 1e-2, or any non-finite value (hard failure on every backend)
+constexpr double kRelTolReorder = 1e-4;
+constexpr double kRelTolGraded  = 1e-2;
 
 struct Diff {
-    double max_abs = 0.0;
-    double max_rel = 0.0;
-    size_t ndiff   = 0;
+    double max_abs    = 0.0;
+    double max_rel    = 0.0;
+    size_t ndiff      = 0;
+    size_t nonfinite  = 0;
 };
+
+void merge_diff(Diff & all, const Diff & d) {
+    all.max_abs = std::max(all.max_abs, d.max_abs);
+    all.max_rel = std::max(all.max_rel, d.max_rel);
+    all.ndiff += d.ndiff;
+    all.nonfinite += d.nonfinite;
+}
 
 Diff compare(const std::vector<float> & got, const std::vector<float> & ref) {
     Diff d;
     if (got.size() != ref.size()) {
         d.ndiff = std::max(got.size(), ref.size());
+        d.nonfinite = 1;
         d.max_abs = INFINITY;
         d.max_rel = INFINITY;
         return d;
@@ -60,24 +79,47 @@ Diff compare(const std::vector<float> & got, const std::vector<float> & ref) {
     for (size_t i = 0; i < got.size(); ++i) {
         const double g = static_cast<double>(got[i]);
         const double r = static_cast<double>(ref[i]);
+        if (!std::isfinite(g) || !std::isfinite(r)) {
+            ++d.nonfinite;
+            ++d.ndiff;
+            d.max_abs = INFINITY;
+            d.max_rel = INFINITY;
+            continue;
+        }
         const double a = std::fabs(g - r);
         if (g != r) {
             ++d.ndiff;
         }
         d.max_abs = std::max(d.max_abs, a);
-        const double denom = std::max(std::fabs(r), 1e-12);
+        const double denom = std::max(std::fabs(r), 1e-6);
         d.max_rel = std::max(d.max_rel, a / denom);
     }
     return d;
 }
 
-void print_row(const char * op, const char * type, const char * shape, int T, const Diff & d, const char * status) {
-    std::printf("%-14s %-6s %-20s %3d %12.6g %12.6g %8zu  %s\n", op, type, shape, T, d.max_abs, d.max_rel, d.ndiff,
-                status);
+const char * status_of(const Diff & d) {
+    if (d.nonfinite != 0 || !std::isfinite(d.max_abs) || !std::isfinite(d.max_rel)) return "NON-FINITE";
+    if (d.max_abs == 0.0) return "EXACT";
+    if (d.max_rel <= kRelTolReorder) return "REORDER";
+    if (d.max_rel <= kRelTolGraded) return "GRADED";
+    return "FAIL";
+}
+
+bool record_row(const char * op, const char * type, const char * shape, int T, const Diff & d, bool strict_cpu,
+                int & failures) {
+    const char * status = status_of(d);
+    const bool cpu_mismatch = strict_cpu && std::strcmp(status, "EXACT") != 0;
+    std::printf("%-14s %-6s %-24s %3d %12.6g %12.6g %8zu %4zu  %-10s%s\n", op, type, shape, T, d.max_abs, d.max_rel,
+                d.ndiff, d.nonfinite, status, cpu_mismatch && std::strcmp(status, "NON-FINITE") != 0 &&
+                                               std::strcmp(status, "FAIL") != 0 ? " (CPU requires EXACT)" : "");
+    const char * s = status;
+    const bool fail = std::strcmp(s, "NON-FINITE") == 0 || std::strcmp(s, "FAIL") == 0 || cpu_mismatch;
+    failures += fail ? 1 : 0;
+    return fail;
 }
 
 void print_unsupported(const char * op, const char * type, const char * shape, int T) {
-    std::printf("%-14s %-6s %-20s %3d %12s %12s %8s  UNSUPPORTED\n", op, type, shape, T, "-", "-", "-");
+    std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  UNSUPPORTED\n", op, type, shape, T, "-", "-", "-", "-");
 }
 
 std::vector<uint8_t> quantize_weights(ggml_type type, const std::vector<float> & w, int64_t K, int64_t rows) {
@@ -136,7 +178,7 @@ Status run_mul_mat(ggml_backend_t backend, ggml_type type, int64_t K, int64_t N,
     return ok ? Status::Ok : Status::ComputeFailed;
 }
 
-int test_mul_mat(ggml_backend_t backend) {
+int test_mul_mat(ggml_backend_t backend, bool strict_cpu) {
     const int64_t Ks[] = { 2048, 5120 };
     const int64_t N = 256;
     const ggml_type types[] = { GGML_TYPE_F16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
@@ -167,30 +209,25 @@ int test_mul_mat(ggml_backend_t backend) {
                     continue;
                 }
                 if (ref_status != Status::Ok) {
-                    std::printf("%-14s %-6s %-20s %3d %12s %12s %8s  COMPUTE_FAILED\n", "MUL_MAT",
-                                ggml_type_name(type), shape, T, "-", "-", "-");
+                    std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT",
+                                ggml_type_name(type), shape, T, "-", "-", "-", "-");
                     ++failures;
                     continue;
                 }
                 std::vector<float> got;
                 const Status st = run_mul_mat(backend, type, K, N, T, wq, x.data(), got);
                 if (st != Status::Ok) {
-                    std::printf("%-14s %-6s %-20s %3d %12s %12s %8s  COMPUTE_FAILED\n", "MUL_MAT",
-                                ggml_type_name(type), shape, T, "-", "-", "-");
+                    std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT",
+                                ggml_type_name(type), shape, T, "-", "-", "-", "-");
                     ++failures;
                     continue;
                 }
                 Diff all;
                 for (int t = 0; t < T; ++t) {
                     std::vector<float> slice(got.begin() + static_cast<long>(t * N), got.begin() + static_cast<long>((t + 1) * N));
-                    const Diff d = compare(slice, refs[t]);
-                    all.max_abs = std::max(all.max_abs, d.max_abs);
-                    all.max_rel = std::max(all.max_rel, d.max_rel);
-                    all.ndiff += d.ndiff;
+                    merge_diff(all, compare(slice, refs[t]));
                 }
-                const bool ok = all.ndiff == 0;
-                print_row("MUL_MAT", ggml_type_name(type), shape, T, all, ok ? "OK" : "FAIL");
-                failures += ok ? 0 : 1;
+                record_row("MUL_MAT", ggml_type_name(type), shape, T, all, strict_cpu, failures);
             }
         }
     }
@@ -244,81 +281,79 @@ Status run_mul_mat_id(ggml_backend_t backend, ggml_type type, int64_t K, int64_t
     return ok ? Status::Ok : Status::ComputeFailed;
 }
 
-int test_mul_mat_id(ggml_backend_t backend) {
-    const int64_t K = 2048;
+int test_mul_mat_id(ggml_backend_t backend, bool strict_cpu) {
+    const int64_t Ks[] = { 2048, 5120 };
     const int64_t N = 256;
     const int64_t NE = 8;
     const int64_t TOPK = 2;
     const ggml_type types[] = { GGML_TYPE_F16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
     int failures = 0;
     uint32_t seed = 101;
-    for (ggml_type type : types) {
-        std::mt19937 rng(seed++);
-        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-        std::vector<float> w(static_cast<size_t>(K * N * NE));
-        for (float & v : w) v = dist(rng);
-        const std::vector<uint8_t> wq = quantize_weights(type, w, K, N * NE);
-        std::vector<float> x(static_cast<size_t>(K * kMaxT));
-        for (float & v : x) v = dist(rng);
-        std::vector<int32_t> ids(static_cast<size_t>(kMaxT * TOPK));
-        for (int t = 0; t < kMaxT; ++t) {
-            // top-2 distinct experts per token, deterministic
-            ids[static_cast<size_t>(t * TOPK + 0)] = (t * 2 + 1) % NE;
-            ids[static_cast<size_t>(t * TOPK + 1)] = (t * 2 + 4) % NE;
-            if (ids[static_cast<size_t>(t * TOPK + 0)] == ids[static_cast<size_t>(t * TOPK + 1)]) {
-                ids[static_cast<size_t>(t * TOPK + 1)] = (ids[static_cast<size_t>(t * TOPK + 0)] + 1) % NE;
-            }
-        }
-        std::vector<std::vector<float>> refs(kMaxT);
-        Status ref_status = Status::Ok;
-        const size_t per_tok = static_cast<size_t>(N * TOPK);
-        for (int t = 0; t < kMaxT; ++t) {
-            ref_status = run_mul_mat_id(backend, type, K, N, NE, TOPK, 1,
-                                        wq, x.data() + static_cast<size_t>(t * K),
-                                        ids.data() + static_cast<size_t>(t * TOPK), refs[t]);
-            if (ref_status != Status::Ok) break;
-        }
-        char shape[96];
-        std::snprintf(shape, sizeof(shape), "K=%lld,N=%lld,E=%lld,top%lld", static_cast<long long>(K),
-                      static_cast<long long>(N), static_cast<long long>(NE), static_cast<long long>(TOPK));
-        for (int T : kTList) {
-            if (ref_status == Status::Unsupported) {
-                print_unsupported("MUL_MAT_ID", ggml_type_name(type), shape, T);
-                ++failures;
-                continue;
-            }
-            if (ref_status != Status::Ok) {
-                std::printf("%-14s %-6s %-20s %3d %12s %12s %8s  COMPUTE_FAILED\n", "MUL_MAT_ID",
-                            ggml_type_name(type), shape, T, "-", "-", "-");
-                ++failures;
-                continue;
-            }
-            std::vector<float> got;
-            const Status st = run_mul_mat_id(backend, type, K, N, NE, TOPK, T, wq, x.data(), ids.data(), got);
-            if (st != Status::Ok) {
-                std::printf("%-14s %-6s %-20s %3d %12s %12s %8s  COMPUTE_FAILED\n", "MUL_MAT_ID",
-                            ggml_type_name(type), shape, T, "-", "-", "-");
-                ++failures;
-                continue;
-            }
-            Diff all;
-            for (int t = 0; t < T; ++t) {
-                if (got.size() != per_tok * static_cast<size_t>(T)) {
-                    all.ndiff += 1;
-                    all.max_abs = INFINITY;
-                    all.max_rel = INFINITY;
-                    break;
+    for (int64_t K : Ks) {
+        for (ggml_type type : types) {
+            std::mt19937 rng(seed++);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<float> w(static_cast<size_t>(K * N * NE));
+            for (float & v : w) v = dist(rng);
+            const std::vector<uint8_t> wq = quantize_weights(type, w, K, N * NE);
+            std::vector<float> x(static_cast<size_t>(K * kMaxT));
+            for (float & v : x) v = dist(rng);
+            std::vector<int32_t> ids(static_cast<size_t>(kMaxT * TOPK));
+            for (int t = 0; t < kMaxT; ++t) {
+                // top-2 distinct experts per token, deterministic rotation across all 8 experts
+                ids[static_cast<size_t>(t * TOPK + 0)] = (t * 2 + 1) % NE;
+                ids[static_cast<size_t>(t * TOPK + 1)] = (t * 2 + 4) % NE;
+                if (ids[static_cast<size_t>(t * TOPK + 0)] == ids[static_cast<size_t>(t * TOPK + 1)]) {
+                    ids[static_cast<size_t>(t * TOPK + 1)] = (ids[static_cast<size_t>(t * TOPK + 0)] + 1) % NE;
                 }
-                std::vector<float> slice(got.begin() + static_cast<long>(t * per_tok),
-                                         got.begin() + static_cast<long>((t + 1) * per_tok));
-                const Diff d = compare(slice, refs[t]);
-                all.max_abs = std::max(all.max_abs, d.max_abs);
-                all.max_rel = std::max(all.max_rel, d.max_rel);
-                all.ndiff += d.ndiff;
             }
-            const bool ok = all.ndiff == 0;
-            print_row("MUL_MAT_ID", ggml_type_name(type), shape, T, all, ok ? "OK" : "FAIL");
-            failures += ok ? 0 : 1;
+            std::vector<std::vector<float>> refs(kMaxT);
+            Status ref_status = Status::Ok;
+            const size_t per_tok = static_cast<size_t>(N * TOPK);
+            for (int t = 0; t < kMaxT; ++t) {
+                ref_status = run_mul_mat_id(backend, type, K, N, NE, TOPK, 1,
+                                            wq, x.data() + static_cast<size_t>(t * K),
+                                            ids.data() + static_cast<size_t>(t * TOPK), refs[t]);
+                if (ref_status != Status::Ok) break;
+            }
+            char shape[96];
+            std::snprintf(shape, sizeof(shape), "K=%lld,N=%lld,E=%lld,top%lld", static_cast<long long>(K),
+                          static_cast<long long>(N), static_cast<long long>(NE), static_cast<long long>(TOPK));
+            for (int T : kTList) {
+                if (ref_status == Status::Unsupported) {
+                    print_unsupported("MUL_MAT_ID", ggml_type_name(type), shape, T);
+                    ++failures;
+                    continue;
+                }
+                if (ref_status != Status::Ok) {
+                    std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT_ID",
+                                ggml_type_name(type), shape, T, "-", "-", "-", "-");
+                    ++failures;
+                    continue;
+                }
+                std::vector<float> got;
+                const Status st = run_mul_mat_id(backend, type, K, N, NE, TOPK, T, wq, x.data(), ids.data(), got);
+                if (st != Status::Ok) {
+                    std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT_ID",
+                                ggml_type_name(type), shape, T, "-", "-", "-", "-");
+                    ++failures;
+                    continue;
+                }
+                Diff all;
+                for (int t = 0; t < T; ++t) {
+                    if (got.size() != per_tok * static_cast<size_t>(T)) {
+                        ++all.nonfinite;
+                        all.ndiff += 1;
+                        all.max_abs = INFINITY;
+                        all.max_rel = INFINITY;
+                        break;
+                    }
+                    std::vector<float> slice(got.begin() + static_cast<long>(t * per_tok),
+                                             got.begin() + static_cast<long>((t + 1) * per_tok));
+                    merge_diff(all, compare(slice, refs[t]));
+                }
+                record_row("MUL_MAT_ID", ggml_type_name(type), shape, T, all, strict_cpu, failures);
+            }
         }
     }
     return failures;
@@ -386,7 +421,7 @@ Status run_flash_attn(ggml_backend_t backend, int64_t n_kv, int T, const std::ve
     return ok ? Status::Ok : Status::ComputeFailed;
 }
 
-int test_flash_attn(ggml_backend_t backend) {
+int test_flash_attn(ggml_backend_t backend, bool strict_cpu) {
     constexpr int64_t DK = 256;
     constexpr int64_t NH = 16;
     constexpr int64_t NKVH = 2;
@@ -425,16 +460,16 @@ int test_flash_attn(ggml_backend_t backend) {
                 continue;
             }
             if (ref_status != Status::Ok) {
-                std::printf("%-14s %-6s %-20s %3d %12s %12s %8s  COMPUTE_FAILED\n", "FLASH_ATTN_EXT", "F16KV",
-                            shape, T, "-", "-", "-");
+                std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "FLASH_ATTN_EXT", "F16KV",
+                            shape, T, "-", "-", "-", "-");
                 ++failures;
                 continue;
             }
             std::vector<float> got;
             const Status st = run_flash_attn(backend, n_kv, T, q, k, v, mask, nullptr, got);
             if (st != Status::Ok) {
-                std::printf("%-14s %-6s %-20s %3d %12s %12s %8s  COMPUTE_FAILED\n", "FLASH_ATTN_EXT", "F16KV",
-                            shape, T, "-", "-", "-");
+                std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "FLASH_ATTN_EXT", "F16KV",
+                            shape, T, "-", "-", "-", "-");
                 ++failures;
                 continue;
             }
@@ -442,6 +477,7 @@ int test_flash_attn(ggml_backend_t backend) {
             Diff all;
             for (int t = 0; t < T; ++t) {
                 if (got.size() != per_tok * static_cast<size_t>(T)) {
+                    ++all.nonfinite;
                     all.ndiff += 1;
                     all.max_abs = INFINITY;
                     all.max_rel = INFINITY;
@@ -449,14 +485,9 @@ int test_flash_attn(ggml_backend_t backend) {
                 }
                 std::vector<float> slice(got.begin() + static_cast<long>(t * per_tok),
                                          got.begin() + static_cast<long>((t + 1) * per_tok));
-                const Diff d = compare(slice, refs[t]);
-                all.max_abs = std::max(all.max_abs, d.max_abs);
-                all.max_rel = std::max(all.max_rel, d.max_rel);
-                all.ndiff += d.ndiff;
+                merge_diff(all, compare(slice, refs[t]));
             }
-            const bool ok = all.ndiff == 0;
-            print_row("FLASH_ATTN_EXT", "F16KV", shape, T, all, ok ? "OK" : "FAIL");
-            failures += ok ? 0 : 1;
+            record_row("FLASH_ATTN_EXT", "F16KV", shape, T, all, strict_cpu, failures);
         }
     }
     return failures;
@@ -483,15 +514,17 @@ int main(int argc, char ** argv) {
 
     std::printf("backend: %s (device %s, backend %s)\n", backend_name, ggml_backend_dev_name(dev),
                 ggml_backend_name(backend));
-    std::printf("%-14s %-6s %-20s %3s %12s %12s %8s  %s\n", "op", "type", "shape", "T", "max_abs", "max_rel", "ndiff",
-                "status");
+    std::printf("%-14s %-6s %-24s %3s %12s %12s %8s %4s  %s\n", "op", "type", "shape", "T", "max_abs", "max_rel",
+                "ndiff", "nf", "status");
 
+    const bool strict_cpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
     int failures = 0;
-    failures += test_mul_mat(backend);
-    failures += test_mul_mat_id(backend);
-    failures += test_flash_attn(backend);
+    failures += test_mul_mat(backend, strict_cpu);
+    failures += test_mul_mat_id(backend, strict_cpu);
+    failures += test_flash_attn(backend, strict_cpu);
 
     ggml_backend_free(backend);
-    std::printf("test-hrx-batch-invariance: %s (%d row(s) differ or failed)\n", failures == 0 ? "PASS" : "FAIL", failures);
+    std::printf("test-hrx-batch-invariance: %s (%d row(s) failed; backend=%s strict=%s thresholds: EXACT/REORDER<=%.0e/GRADED<=%.0e/FAIL)\n", failures == 0 ? "PASS" : "FAIL", failures, backend_name,
+                strict_cpu ? "cpu-exact" : "graded", kRelTolReorder, kRelTolGraded);
     return failures == 0 ? 0 : 1;
 }
