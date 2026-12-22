@@ -16496,7 +16496,7 @@ static void run_qwen_decode_publication_consumer_qualification_checks() {
 // The numeric gate is test-backend-ops -o GATED_DELTA_NET (its kda cases at head_size 128), which compares with the CPU.
 static void run_gdn_kda_dispatch_checks() {
     ggml_init_params params = {};
-    params.mem_size = 4 * 1024 * 1024;
+    params.mem_size = 8 * 1024 * 1024;
     params.no_alloc = true;
     ggml_context * ctx = ggml_init(params);
     REQUIRE(ctx != nullptr);
@@ -16547,12 +16547,65 @@ static void run_gdn_kda_dispatch_checks() {
             return kernel_name_for_id(dispatch.kernel.kernel_id) == "loom_libs:llm_gated_delta_net_kda_f32_head128";
         });
         REQUIRE(kda != plan.dispatches.end());
-        require_compile_parameter(*kda, "llm.gated_delta_net.head_width", "128");
-        require_compile_parameter(*kda, "llm.gated_delta_net.head_count", std::to_string(test.heads).c_str());
+        // one program for every shape: the shape travels as launch scalars
+        const auto & scalars = kda->kernel.integer_parameters;
+        REQUIRE(scalars.count("heads") == 1 && scalars.at("heads") == test.heads);
+        REQUIRE(scalars.count("seqs") == 1 && scalars.at("seqs") == test.seqs);
+        REQUIRE(scalars.count("tokens") == 1 && scalars.at("tokens") == test.tokens);
+        REQUIRE(kda->bindings.size() == 7);
         const auto commands =
             ggml::hrx::build_command_program(imported.graph, plan, ggml::hrx::get_qwen_kernel_corpus(), "gfx1151");
         REQUIRE(commands.valid());
         REQUIRE(command_program_verifies(commands));
+    }
+
+    // The replay form glm5-next builds with MTP drafting on (serve's default): pending keys, values, gates + betas
+    // and the per-sequence replay count. A scalar-gate replay node stays unscheduled (qwen35 keeps its snapshot path).
+    for (const bool keep : { false, true }) {
+        for (const bool per_channel : { true, false }) {
+            const int64_t width = 128, heads = 64, tokens = 1, seqs = 4, n_pend = 3;
+            const int64_t channels = width * heads;
+            ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, heads, tokens, seqs);
+            ggml_tensor * k     = ggml_dup_tensor(ctx, q);
+            ggml_tensor * v     = ggml_dup_tensor(ctx, q);
+            ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, per_channel ? width : 1, heads, tokens, seqs);
+            ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, heads, tokens, seqs);
+            ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, width, heads, seqs);
+            ggml_tensor * pk    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, heads, n_pend, seqs);
+            ggml_tensor * pv    = ggml_dup_tensor(ctx, pk);
+            ggml_tensor * pgb =
+                ggml_new_tensor_4d(ctx, GGML_TYPE_F32, per_channel ? width : 1, heads, 2 * n_pend, seqs);
+            ggml_tensor * rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, seqs);
+            ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk, pv, pgb, rep, keep);
+            ggml_tensor * attention =
+                ggml_view_4d(ctx, gdn, width, heads, tokens, seqs, width * sizeof(float), channels * sizeof(float),
+                             channels * tokens * sizeof(float), 0);
+            ggml_cgraph * graph = ggml_new_graph(ctx);
+            ggml_build_forward_expand(graph, ggml_scale(ctx, attention, 0.5f));
+            auto imported = ggml::hrx::import_ggml_graph(*graph);
+            REQUIRE(imported.valid());
+            ggml::hrx::DispatchScheduler scheduler;
+            const bool scheduled = scheduler.schedule_graph(imported.graph, test_dispatch_target());
+            REQUIRE(scheduled == per_channel);
+            if (!per_channel) {
+                continue;
+            }
+            const auto & plan = scheduler.plan();
+            REQUIRE(plan.valid());
+            const auto kda = std::find_if(plan.dispatches.begin(), plan.dispatches.end(), [](const auto & dispatch) {
+                return kernel_name_for_id(dispatch.kernel.kernel_id) ==
+                       "loom_libs:llm_gated_delta_net_kda_replay_f32_head128";
+            });
+            REQUIRE(kda != plan.dispatches.end());
+            const auto & scalars = kda->kernel.integer_parameters;
+            REQUIRE(scalars.count("n_pend") == 1 && scalars.at("n_pend") == n_pend);
+            REQUIRE(scalars.count("keep") == 1 && scalars.at("keep") == (keep ? 1 : 0));
+            REQUIRE(kda->bindings.size() == 11);
+            const auto commands =
+                ggml::hrx::build_command_program(imported.graph, plan, ggml::hrx::get_qwen_kernel_corpus(), "gfx1151");
+            REQUIRE(commands.valid());
+            REQUIRE(command_program_verifies(commands));
+        }
     }
     ggml_free(ctx);
 }

@@ -400,6 +400,8 @@ ggml_add_backend_library(ggml-hrx
     dispatch_registration/llm/dispatch-attention-qkv.h
     dispatch_registration/llm/dispatch-gated-delta-net.cpp
     dispatch_registration/llm/dispatch-gated-delta-net.h
+    dispatch_registration/llm/dispatch-gated-delta-net-kda.cpp
+    dispatch_registration/llm/dispatch-gated-delta-net-kda.h
     dispatch_registration/llm/dispatch-ssm-conv.cpp
     dispatch_registration/llm/dispatch-ssm-conv.h
     dispatch_registration/llm/dispatch-ssm-conv-chunked.cpp
