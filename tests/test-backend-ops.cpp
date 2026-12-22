@@ -15531,6 +15531,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // GQA attention-score MUL_MAT: f16 K cache [K, N, kv_heads] broadcast over f32 Q heads [K, T, heads]
+    // (engine#3824 follow-up: engine default warm-up 13-token batch hit MUL_MAT ne2=2 off HRX)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 256, 13, 256, {2, 1}, {8, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 256,  1, 256, {2, 1}, {8, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 256, 13, 256, {1, 1}, {16, 1}));
+    // the same layouts llama.cpp's attn graph builds: K cache view permuted to [d, n_kv, kv_heads] with nb[2] < nb[1],
+    // Q view permuted to [d, tokens, heads]
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 256, 13, 256, {2, 1}, {8, 1}, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 256,  1, 256, {2, 1}, {8, 1}, {0, 2, 1, 3}));
+
     // BF16 matrices of few rows and a long K at small batch sizes (MMVF instead of MMF)
     for (int n : {2, 3, 4, 5, 8}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  320, n, 10240, {1, 1}, {1, 1}));
