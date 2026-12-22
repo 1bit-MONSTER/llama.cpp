@@ -97,23 +97,35 @@ Diff compare(const std::vector<float> & got, const std::vector<float> & ref) {
     return d;
 }
 
-const char * status_of(const Diff & d) {
-    if (d.nonfinite != 0 || !std::isfinite(d.max_abs) || !std::isfinite(d.max_rel)) return "NON-FINITE";
-    if (d.max_abs == 0.0) return "EXACT";
-    if (d.max_rel <= kRelTolReorder) return "REORDER";
-    if (d.max_rel <= kRelTolGraded) return "GRADED";
-    return "FAIL";
+enum class RowClass { Exact, Reorder, Graded, Fail, NonFinite };
+
+RowClass classify(const Diff & d) {
+    if (d.nonfinite != 0 || !std::isfinite(d.max_abs) || !std::isfinite(d.max_rel)) return RowClass::NonFinite;
+    if (d.max_abs == 0.0) return RowClass::Exact;
+    if (d.max_rel <= kRelTolReorder) return RowClass::Reorder;
+    if (d.max_rel <= kRelTolGraded) return RowClass::Graded;
+    return RowClass::Fail;
+}
+
+const char * class_name(RowClass c) {
+    switch (c) {
+        case RowClass::Exact: return "EXACT";
+        case RowClass::Reorder: return "REORDER";
+        case RowClass::Graded: return "GRADED";
+        case RowClass::Fail: return "FAIL";
+        case RowClass::NonFinite: return "NON-FINITE";
+    }
+    return "?";
 }
 
 bool record_row(const char * op, const char * type, const char * shape, int T, const Diff & d, bool strict_cpu,
                 int & failures) {
-    const char * status = status_of(d);
-    const bool cpu_mismatch = strict_cpu && std::strcmp(status, "EXACT") != 0;
+    const RowClass c = classify(d);
+    const bool hard = c == RowClass::NonFinite || c == RowClass::Fail;
+    const bool cpu_mismatch = strict_cpu && c != RowClass::Exact;
     std::printf("%-14s %-6s %-24s %3d %12.6g %12.6g %8zu %4zu  %-10s%s\n", op, type, shape, T, d.max_abs, d.max_rel,
-                d.ndiff, d.nonfinite, status, cpu_mismatch && std::strcmp(status, "NON-FINITE") != 0 &&
-                                               std::strcmp(status, "FAIL") != 0 ? " (CPU requires EXACT)" : "");
-    const char * s = status;
-    const bool fail = std::strcmp(s, "NON-FINITE") == 0 || std::strcmp(s, "FAIL") == 0 || cpu_mismatch;
+                d.ndiff, d.nonfinite, class_name(c), cpu_mismatch && !hard ? " (CPU requires EXACT)" : "");
+    const bool fail = hard || cpu_mismatch;
     failures += fail ? 1 : 0;
     return fail;
 }
