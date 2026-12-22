@@ -773,6 +773,74 @@ kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_mul_mat_small_
   kernel.return
 }
 
+// engine#3824 follow-up: batched GQA attention-score matmul, F16 weight [K, N, kv_heads]
+// (rows and head planes may be strided, e.g. a permuted KV-cache view) with F32 columns
+// [K, T, heads] (rows and head planes may be strided), heads % kv_heads == 0, into packed
+// [N, T, heads] F32. One workitem per output element, a loop over K; the KV head is
+// head / (heads / kv_heads). ne[2] = 2 is the GQA KV-head count, not a sequence count.
+kernel.def target(@ggml_small_rows_f32_gfx11_wave64) export("ggml_mul_mat_small_f16_f32_batched") @ggml_mul_mat_small_f16_f32_batched(%k_size: index, %n_size: index, %t_count: index, %h_count: index, %kvh_count: index, %w_s1: index, %w_s2: index, %x_s1: index, %x_s2: index, %w_extent: index, %x_extent: index) {
+  %one = index.constant 1 : index
+  %sixtyfour = index.constant 64 : index
+  %rounding = index.constant 63 : index
+  %nt = index.mul %n_size, %t_count : index
+  %outputs = index.mul %nt, %h_count : index
+  %rounded = index.add %outputs, %rounding : index
+  %groups = index.div %rounded, %sixtyfour : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%sixtyfour, %one, %one) : index
+} launch(%k_size: index, %n_size: index, %t_count: index, %h_count: index, %kvh_count: index, %w_s1: index, %w_s2: index, %x_s1: index, %x_s2: index, %w_extent: index, %x_extent: index, %weight: buffer, %input: buffer, %output: buffer) {
+  %k = index.assume %k_size [range(%k_size, 1, 1048576)] : index
+  %n = index.assume %n_size [range(%n_size, 1, 1048576)] : index
+  %t = index.assume %t_count [range(%t_count, 1, 1048576)] : index
+  %h = index.assume %h_count [range(%h_count, 1, 1048576)] : index
+  %kvh = index.assume %kvh_count [range(%kvh_count, 1, 1024)] : index
+  %we = index.assume %w_extent [range(%w_extent, 1, 268435456)] : index
+  %xe = index.assume %x_extent [range(%x_extent, 1, 268435456)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c64 = index.constant 64 : index
+  %f0 = scalar.constant 0.0 : f32
+  %zero_offset = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %base = index.mul %group, %c64 : index
+  %o0 = index.add %base, %lane : index
+  %nt = index.mul %n, %t : index
+  %outputs = index.mul %nt, %h : index
+  %valid = index.cmp ult, %o0, %outputs : index
+  %o = scf.select %valid, %o0, %c0 : index
+  %col = index.rem %o, %n : index
+  %qt = index.div %o, %n : index
+  %tok = index.rem %qt, %t : index
+  %head = index.div %qt, %t : index
+  %ratio = index.div %h, %kvh : index
+  %hkv = index.div %head, %ratio : index
+  %w_na, %x_na, %out_na = buffer.assume.noalias %weight, %input, %output : buffer, buffer, buffer
+  %w_view = buffer.view %w_na[%zero_offset] : buffer -> view<[%we]xf16>
+  %x_view = buffer.view %x_na[%zero_offset] : buffer -> view<[%xe]xf32>
+  %out_view = buffer.view %out_na[%zero_offset] : buffer -> view<[%outputs]xf32>
+  %w_row = index.mul %col, %w_s1 : index
+  %w_head = index.mul %hkv, %w_s2 : index
+  %w_base = index.add %w_row, %w_head : index
+  %x_row = index.mul %tok, %x_s1 : index
+  %x_head = index.mul %head, %x_s2 : index
+  %x_base = index.add %x_row, %x_head : index
+  %dot = scf.for %i = [%c0 to %k step %c1](%sum = %f0 : f32) -> (f32) {
+    %wi0 = index.add %w_base, %i : index
+    %wi = index.assume %wi0 [range(%wi0, 0, 268435455)] : index
+    %xi0 = index.add %x_base, %i : index
+    %xi = index.assume %xi0 [range(%xi0, 0, 268435455)] : index
+    %w16 = view.load %w_view[%wi] : view<[%we]xf16> -> f16
+    %w = scalar.extf %w16 : f16 to f32
+    %x = view.load %x_view[%xi] : view<[%xe]xf32> -> f32
+    %next = scalar.fmaf %w, %x, %sum : f32
+    scf.yield %next : f32
+  }
+  scf.if %valid {
+    view.store %dot, %out_view[%o] : f32, view<[%outputs]xf32>
+  }
+  kernel.return
+}
+
 // engine#3549: the same with F16 columns [K, T] too (both operands f16, an f32 accumulator and output): a vision
 // projector's patch-embed conv_2d contracts im2col columns (f16) with its f16 kernel - 36 x 768 x K=768 for a
 // 96x96 image on Qwen3.5's mmproj-F16. Widened to f32 before the multiply-add, as the weight already is.

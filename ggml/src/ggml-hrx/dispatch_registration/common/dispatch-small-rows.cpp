@@ -55,6 +55,7 @@ static constexpr KernelCatalogRef kAttentionRowsBlockedKernel = GGML_HRX_KERNEL_
 static constexpr KernelCatalogRef kRopeRotateHalfKernel   = GGML_HRX_KERNEL_REF("loom_libs", "ggml_rope_rotate_half_f32");
 static constexpr KernelCatalogRef kGegluStridedKernel     = GGML_HRX_KERNEL_REF("loom_libs", "ggml_geglu_strided_f32");
 static constexpr KernelCatalogRef kMulMatSmallF16Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_small_f16_f32");
+static constexpr KernelCatalogRef kMulMatSmallF16BatchedKernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_small_f16_f32_batched");
 static constexpr KernelCatalogRef kMulMatSmallF32Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_small_f32_f32");
 static constexpr KernelCatalogRef kMulMatSmallF16F16Kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_small_f16_f16");
 static constexpr KernelCatalogRef kMulMatSmallQ8Kernel  = GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_small_q8_0_f32");
@@ -985,16 +986,33 @@ static bool match_mul_mat_small(const DispatchMatchContext & context, DispatchMa
     // element size, or for Q8_0 the block size (w_s1 then counts blocks)
     const size_t  wsz = q8 ? ggml_type_size(GGML_TYPE_Q8_0) : ggml_type_size(w->type);
     const int64_t k = w->ne[0], n = w->ne[1], t = x->ne[1];
-    if (x->ne[0] != k || w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || out->ne[0] != n ||
-        out->ne[1] != t || out->ne[2] != 1 || out->ne[3] != 1 || (!q8 && w->nb[0] != wsz) || w->nb[1] % wsz != 0 ||
-        (q8 && k % 32 != 0) || x->nb[0] != xsz || x->nb[1] % xsz != 0 || n * t > (1 << 22) ||
+    // engine#3824 follow-up: the GQA attention-score matmul at ctx>262144 (Flash Attention declines above
+    // 262144 KV cells) is f16 K cache [K, N, kv_heads] broadcast over f32 Q [K, T, heads]; ne[2] is the KV-head
+    // count, not a sequence count. Only the f16-weight/f32-input path has a batched kernel.
+    const bool batched = w->type == GGML_TYPE_F16 && x->type == GGML_TYPE_F32 &&
+                         (w->ne[2] != 1 || x->ne[2] != 1);
+    int64_t outputs = n * t;
+    if (batched) {
+        if (w->ne[3] != 1 || x->ne[3] != 1 || out->ne[3] != 1 || w->ne[2] < 1 || x->ne[2] < 1 ||
+            w->ne[2] > 1024 || x->ne[2] > 1024 || x->ne[2] % w->ne[2] != 0 || out->ne[2] != x->ne[2] ||
+            w->nb[2] % wsz != 0 || x->nb[2] % xsz != 0) {
+            return false;
+        }
+        outputs *= x->ne[2];
+    } else if (w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || out->ne[2] != 1 ||
+               out->ne[3] != 1) {
+        return false;
+    }
+    if (x->ne[0] != k || out->ne[0] != n || out->ne[1] != t || out->ne[3] != 1 || (!q8 && w->nb[0] != wsz) ||
+        w->nb[1] % wsz != 0 || (q8 && k % 32 != 0) || x->nb[0] != xsz || x->nb[1] % xsz != 0 || outputs > (1 << 22) ||
         k > 1048576) {
         return false;
     }
     Dispatch dispatch;
     // Q8_0 with enough K: a workgroup per output, lanes over the blocks (ONEBIT_HRX_Q8_PER_OUTPUT=1: the old way)
     const bool rows = q8 && k >= 32 * 64 && std::getenv("ONEBIT_HRX_Q8_PER_OUTPUT") == nullptr;
-    dispatch.kernel = make_kernel_specialization(rows ? kMulMatRowsQ8Kernel
+    dispatch.kernel = make_kernel_specialization(batched ? kMulMatSmallF16BatchedKernel
+                                                 : rows ? kMulMatRowsQ8Kernel
                                                  : q8 ? kMulMatSmallQ8Kernel
                                                  : x16 ? kMulMatSmallF16F16Kernel
                                                  : w->type == GGML_TYPE_F16 ? kMulMatSmallF16Kernel : kMulMatSmallF32Kernel);
@@ -1002,8 +1020,17 @@ static bool match_mul_mat_small(const DispatchMatchContext & context, DispatchMa
     ip.emplace("k_size", k);
     ip.emplace("n_size", n);
     ip.emplace("t_count", t);
-    ip.emplace("w_s1", static_cast<int64_t>(w->nb[1] / wsz));
-    ip.emplace("x_s1", static_cast<int64_t>(x->nb[1] / xsz));
+    if (batched) {
+        ip.emplace("h_count", x->ne[2]);
+        ip.emplace("kvh_count", w->ne[2]);
+        ip.emplace("w_s1", static_cast<int64_t>(w->nb[1] / wsz));
+        ip.emplace("w_s2", static_cast<int64_t>(w->nb[2] / wsz));
+        ip.emplace("x_s1", static_cast<int64_t>(x->nb[1] / xsz));
+        ip.emplace("x_s2", static_cast<int64_t>(x->nb[2] / xsz));
+    } else {
+        ip.emplace("w_s1", static_cast<int64_t>(w->nb[1] / wsz));
+        ip.emplace("x_s1", static_cast<int64_t>(x->nb[1] / xsz));
+    }
     ip.emplace("w_extent", static_cast<int64_t>(w->byte_count / wsz));
     ip.emplace("x_extent", static_cast<int64_t>(x->byte_count / xsz));
     for (const Value * b : { w, x, out }) {
