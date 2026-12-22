@@ -347,6 +347,52 @@ int test_mul_mat_add(ggml_backend_t backend, bool strict_cpu, int & report_only)
     return failures;
 }
 
+// Optional model-shape q8_0 dense rows (Qwen4 shapes observed in the k3 dispatch slice log).
+int test_mul_mat_model_shapes(ggml_backend_t backend, bool strict_cpu, int & report_only) {
+    const int64_t shapes[][2] = {
+        { 2048, 12288 }, { 2048, 32 }, { 2048, 512 }, { 2048, 8192 }, { 256, 8192 },
+        { 4096, 2048 }, { 512, 2048 }, { 8192, 260 },
+    };
+    int failures = 0;
+    uint32_t seed = 501;
+    for (const auto & sh : shapes) {
+        const int64_t K = sh[0], N = sh[1];
+        const ggml_type type = GGML_TYPE_Q8_0;
+        std::mt19937 rng(seed++);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> w(static_cast<size_t>(K * N));
+        for (float & v : w) v = dist(rng);
+        const std::vector<uint8_t> wq = quantize_weights(type, w, K, N);
+        std::vector<float> x(static_cast<size_t>(K * kMaxT));
+        for (float & v : x) v = dist(rng);
+        std::vector<std::vector<float>> refs(kMaxT);
+        Status ref_status = Status::Ok;
+        for (int t = 0; t < kMaxT; ++t) {
+            ref_status = run_mul_mat(backend, type, K, N, 1, wq, x.data() + static_cast<size_t>(t * K), refs[t], true);
+            if (ref_status != Status::Ok) break;
+        }
+        char shape[64];
+        std::snprintf(shape, sizeof(shape), "K=%lld,N=%lld", (long long) K, (long long) N);
+        for (int T : kTList) {
+            if (ref_status != Status::Ok) { print_unsupported("MUL_MAT_Q8S", ggml_type_name(type), shape, T); ++failures; continue; }
+            std::vector<float> got;
+            const Status st = run_mul_mat(backend, type, K, N, T, wq, x.data(), got, true);
+            if (st != Status::Ok) {
+                std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT_Q8S",
+                            ggml_type_name(type), shape, T, "-", "-", "-", "-");
+                ++failures; continue;
+            }
+            Diff all;
+            for (int t = 0; t < T; ++t) {
+                std::vector<float> slice(got.begin() + static_cast<long>(t * N), got.begin() + static_cast<long>((t + 1) * N));
+                merge_diff(all, compare(slice, refs[t]));
+            }
+            record_row("MUL_MAT_Q8S", ggml_type_name(type), shape, T, all, strict_cpu, failures, report_only, T <= 8);
+        }
+    }
+    return failures;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // MUL_MAT_ID: 8 experts, top-2; weights [K, N, NE], b [K, 1, T] broadcast, ids [2, T] -> out [N, 2, T].
 // Each token column t is compared against its T=1 call with the same token's activation and top-2 ids.
@@ -635,6 +681,9 @@ int main(int argc, char ** argv) {
     int report_only = 0;
     failures += test_mul_mat(backend, strict_cpu, report_only);
     failures += test_mul_mat_add(backend, strict_cpu, report_only);
+    if (std::getenv("HRX_TEST_MODEL_SHAPES") != nullptr) {
+        failures += test_mul_mat_model_shapes(backend, strict_cpu, report_only);
+    }
     failures += test_mul_mat_id(backend, strict_cpu, report_only);
     failures += test_flash_attn(backend, strict_cpu, report_only);
 
