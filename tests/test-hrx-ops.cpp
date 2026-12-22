@@ -221,28 +221,31 @@ static std::vector<float> router_top8_weights_reference(const std::vector<float>
     // The HRX fused router selects on the F32 softmax probabilities, matching the generic
     // softmax + argsort chain and ggml's CPU reference (a 1-ulp logit difference can round to the
     // same probability; ties then break toward the lower expert id).
+    REQUIRE(token_count > 0);
+    const int64_t expert_count = static_cast<int64_t>(logits.size()) / token_count;
+    REQUIRE(expert_count >= kQwenRouterRouteCount);
     std::vector<float> output(kQwenRouterRouteCount * token_count);
     for (int64_t token = 0; token < token_count; ++token) {
-        std::vector<float> probs(kQwenRouterExpertCount);
+        std::vector<float> probs(expert_count);
         float max_logit = -std::numeric_limits<float>::infinity();
-        for (int64_t expert = 0; expert < kQwenRouterExpertCount; ++expert) {
-            max_logit = std::max(max_logit, logits[token * kQwenRouterExpertCount + expert]);
+        for (int64_t expert = 0; expert < expert_count; ++expert) {
+            max_logit = std::max(max_logit, logits[token * expert_count + expert]);
         }
         float total = 0.0f;
-        for (int64_t expert = 0; expert < kQwenRouterExpertCount; ++expert) {
-            probs[expert] = std::exp(logits[token * kQwenRouterExpertCount + expert] - max_logit);
+        for (int64_t expert = 0; expert < expert_count; ++expert) {
+            probs[expert] = std::exp(logits[token * expert_count + expert] - max_logit);
             total += probs[expert];
         }
         for (float & prob : probs) {
             prob /= total;
         }
 
-        bool    used[kQwenRouterExpertCount]    = {};
-        int64_t selected[kQwenRouterRouteCount] = {};
+        std::vector<bool> used(static_cast<size_t>(expert_count), false);
+        std::vector<int64_t> selected(kQwenRouterRouteCount);
         for (int64_t route = 0; route < kQwenRouterRouteCount; ++route) {
             int64_t best_expert = -1;
             float   best_value  = -1.0f;
-            for (int64_t expert = 0; expert < kQwenRouterExpertCount; ++expert) {
+            for (int64_t expert = 0; expert < expert_count; ++expert) {
                 const float value = probs[expert];
                 if (!used[expert] &&
                     (best_expert < 0 || value > best_value || (value == best_value && expert < best_expert))) {
@@ -339,7 +342,7 @@ static ggml_tensor * build_qwen_router_top8_graph(ggml_context * ctx,
                                                   ggml_tensor ** route_ids = nullptr) {
     ggml_tensor * probs = ggml_soft_max(ctx, logits);
     REQUIRE(probs != nullptr);
-    ggml_tensor * probs_reshaped = ggml_reshape_3d(ctx, probs, 1, kQwenRouterExpertCount, logits->ne[1]);
+    ggml_tensor * probs_reshaped = ggml_reshape_3d(ctx, probs, 1, logits->ne[0], logits->ne[1]);
     REQUIRE(probs_reshaped != nullptr);
     ggml_tensor * argsort = ggml_argsort(ctx, probs, GGML_SORT_ORDER_DESC);
     REQUIRE(argsort != nullptr);
