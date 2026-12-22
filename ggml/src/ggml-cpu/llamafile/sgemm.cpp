@@ -55,6 +55,7 @@
 #include "simd-mappings.h"
 
 #include <array>
+#include <cstdlib>
 #include <type_traits>
 
 #ifdef _MSC_VER
@@ -4354,7 +4355,17 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
 
     // only enable sgemm for prompt processing
 #if !defined(__MMA__)
-    if (n < 2)
+    // Batches below 64 tokens (decode and speculative verification) must stay on the vec_dot
+    // path: tinyBLAS accumulates in a different order, so a token in a multi-token batch
+    // otherwise gets different values than the same token decoded alone. A single mismatch in
+    // a router matmul is enough to amplify through a deep MoE model's quantised activations.
+    // GGML_CPU_LLAMAFILE_FORCE=1 is the test/bench escape hatch, like GGML_CPU_TILED_MM_FORCE.
+    static constexpr int64_t LLAMAFILE_SGEMM_MIN_N = 64;
+    static const bool forced = []() {
+        const char * env = getenv("GGML_CPU_LLAMAFILE_FORCE");
+        return env != NULL && atoi(env) == 1;
+    }();
+    if (n < LLAMAFILE_SGEMM_MIN_N && !forced)
         return false;
 #endif
 

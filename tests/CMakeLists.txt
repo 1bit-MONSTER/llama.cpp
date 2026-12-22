@@ -803,6 +803,11 @@ add_executable(test-cpu-f32-bf16-binop test-cpu-f32-bf16-binop.cpp)
 target_link_libraries(test-cpu-f32-bf16-binop PRIVATE ggml)
 add_test(NAME test-cpu-f32-bf16-binop COMMAND test-cpu-f32-bf16-binop)
 
+# CPU batch invariance: decode and small speculative-verify batches must give bit-identical values
+add_executable(test-cpu-batch-invariance test-cpu-batch-invariance.cpp)
+target_link_libraries(test-cpu-batch-invariance PRIVATE ggml)
+add_test(NAME test-cpu-batch-invariance COMMAND test-cpu-batch-invariance)
+
 
 add_executable(test-ple-sidecar test-ple-sidecar.cpp)
 target_include_directories(test-ple-sidecar PRIVATE ../src ../vendor)

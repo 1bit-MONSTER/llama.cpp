@@ -9517,77 +9517,6 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     }
 }
 
-// Reduction function: combines partial results across KV chunks
-// Partials layout in wdata: [n_q_heads][n_chunks][2 + DV]
-static void ggml_flash_attn_ext_reduce_partials(
-        const ggml_compute_params * params,
-        ggml_tensor * dst,
-        const int64_t n_chunks,
-        const int64_t chunk_size) {
-
-    const ggml_tensor * q = dst->src[0];
-    const ggml_tensor * k = dst->src[1];
-    const ggml_tensor * v = dst->src[2];
-
-    const int64_t DK        = k->ne[0];
-    const int64_t DV        = v->ne[0];
-    const int64_t nek1      = k->ne[1];
-    const int64_t n_q_heads = q->ne[2];
-
-    const int ith = params->ith;
-    const int nth = params->nth;
-
-    const int64_t wdata_per_thread = DK + 2*DV + CACHE_LINE_SIZE_F32;
-    float *       thread_wdata     = (float *) params->wdata + ith * wdata_per_thread;
-
-    const int64_t partials_offset  = nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
-    const int64_t partial_size     = 2 + DV;
-    const float * partials_base    = (const float *) params->wdata + partials_offset;
-
-    // Output layout
-    const int64_t ne1 = dst->ne[1];
-    const int64_t ne2 = dst->ne[2];
-    const size_t  nb1 = dst->nb[1];
-
-    // Each thread reduces a subset of query heads
-    for (int64_t q_head = ith; q_head < n_q_heads; q_head += nth) {
-        float   M_final   = -INFINITY;
-        float   S_final   = 0.0f;
-        float * VKQ_final = thread_wdata;
-        memset(VKQ_final, 0, DV * sizeof(float));
-
-        // Combine partials from all chunks
-        for (int64_t chunk_idx = 0; chunk_idx < n_chunks; ++chunk_idx) {
-            const int64_t ic_start = chunk_idx * chunk_size;
-            if (ic_start >= nek1) continue;
-
-            const float * partial   = partials_base + (q_head * n_chunks + chunk_idx) * partial_size;
-            const float   M_chunk   = partial[0];
-            const float   S_chunk   = partial[1];
-            const float * VKQ_chunk = partial + 2;
-
-            if (S_chunk == 0.0f) continue;
-
-            const float M_new     = fmaxf(M_final, M_chunk);
-            const float scale_old = expf(M_final - M_new);
-            const float scale_new = expf(M_chunk - M_new);
-
-            for (int64_t d = 0; d < DV; ++d) {
-                VKQ_final[d] = VKQ_final[d] * scale_old + VKQ_chunk[d] * scale_new;
-            }
-            S_final = S_final * scale_old + S_chunk * scale_new;
-            M_final = M_new;
-        }
-
-        // Normalize and write to output
-        if (S_final != 0.0f) {
-            const float S_inv = 1.0f / S_final;
-            ggml_vec_scale_f32(DV, VKQ_final, S_inv);
-        }
-        // iq1=0, iq3=0 for decode
-        memcpy((char *) dst->data + (0*ne2*ne1 + q_head + 0*ne1)*nb1, VKQ_final, nb1);
-    }
-}
 
 static void ggml_compute_forward_flash_attn_ext_f16(
         const ggml_compute_params * params,
@@ -9639,95 +9568,62 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     const bool use_ref = params->use_ref;
 
-    // with kv_rows the loops run over the mask columns, the split KV path does not support it
+    // with kv_rows the loops run over the mask columns
     const ggml_tensor * kv_rows = dst->src[5];
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
-    if (use_split_kv_path) {
-        const int64_t chunk_size = (nek1 + nth - 1) / nth;
+    // total rows in q
+    const int64_t nr = neq1*neq2*neq3;
 
-        // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
-        const int64_t partial_size  = 2 + DV;
-        float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
+    // disable for NUMA
+    const bool disable_chunking = ggml_is_numa();
 
-        const int64_t ic_start = ith * chunk_size;
-        const int64_t ic_end   = std::min(ic_start + chunk_size, nek1);
+    // 4x chunks per thread
+    int nth_scaled = nth * 4;
+    int64_t chunk_size = (nr + nth_scaled - 1) / nth_scaled;
+    int64_t nchunk     = (nr + chunk_size - 1) / chunk_size;
 
-        const int64_t partial_stride = nth * partial_size;
-        float *       chunk_partials = partials_base + ith * partial_size;
+    if (nth == 1 || nchunk < nth || disable_chunking) {
+        nchunk = nth;
+    }
 
-        if (ic_start < nek1) {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(
-                    params, dst, q_head, q_head + 1, ic_start, ic_end,
-                    chunk_partials, partial_stride);
-            }
-        } else {
-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
-                float * q_partials = chunk_partials + q_head * partial_stride;
-                q_partials[0] = -INFINITY;  // M
-                q_partials[1] = 0.0f;       // S
-            }
-        }
+    if (ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
 
-        ggml_barrier(params->threadpool);
-        ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size);
-    } else {
+    ggml_barrier(params->threadpool);
 
-        // total rows in q
-        const int64_t nr = neq1*neq2*neq3;
+    const int64_t dr = (nr + nchunk - 1) / nchunk;
 
-        // disable for NUMA
-        const bool disable_chunking = ggml_is_numa();
-
-        // 4x chunks per thread
-        int nth_scaled = nth * 4;
-        int64_t chunk_size = (nr + nth_scaled - 1) / nth_scaled;
-        int64_t nchunk     = (nr + chunk_size - 1) / chunk_size;
-
-        if (nth == 1 || nchunk < nth || disable_chunking) {
-            nchunk = nth;
-        }
-
-        if (ith == 0) {
-            ggml_threadpool_chunk_set(params->threadpool, nth);
-        }
-
-        ggml_barrier(params->threadpool);
-
-        const int64_t dr = (nr + nchunk - 1) / nchunk;
-
-        static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref &&
-                               (q->type == GGML_TYPE_F32 &&
-                                kv_is_f32_or_f16 &&
-                                k->type == v->type &&
-                                neq1 >= Q_TILE_SZ);
+    static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
+    bool use_tiled = !use_ref &&
+                           (q->type == GGML_TYPE_F32 &&
+                            kv_is_f32_or_f16 &&
+                            k->type == v->type &&
+                            neq1 >= Q_TILE_SZ);
 #if defined(GGML_SIMD) && !defined(__x86_64__) && !defined(_M_X64)
 #if defined(__ARM_FEATURE_SVE)
-        const int64_t f32_epr = svcntw();
+    const int64_t f32_epr = svcntw();
 #else
-        const int64_t f32_epr = GGML_F32_EPR;
+    const int64_t f32_epr = GGML_F32_EPR;
 #endif
-        use_tiled &= (DV % f32_epr == 0);
+    use_tiled &= (DV % f32_epr == 0);
 #endif
-        int current_chunk = ith;
+    int current_chunk = ith;
 
-        while (current_chunk < nchunk) {
-            const int64_t ir0 = dr * current_chunk;
-            const int64_t ir1 = MIN(ir0 + dr, nr);
+    while (current_chunk < nchunk) {
+        const int64_t ir0 = dr * current_chunk;
+        const int64_t ir1 = MIN(ir0 + dr, nr);
 
-            if (use_tiled) {
-                ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
-            } else {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
-            }
-
-            current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+        if (use_tiled) {
+            ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
+        } else {
+            ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
         }
+
+        current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
     }
 }
 

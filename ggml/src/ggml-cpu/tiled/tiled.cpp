@@ -1216,6 +1216,13 @@ bool ggml_compute_forward_mul_mat_tiled(
     if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
         return false;
     }
+    // Batch-invariant dense matmul: the tiled kernel repacks activations with a bias correction
+    // and rounds differently from vec_dot. Keep batches below 64 tokens (decode and speculative
+    // verification) on vec_dot so a token gets the same values alone or inside a verify batch.
+    // The forced switch used by test-backend-ops still exercises the tiled path at any size.
+    if (!ggml_tiled_matmul_forced() && dst->src[1]->ne[1] < 64) {
+        return false;
+    }
     if (!ggml_tiled_min_batch(dst->src[1]->ne[1])) {
         return false;
     }
@@ -1235,6 +1242,12 @@ bool ggml_compute_forward_mul_mat_id_tiled(
         return false;
     }
     if (!ggml_tiled_supported(dst->src[0], dst->src[1])) {
+        return false;
+    }
+    // Batch-invariant MoE: keep small verification batches on vec_dot even when a hot expert
+    // receives >= 8 rows; its tiled activation repack rounds differently from single-token decode.
+    const int64_t n_tokens = dst->src[2]->ne[1];
+    if (!ggml_tiled_matmul_forced() && n_tokens < 64) {
         return false;
     }
     // profitability is per expert: the rows routed to this expert
