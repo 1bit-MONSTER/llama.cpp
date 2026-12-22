@@ -708,9 +708,12 @@ static bool match_copy_strided_dest_device_f32_dispatch(const DispatchMatchConte
     const Value * source = graph_value(context.graph, node->inputs[0]);
     const Value * target = graph_value(context.graph, node->inputs[1]);
     const Value * output = graph_value(context.graph, node->output);
+    // engine#3849: the source may be strided too (glm5-next's KDA conv-state write-backs at 4 sequences: a window
+    // tail, or the last columns of conv_x): the kernel reads it as i0 + i1 * src_nb1 + i2 * src_nb2, so it needs a
+    // unit innermost stride and whole-element outer strides, and binds the span those strides reach.
     if (source == nullptr || target == nullptr || output == nullptr || source->type != GGML_TYPE_F32 ||
-        target->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 ||
-        !packed_f32_layout(*source) || source->ne[3] != 1 || output->ne[3] != 1 || !same_shape(*source, *target) ||
+        target->type != GGML_TYPE_F32 || output->type != GGML_TYPE_F32 || source->nb[0] != sizeof(float) ||
+        !f32_element_strides(*source) || source->ne[3] != 1 || output->ne[3] != 1 ||
         !same_shape(*target, *output) || !context.graph.values().same_storage(target->id, output->id) ||
         source->storage == output->storage || target->nb[0] != sizeof(float) || output->nb[0] != sizeof(float) ||
         target->ne[0] <= 0 || target->ne[1] <= 0 || target->ne[2] <= 0) {
@@ -720,10 +723,27 @@ static bool match_copy_strided_dest_device_f32_dispatch(const DispatchMatchConte
     if (target->contiguous && packed_f32_layout(*target)) {
         return false;
     }
+    if (output->nb[1] != target->nb[1] || output->nb[2] != target->nb[2]) {
+        return false;
+    }
+    // The destination in the source's index space. Same shape: as it is. Otherwise only one reshape (engine#3849,
+    // glm5-next's KDA conv-state store at n_rs_seq 0): a [ne0 * ne1, ne2] destination whose rows hold the source's
+    // [ne0, ne1] planes packed, which is the source's shape with row stride ne0 and plane stride the destination row.
+    int64_t dne[3] = { target->ne[0], target->ne[1], target->ne[2] };
+    size_t  dnb[3] = { target->nb[0], target->nb[1], target->nb[2] };
+    if (!same_shape(*source, *target)) {
+        if (target->ne[2] != 1 || target->ne[0] != source->ne[0] * source->ne[1] || target->ne[1] != source->ne[2]) {
+            return false;
+        }
+        dne[0] = source->ne[0];
+        dne[1] = source->ne[1];
+        dne[2] = source->ne[2];
+        dnb[1] = static_cast<size_t>(source->ne[0]) * sizeof(float);
+        dnb[2] = target->nb[1];
+    }
     // Rows and planes may be spaced apart but must not overlap: each destination element is written once.
-    if (target->nb[1] % sizeof(float) != 0 || target->nb[1] < static_cast<size_t>(target->ne[0]) * sizeof(float) ||
-        target->nb[2] % sizeof(float) != 0 || target->nb[2] < static_cast<size_t>(target->ne[1]) * target->nb[1] ||
-        output->nb[1] != target->nb[1] || output->nb[2] != target->nb[2]) {
+    if (dnb[1] % sizeof(float) != 0 || dnb[1] < static_cast<size_t>(dne[0]) * sizeof(float) ||
+        dnb[2] % sizeof(float) != 0 || dnb[2] < static_cast<size_t>(dne[1]) * dnb[1]) {
         return false;
     }
     // Only a destination that already lives in this device's memory: such a node cannot move to another backend
@@ -736,9 +756,9 @@ static bool match_copy_strided_dest_device_f32_dispatch(const DispatchMatchConte
     if (pinned == nullptr || pinned->buffer == nullptr || ggml_backend_buffer_is_host(pinned->buffer)) {
         return false;
     }
-    const int64_t row_width = target->ne[0];
-    const int64_t n1        = target->ne[1];
-    const int64_t n2        = target->ne[2];
+    const int64_t row_width = dne[0];
+    const int64_t n1        = dne[1];
+    const int64_t n2        = dne[2];
     uint64_t element_count = 1;
     // Clamp to max_elems - 1: every extent/stride/offset is an index or count admitted into the kernel's
     // range(..., 134217727) assumes.
@@ -759,17 +779,15 @@ static bool match_copy_strided_dest_device_f32_dispatch(const DispatchMatchConte
     };
     uint64_t s_nb1 = 0, s_nb2 = 0, d_nb1 = 0, d_nb2 = 0;
     if (!stride_elements(source->nb[1], s_nb1) || !stride_elements(source->nb[2], s_nb2) ||
-        !stride_elements(target->nb[1], d_nb1) || !stride_elements(target->nb[2], d_nb2)) {
+        !stride_elements(dnb[1], d_nb1) || !stride_elements(dnb[2], d_nb2)) {
         return false;
     }
-    // With ne2 > 1 the source's dim-2 stride is part of the packed layout; check it explicitly (with
-    // ne2 == 1 the kernel's i2 is always 0, and the raw byte stride above is still validated).
-    if (source->ne[2] > 1 && source->nb[2] != source->nb[1] * static_cast<size_t>(source->ne[1])) {
+    size_t source_span = 0;
+    if (!copy_source_span_bytes(*source, source_span)) {
         return false;
     }
     const uint64_t max_bytes = max_elems * sizeof(float);
-    if (source->byte_count == 0 || source->byte_count > max_bytes || output->byte_count == 0 ||
-        output->byte_count > max_bytes) {
+    if (source_span == 0 || source_span > max_bytes || output->byte_count == 0 || output->byte_count > max_bytes) {
         return false;
     }
     const uint64_t max_src = (static_cast<uint64_t>(row_width) - 1) + (static_cast<uint64_t>(n1) - 1) * s_nb1 +
@@ -792,7 +810,7 @@ static bool match_copy_strided_dest_device_f32_dispatch(const DispatchMatchConte
         { "dst_nb1", static_cast<int64_t>(d_nb1) },
         { "dst_nb2", static_cast<int64_t>(d_nb2) },
     };
-    dispatch.bindings.push_back({ source->storage_root, source->storage_offset, source->byte_count });
+    dispatch.bindings.push_back({ source->storage_root, source->storage_offset, source_span });
     dispatch.bindings.push_back({ output->storage_root, output->storage_offset, output->byte_count });
     match.covered_nodes.push_back(context.root_index);
     match.dispatches.push_back(std::move(dispatch));

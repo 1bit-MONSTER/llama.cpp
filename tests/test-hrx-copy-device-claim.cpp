@@ -31,6 +31,7 @@
 #include "ggml.h"
 
 #include <cstdio>
+#include <vector>
 
 static int failures = 0;
 
@@ -110,6 +111,48 @@ static bool claimed_pinned_copy(ggml_type destination_type, bool strided_destina
     return got;
 }
 
+// engine#3849 (GLM-5.3-Flash, glm5-next KDA layers): the conv-state write-backs into the recurrent cache at 4 sequences
+// (`1bit serve` runs delta-net archs with -np 4 on HRX). Both have a STRIDED source and a strided destination pinned in
+// device memory, in GLM-5.3's geometry (8192 channels, n_conv 3, 3 conv blocks):
+//   replay (delta-net-base.cpp build_conv_state_replay, n_rs_seq 3): a [C, 3, 4] tail view of the contiguous
+//     [C, 3 + T, 4] window, into a [C, 3, 4] view of the cache rows [C, 3 * 7, cells];
+//   store (llama-graph.cpp build_conv_state_store, n_rs_seq 0): the last 3 columns [3, C, 4] of conv_x [3 + T, C, 4],
+//     into 4 rows of 3 * C floats of the cache [3 * 3 * C, cells].
+// Storage is sized to the views; nothing is launched.
+static bool claimed_kda_conv_store(bool replay) {
+    static const int64_t C = 8192, NCONV = 3, NBLK = 3, NSEQ = 4, T = 1, CELLS = 4;
+    ggml_init_params ip = {};
+    ip.mem_size         = 4u * 1024u * 1024u;
+    ip.no_alloc         = true;
+    ggml_context * ctx  = ggml_init(ip);
+    const int64_t  n_hist = replay ? NCONV + 3 + 1 : NCONV;
+    ggml_tensor *  cache  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C * n_hist * NBLK, CELLS);
+    ggml_tensor *  window = replay ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, NCONV + T, NSEQ)
+                                   : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, NCONV + T, C, NSEQ);
+    static std::vector<unsigned char> storage;
+    storage.assign(ggml_nbytes(cache) + 64, 0);
+    ggml_backend_buffer_i iface = {};
+    iface.get_base              = fake_buffer_get_base;
+    ggml_backend_buffer_t buffer = ggml_backend_buffer_init(fake_device_buft(), iface, storage.data(), storage.size());
+    ggml_backend_tensor_alloc(buffer, cache, storage.data());
+
+    ggml_tensor * source = nullptr;
+    ggml_tensor * target = nullptr;
+    if (replay) {
+        source = ggml_view_3d(ctx, window, C, NCONV, NSEQ, window->nb[1], window->nb[2], T * window->nb[1]);
+        ggml_tensor * rows = ggml_reshape_3d(ctx, cache, C, NBLK * n_hist, CELLS);
+        target = ggml_view_3d(ctx, rows, C, NCONV, NSEQ, rows->nb[1], rows->nb[2], 2 * n_hist * rows->nb[1]);
+    } else {
+        source = ggml_view_3d(ctx, window, NCONV, C, NSEQ, window->nb[1], window->nb[2], ggml_row_size(GGML_TYPE_F32, T));
+        target = ggml_view_2d(ctx, cache, NCONV * C, NSEQ, cache->nb[1], ggml_row_size(GGML_TYPE_F32, 2 * NCONV * C));
+    }
+    ggml_tensor * cpy = ggml_cpy(ctx, source, target);
+    const bool    got = ggml::hrx::can_execute_standalone_op_as_graph(cpy, "gfx1151");
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return got;
+}
+
 int main() {
     // 1. the packed F32 destination: common.copy_f32
     check(claimed_copy(GGML_TYPE_F32, GGML_TYPE_F32, false), true, "f32 -> packed f32 (common.copy_f32)");
@@ -136,10 +179,16 @@ int main() {
     check(claimed_pinned_copy(GGML_TYPE_F16, true), true,
           "f32 -> strided f16, pinned non-host buffer (common.copy_f32_f16_general)");
 
+    // 9./10. engine#3849: GLM-5.3's KDA conv-state write-backs at 4 sequences (strided source, pinned strided
+    //    destination) are claimed by common.copy_strided_dest_device_f32. Declined before, the scheduler aborted the
+    //    load ("pre-allocated tensor (cache_r_l0 ...) in a buffer (HRX0) that cannot run the operation (CPY)").
+    check(claimed_kda_conv_store(true), true, "kda conv-state replay store, 4 seqs (common.copy_strided_dest_device_f32)");
+    check(claimed_kda_conv_store(false), true, "kda conv-state store, 4 seqs (common.copy_strided_dest_device_f32)");
+
     if (failures != 0) {
         std::printf("%d failure(s)\n", failures);
         return 1;
     }
-    std::printf("all %d host copy-claim arms passed\n", 8);
+    std::printf("all %d host copy-claim arms passed\n", 10);
     return 0;
 }
