@@ -808,6 +808,17 @@ add_executable(test-cpu-batch-invariance test-cpu-batch-invariance.cpp)
 target_link_libraries(test-cpu-batch-invariance PRIVATE ggml)
 add_test(NAME test-cpu-batch-invariance COMMAND test-cpu-batch-invariance)
 
+# HRX batch invariance: the same token decoded alone (T=1, column by column) vs in a batch of T = 2,3,5,6,8,9,16,17,
+# for MUL_MAT (F16/Q4_K/Q5_K/Q6_K/Q8_0, K=2048/5120), MUL_MAT_ID (8 experts, top-2), FLASH_ATTN_EXT (F16 KV,
+# n_kv=64/512). Backend selected by name (default HRX0; pass CPU as the argument to verify a CPU build). Prints a
+# graded max-abs / max-relative table per (op, type, shape, T). CPU requires every row EXACT; non-CPU backends are
+# report-only for FAIL rows, while NON-FINITE and compute/unsupported errors are hard failures everywhere. Skips
+# (77) when the named backend device is absent, so the row is harmless on a CPU-only CI build.
+add_executable(test-hrx-batch-invariance test-hrx-batch-invariance.cpp)
+target_link_libraries(test-hrx-batch-invariance PRIVATE ggml)
+add_test(NAME test-hrx-batch-invariance COMMAND test-hrx-batch-invariance)
+set_tests_properties(test-hrx-batch-invariance PROPERTIES SKIP_RETURN_CODE 77)
+
 
 add_executable(test-ple-sidecar test-ple-sidecar.cpp)
 target_include_directories(test-ple-sidecar PRIVATE ../src ../vendor)
