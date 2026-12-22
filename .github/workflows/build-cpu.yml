@@ -115,6 +115,60 @@ jobs:
           ./bin/llama-convert-llama2c-to-ggml --copy-vocab-from-model ./tok512.bin --llama2c-model stories260K.bin --llama2c-output-model stories260K.gguf
           ./bin/llama-completion -m stories260K.gguf -p "One day, Lily met a Shoggoth" -n 500 -c 256
 
+  ubuntu-dl:
+    name: ubuntu-dl (${{ matrix.build }})
+    strategy:
+      matrix:
+        include:
+          - build: 'variants-off'
+            cpu_variants: 'OFF'
+          - build: 'variants-on'
+            cpu_variants: 'ON'
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.21
+        with:
+          key: cpu-dl-${{ matrix.build }}
+          evict-old-files: 1d
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+
+      - name: Build Dependencies
+        id: build_depends
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libssl-dev git-lfs
+
+      # Engine HRX builds use GGML_BACKEND_DL=ON (ggml-cpu is a MODULE_LIBRARY, or
+      # per-variant modules with GGML_CPU_ALL_VARIANTS=ON): the Linux streamer must be
+      # compiled in both layouts and must be the real implementation, not the stubs.
+      - name: Build (GGML_BACKEND_DL)
+        id: cmake_build
+        run: |
+          cmake -B build \
+            -DLLAMA_FATAL_WARNINGS=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=${{ matrix.cpu_variants }} \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_BUILD_MTMD=OFF \
+            -DLLAMA_BUILD_UI=OFF
+          cmake --build build --config Release -j $(nproc) --target llama
+          obj=$(find build -name 'llama-moe-stream.cpp.o' | head -1)
+          test -n "$obj"
+          nm -u "$obj" | grep -q 'ggml_backend_reg_get_proc_address'
+          echo "streamer object: $obj ($(stat -c %s "$obj") bytes)"
+
   windows:
     runs-on: windows-2025
 

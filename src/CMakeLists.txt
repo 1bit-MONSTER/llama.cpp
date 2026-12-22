@@ -91,11 +91,16 @@ target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 target_link_libraries(llama PRIVATE vendor::hash vendor::nlohmann)
 
 # 1bit: routed experts streamed from the model file (llama-moe-stream.h), Linux only (O_DIRECT,
-# mlock); the streamed experts run on the CPU backend's vec_dot kernels
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET ggml-cpu)
+# mlock); the streamed experts run on the CPU backend's vec_dot kernels. In DL builds
+# ggml-cpu is a MODULE_LIBRARY (or, with GGML_CPU_ALL_VARIANTS, only per-variant modules exist)
+# so it cannot be linked here: llama-moe-stream.cpp resolves the two CPU entry points through
+# the loaded CPU backend's registry under GGML_BACKEND_DL.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND (TARGET ggml-cpu OR GGML_BACKEND_DL))
     target_sources(llama PRIVATE moe-expert-cache.cpp moe-gguf-index.cpp)
     target_compile_definitions(llama PRIVATE LLAMA_MOE_STREAM)
-    target_link_libraries(llama PRIVATE ggml-cpu)
+    if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+        target_link_libraries(llama PRIVATE ggml-cpu)
+    endif()
 endif()
 
 if (BUILD_SHARED_LIBS)

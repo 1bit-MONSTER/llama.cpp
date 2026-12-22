@@ -625,10 +625,15 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test-moe-expert-cache test-moe-expert-cache.cpp ../src/moe-gguf-index.cpp ../src/moe-expert-cache.cpp)
     target_include_directories(test-moe-expert-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME test-moe-expert-cache COMMAND test-moe-expert-cache)
-    llama_build(test-moe-stream-layer.cpp)
-    target_include_directories(test-moe-stream-layer PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    target_link_libraries(test-moe-stream-layer PRIVATE ggml-cpu)
-    llama_test(test-moe-stream-layer)
+    # With GGML_BACKEND_DL, ggml-cpu is a MODULE_LIBRARY and cannot be linked into the test
+    # (nor exists as `ggml-cpu` with GGML_CPU_ALL_VARIANTS); the host layer test runs in the
+    # linked-backend build, where its CPU vec_dot reference lives in ggml-cpu.
+    if (NOT GGML_BACKEND_DL)
+        llama_build(test-moe-stream-layer.cpp)
+        target_include_directories(test-moe-stream-layer PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        target_link_libraries(test-moe-stream-layer PRIVATE ggml-cpu)
+        llama_test(test-moe-stream-layer)
+    endif()
 endif()
 
 # engine#3847: GGML_CPU_BF16_ACT_F32 -- BF16 MUL_MAT / MUL_MAT_ID on F32 activations (CPU)
