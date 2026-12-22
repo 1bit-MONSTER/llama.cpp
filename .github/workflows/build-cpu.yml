@@ -154,6 +154,7 @@ jobs:
           cmake -B build \
             -DLLAMA_FATAL_WARNINGS=ON \
             -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
             -DGGML_CPU_ALL_VARIANTS=${{ matrix.cpu_variants }} \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_TOOLS=OFF \
