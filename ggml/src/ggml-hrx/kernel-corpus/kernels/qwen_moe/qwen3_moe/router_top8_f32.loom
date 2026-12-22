@@ -40,8 +40,9 @@ template.def<@qwen3_moe.router.top8.row> device requires [#target.subgroup.size<
   %c1 = index.constant 1 : index
   %wave_size = target.subgroup.size : index
   %negative_large = scalar.constant -3.4028234663852886e+38 : f32
-  %largest_i32 = scalar.constant 2147483647 : i32
   %c0_offset = index.constant 0 : offset
+  %c0_f32 = scalar.constant 0.0 : f32
+  %min_selected_sum = scalar.constant 1.0e-7 : f32
   %experts_per_lane0 = index.div %expert_count, %wave_size : index
   %experts_per_lane = index.assume %experts_per_lane0 [range(%experts_per_lane0, 1, 16)] : index
   %lane_expert_base = index.mul %lane, %experts_per_lane : index
@@ -52,15 +53,27 @@ template.def<@qwen3_moe.router.top8.row> device requires [#target.subgroup.size<
   %route_ids_view = buffer.view %route_ids_noalias[%c0_offset] : buffer -> view<[%route_id_storage_count]xi32>
   %route_weights_view = buffer.view %route_weights_noalias[%c0_offset] : buffer -> view<[%route_weight_storage_count]xf32>
   %initial_logits = vector.load %logits_view[%safe_token, %lane_expert_base] : view<[%launch_token_count]x[%expert_count]xf32> -> vector<[%experts_per_lane]xf32>
-  // Seed the per-lane argmax with this lane's first expert id instead of the
-  // 0x7FFFFFFF sentinel. If every candidate is unordered (NaN) or below
-  // -FLT_MAX, `ogt`/`oeq` never fire and the old seed was published verbatim
-  // into route_ids, where the consumer turned it into a wild weight address
-  // (engine#123). lane_expert_base is always < expert_count for a real lane.
+  // Select on F32 softmax probabilities, not raw logits: ggml's CPU reference and the generic
+  // softmax+argsort path select from the rounded probabilities, so two logits one F32 ulp
+  // apart that round to equal probabilities tie by expert id consistently on every batch width.
+  %lane_raw_max = vector.reduce<maxnumf> %initial_logits, %negative_large : vector<[%experts_per_lane]xf32>, f32
+  %row_max = kernel.subgroup.reduce<maxnumf> %lane_raw_max : f32
+  %row_total = scf.for %column = [%c0 to %expert_count step %c1](%running = %c0_f32 : f32) -> (f32) {
+    %value = view.load %logits_view[%safe_token, %column] : view<[%launch_token_count]x[%expert_count]xf32> -> f32
+    %shifted = scalar.subf %value, %row_max : f32
+    %exponent = scalar.expf<afn> %shifted : f32
+    %next = scalar.addf %running, %exponent : f32
+    scf.yield %next : f32
+  }
+  %row_max_vector = vector.splat %row_max : vector<[%experts_per_lane]xf32>
+  %row_total_vector = vector.splat %row_total : vector<[%experts_per_lane]xf32>
+  %shifted_logits = vector.subf %initial_logits, %row_max_vector : vector<[%experts_per_lane]xf32>
+  %exp_logits = vector.expf<afn> %shifted_logits : vector<[%experts_per_lane]xf32>
+  %initial_probs = vector.divf %exp_logits, %row_total_vector : vector<[%experts_per_lane]xf32>
   %lane_expert_base_i32 = index.cast %lane_expert_base : index to i32
-  %remaining_final, %selected_logit = scf.for %route = [%c0 to %route_count step %c1](%remaining_logits = %initial_logits : vector<[%experts_per_lane]xf32>, %lane_selected_logit = %negative_large : f32) -> (vector<[%experts_per_lane]xf32>, f32) {
+  %remaining_final, %selected_prob = scf.for %route = [%c0 to %route_count step %c1](%remaining_probs = %initial_probs : vector<[%experts_per_lane]xf32>, %lane_selected_prob = %c0_f32 : f32) -> (vector<[%experts_per_lane]xf32>, f32) {
     %local_value, %local_id = scf.for %slot = [%c0 to %experts_per_lane step %c1](%best_value = %negative_large : f32, %best_id = %lane_expert_base_i32 : i32) -> (f32, i32) unroll {
-      %candidate_value = vector.extract %remaining_logits[%slot] : vector<[%experts_per_lane]xf32> -> f32
+      %candidate_value = vector.extract %remaining_probs[%slot] : vector<[%experts_per_lane]xf32> -> f32
       %candidate_expert = index.add %lane_expert_base, %slot : index
       %candidate_id = index.cast %candidate_expert : index to i32
       %is_greater = scalar.cmpf ogt, %candidate_value, %best_value : f32
@@ -86,11 +99,11 @@ template.def<@qwen3_moe.router.top8.row> device requires [#target.subgroup.size<
     %local_expert = index.assume %local_expert0 [range(%local_expert0, 0, 511)] : index
     %winner_slot = index.rem %local_expert, %experts_per_lane : index
     %owns_winner = index.cmp eq, %lane, %winner_lane : index
-    %next_remaining_logits = scf.if %owns_winner -> (vector<[%experts_per_lane]xf32>) {
-      %removed = vector.insert %negative_large into %remaining_logits[%winner_slot] : f32, vector<[%experts_per_lane]xf32>
+    %next_remaining_probs = scf.if %owns_winner -> (vector<[%experts_per_lane]xf32>) {
+      %removed = vector.insert %negative_large into %remaining_probs[%winner_slot] : f32, vector<[%experts_per_lane]xf32>
       scf.yield %removed : vector<[%experts_per_lane]xf32>
     } else {
-      scf.yield %remaining_logits : vector<[%experts_per_lane]xf32>
+      scf.yield %remaining_probs : vector<[%experts_per_lane]xf32>
     }
     %publishes_route_id = scalar.andi %valid_token, %owns_winner : i1
     scf.if %publishes_route_id {
@@ -100,24 +113,23 @@ template.def<@qwen3_moe.router.top8.row> device requires [#target.subgroup.size<
     }
     %lane_publishes_route = index.cmp eq, %lane, %route : index
     %publishes_route = scalar.andi %valid_token, %lane_publishes_route : i1
-    %next_lane_selected_logit = scf.if %publishes_route -> (f32) {
+    %next_lane_selected_prob = scf.if %publishes_route -> (f32) {
       scf.yield %winner_value : f32
     } else {
-      scf.yield %lane_selected_logit : f32
+      scf.yield %lane_selected_prob : f32
     }
-    scf.yield %next_remaining_logits, %next_lane_selected_logit : vector<[%experts_per_lane]xf32>, f32
+    scf.yield %next_remaining_probs, %next_lane_selected_prob : vector<[%experts_per_lane]xf32>, f32
   }
-  %selected_max = kernel.subgroup.reduce<maxnumf> %selected_logit : f32
-  %selected_delta = scalar.subf<reassoc|nnan|ninf|nsz> %selected_logit, %selected_max : f32
-  %unnormalized_weight = scalar.expf<afn> %selected_delta : f32
-  %selected_sum = kernel.subgroup.reduce<addf> %unnormalized_weight : f32
-  %route_weight = scalar.divf<reassoc|nnan|ninf|nsz|afn> %unnormalized_weight, %selected_sum : f32
-  // engine#123: when no lane of the row found an ordered candidate, the row's router logits
-  // are entirely NaN. The argmax seed is a finite -FLT_MAX, so the softmax below still
-  // produces a plausible uniform 1/route_count, which routes the token to a wrong-but-valid
-  // expert and hides the corruption completely. Publish the row's own NaN instead, so the
-  // corruption reaches the host logits and is caught loudly rather than silently.
-  %row_had_ordered = scalar.cmpf ogt, %selected_max, %negative_large : f32
+  %selected_sum_raw = scf.for %route = [%c0 to %route_count step %c1](%running = %c0_f32 : f32) -> (f32) {
+    %route_i32 = index.cast %route : index to i32
+    %selected = kernel.subgroup.broadcast %selected_prob from %route_i32 : f32, i32
+    %next = scalar.addf %running, %selected : f32
+    scf.yield %next : f32
+  }
+  %selected_sum = scalar.maxnumf %selected_sum_raw, %min_selected_sum : f32
+  %route_weight = scalar.divf %selected_prob, %selected_sum : f32
+  // engine#123: preserve the loud all-NaN row: publish the raw logit NaN rather than a plausible weight.
+  %row_had_ordered = scalar.cmpf ogt, %row_max, %negative_large : f32
   %raw_candidate = vector.extract %initial_logits[%c0] : vector<[%experts_per_lane]xf32> -> f32
   %published_weight = scf.select %row_had_ordered, %route_weight, %raw_candidate : f32
   %lane_publishes_weight = index.cmp ult, %lane, %route_count : index
