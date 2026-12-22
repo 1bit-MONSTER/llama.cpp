@@ -44,7 +44,7 @@ for model in "${MODELS[@]}"; do
     ran=$((ran + 1))
     LOG=$(mktemp)
     "$BIN" -v -m "$model" --no-warmup --ignore-eos -p "The capital of France is" -n 8 -s 1 \
-           --temp 0 -c 256 -t 2 -ngl 0 < /dev/null > "$LOG" 2>&1
+           --temp 0 -c 256 -t 2 -ngl 0 --device none < /dev/null > "$LOG" 2>&1
     rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "FAIL: $model: llama-cli exited $rc"
@@ -65,7 +65,8 @@ done
 
 # engine#3849: the k-pool position bias is BF16 in the GLM-5.3 ds4 file. The CPU adds F32 + BF16 natively, so on a
 # CPU-only run the BF16 twin keeps its BF16 bias (the loader widens it to F32 only for a device that has no such ADD)
-# and must give the same ADD values as the F32 twin.
+# and must give the same ADD values as the F32 twin. Force `--device none`: on an HRX build `-ngl 0` still leaves HRX0 as
+# the preferred first buffer type, so the loader would widen the bias for the device instead of exercising the CPU path.
 twin() {  # twin f32|bf16 -> fixture path
     local f="$FIXTURE_DIR/ape-$1.gguf"
     [ -f "$f" ] || HYV4_APE=$1 python3 "$ROOT/tests/hyv4/make_fixture.py" "$f" > /dev/null || return 1
@@ -75,7 +76,7 @@ if A32=$(twin f32) && A16=$(twin bf16); then
     for t in f32 bf16; do
         m=$A32; [ "$t" = bf16 ] && m=$A16
         "$BIN" -v -m "$m" --no-warmup --ignore-eos -p "The capital of France is" -n 8 -s 1 \
-               --temp 0 -c 256 -t 2 -ngl 0 < /dev/null > "$FIXTURE_DIR/ape-$t.log" 2>&1
+               --temp 0 -c 256 -t 2 -ngl 0 --device none < /dev/null > "$FIXTURE_DIR/ape-$t.log" 2>&1
         echo $? > "$FIXTURE_DIR/ape-$t.rc"
     done
     # distinct tensors: create_tensor runs in the memory-fit pass and again in the load, so each one logs twice
@@ -84,7 +85,7 @@ if A32=$(twin f32) && A16=$(twin bf16); then
     # the numbers, not the text (an all-zero fixture decodes the same token whatever the bias holds): with zero
     # activations the k-pool ADD node's output IS the bias, so its sums in the two twins must match and be non-zero
     EC=$(dirname "$BIN")/llama-eval-callback
-    sums() { "$EC" -m "$1" -p hello -t 2 -ngl 0 2>&1 | awk '/ADD\(.*indexer_compressor_ape/{f=1} f&&/sum = /{print $3; f=0}'; }
+    sums() { "$EC" -m "$1" -p hello -t 2 -ngl 0 --device none 2>&1 | awk '/ADD\(.*indexer_compressor_ape/{f=1} f&&/sum = /{print $3; f=0}'; }
     if [ "$(cat "$FIXTURE_DIR/ape-f32.rc")" != 0 ] || [ "$(cat "$FIXTURE_DIR/ape-bf16.rc")" != 0 ]; then
         echo "FAIL: ape twins: rc f32=$(cat "$FIXTURE_DIR/ape-f32.rc") bf16=$(cat "$FIXTURE_DIR/ape-bf16.rc")"
         grep -iE "error|buffer type" "$FIXTURE_DIR/ape-bf16.log" | head -3
