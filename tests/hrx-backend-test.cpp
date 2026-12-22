@@ -51,6 +51,7 @@ static void register_hrx_backend_host_cases(test_runner::Suite & suite);
 static void register_hrx_backend_device_cases(test_runner::Suite & suite);
 static void run_symmetric_i4_consumer_qualification_checks();
 static void run_gdn_rmsnorm_gate_dispatch_checks();
+static void run_gdn_kda_dispatch_checks();
 static void run_qwen_decode_publication_consumer_qualification_checks();
 
 // A failed expectation unwinds to the case runner below instead of ending the process, so one red
@@ -16488,6 +16489,74 @@ static void run_qwen_decode_publication_consumer_qualification_checks() {
     }
 }
 
+// KDA (Kimi delta attention, glm5-next): GATED_DELTA_NET whose gate is per channel, g = [head_dim, heads, T, seqs]
+// (ggml.h: "(KDA)"; CPU reference ops.cpp: S[i][:] *= exp(g[i])). Until engine #3849 comment 7962790109 every HRX
+// matcher required the scalar gate [1, heads, T, seqs], so the 34 KDA nodes of GLM-5.3 stayed on the CPU and strict
+// placement refused the model. This asks for one dispatch that covers the node, for the shapes glm5-next builds.
+// The numeric gate is test-backend-ops -o GATED_DELTA_NET (its kda cases at head_size 128), which compares with the CPU.
+static void run_gdn_kda_dispatch_checks() {
+    ggml_init_params params = {};
+    params.mem_size = 4 * 1024 * 1024;
+    params.no_alloc = true;
+    ggml_context * ctx = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+
+    const struct {
+        int64_t heads;
+        int64_t tokens;
+        int64_t seqs;
+    } cases[] = {
+        { 64, 1, 1 },  // GLM-5.3 decode
+        { 64, 1, 4 },  // serve default -np 4
+        { 64, 17, 1 }, // a prefill chunk that is not a multiple of 16
+        { 4, 512, 2 },
+    };
+
+    for (const auto & test : cases) {
+        const int64_t width          = 128;
+        const int64_t channels       = width * test.heads;
+        const int64_t state_elements = width * channels;
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, test.heads, test.tokens, test.seqs);
+        ggml_tensor * k     = ggml_dup_tensor(ctx, q);
+        ggml_tensor * v     = ggml_dup_tensor(ctx, q);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, test.heads, test.tokens, test.seqs);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, test.heads, test.tokens, test.seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, width, test.heads, test.seqs);
+        ggml_tensor * gdn =
+            ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_tensor * attention =
+            ggml_view_4d(ctx, gdn, width, test.heads, test.tokens, test.seqs, width * sizeof(float),
+                         channels * sizeof(float), channels * test.tokens * sizeof(float), 0);
+        ggml_tensor * new_state =
+            ggml_view_4d(ctx, gdn, width, width, test.heads, test.seqs, width * sizeof(float),
+                         width * width * sizeof(float), state_elements * sizeof(float),
+                         channels * test.tokens * test.seqs * sizeof(float));
+        ggml_tensor * cache = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, width, width, test.heads, test.seqs);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, ggml_cpy(ctx, new_state, cache));
+        ggml_build_forward_expand(graph, ggml_scale(ctx, attention, 0.5f));
+
+        auto imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler scheduler;
+        const bool scheduled = scheduler.schedule_graph(imported.graph, test_dispatch_target());
+        REQUIRE(scheduled);
+        const auto & plan = scheduler.plan();
+        REQUIRE(plan.valid());
+        const auto kda = std::find_if(plan.dispatches.begin(), plan.dispatches.end(), [](const auto & dispatch) {
+            return kernel_name_for_id(dispatch.kernel.kernel_id) == "loom_libs:llm_gated_delta_net_kda_f32_head128";
+        });
+        REQUIRE(kda != plan.dispatches.end());
+        require_compile_parameter(*kda, "llm.gated_delta_net.head_width", "128");
+        require_compile_parameter(*kda, "llm.gated_delta_net.head_count", std::to_string(test.heads).c_str());
+        const auto commands =
+            ggml::hrx::build_command_program(imported.graph, plan, ggml::hrx::get_qwen_kernel_corpus(), "gfx1151");
+        REQUIRE(commands.valid());
+        REQUIRE(command_program_verifies(commands));
+    }
+    ggml_free(ctx);
+}
+
 // 2138 merge: restored from our line; the merge kept the declaration and its callers but dropped this definition
 static void run_gdn_rmsnorm_gate_dispatch_checks() {
     ggml_init_params params = {};
@@ -16907,6 +16976,7 @@ int main(int argc, char ** argv) {
         { "quantized_conv4_dispatch", [] { run_quantized_conv4_dispatch_checks(); } },
         { "lfm_dconv3_dispatch", [] { run_lfm_dconv3_dispatch_checks(); } },
         { "gdn_rmsnorm_gate_dispatch", [] { run_gdn_rmsnorm_gate_dispatch_checks(); } },
+        { "gdn_kda_dispatch", [] { run_gdn_kda_dispatch_checks(); } },
         { "gdn_native_projection_pair_dispatch", [] { run_gdn_native_projection_pair_dispatch_checks(); } },
         { "gdn_selected_snapshot_dispatch", [] { run_gdn_selected_snapshot_dispatch_checks(); } },
         { "gdn_selected_rms_q8_dispatch", [] { run_gdn_selected_rms_q8_dispatch_checks(); } },
