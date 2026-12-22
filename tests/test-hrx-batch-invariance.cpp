@@ -167,7 +167,8 @@ std::vector<uint8_t> quantize_weights(ggml_type type, const std::vector<float> &
 enum class Status { Ok, Unsupported, ComputeFailed };
 
 Status run_mul_mat(ggml_backend_t backend, ggml_type type, int64_t K, int64_t N, int T,
-                   const std::vector<uint8_t> & wq, const float * x, std::vector<float> & out) {
+                   const std::vector<uint8_t> & wq, const float * x, std::vector<float> & out,
+                   bool consume = false) {
     ggml_init_params ip = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(ip);
     if (!ctx) {
@@ -175,7 +176,11 @@ Status run_mul_mat(ggml_backend_t backend, ggml_type type, int64_t K, int64_t N,
     }
     ggml_tensor * a = ggml_new_tensor_2d(ctx, type, K, N);
     ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
-    ggml_tensor * c = ggml_mul_mat(ctx, a, b);
+    ggml_tensor * mm = ggml_mul_mat(ctx, a, b);
+    // A graph output with no consumer lets common.mul_mat.q6_k_aligned_skinny (the LM-head/one-token
+    // packed kernel) claim Q6_K; the dense-projection path in the model always has a consumer, so the
+    // strict K-quant rows use a CONT consumer to exercise the dense K-quant matcher.
+    ggml_tensor * c = consume ? ggml_cont(ctx, mm) : mm;
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, c);
     if (!ggml_backend_supports_op(backend, c)) {
@@ -218,11 +223,12 @@ int test_mul_mat(ggml_backend_t backend, bool strict_cpu, int & report_only) {
             const std::vector<uint8_t> wq = quantize_weights(type, w, K, N);
             std::vector<float> x(static_cast<size_t>(K * kMaxT));
             for (float & v : x) v = dist(rng);
+            const bool consume = strict_kquant_env && type != GGML_TYPE_F16;
 
             std::vector<std::vector<float>> refs(kMaxT);
             Status ref_status = Status::Ok;
             for (int t = 0; t < kMaxT; ++t) {
-                ref_status = run_mul_mat(backend, type, K, N, 1, wq, x.data() + static_cast<size_t>(t * K), refs[t]);
+                ref_status = run_mul_mat(backend, type, K, N, 1, wq, x.data() + static_cast<size_t>(t * K), refs[t], consume);
                 if (ref_status != Status::Ok) break;
             }
             char shape[64];
@@ -240,7 +246,7 @@ int test_mul_mat(ggml_backend_t backend, bool strict_cpu, int & report_only) {
                     continue;
                 }
                 std::vector<float> got;
-                const Status st = run_mul_mat(backend, type, K, N, T, wq, x.data(), got);
+                const Status st = run_mul_mat(backend, type, K, N, T, wq, x.data(), got, consume);
                 if (st != Status::Ok) {
                     std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT",
                                 ggml_type_name(type), shape, T, "-", "-", "-", "-");
