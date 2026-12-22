@@ -218,15 +218,32 @@ static std::vector<float> router_projection_reference(const std::vector<float> &
 }
 
 static std::vector<float> router_top8_weights_reference(const std::vector<float> & logits, int64_t token_count) {
+    // The HRX fused router selects on the F32 softmax probabilities, matching the generic
+    // softmax + argsort chain and ggml's CPU reference (a 1-ulp logit difference can round to the
+    // same probability; ties then break toward the lower expert id).
     std::vector<float> output(kQwenRouterRouteCount * token_count);
     for (int64_t token = 0; token < token_count; ++token) {
+        std::vector<float> probs(kQwenRouterExpertCount);
+        float max_logit = -std::numeric_limits<float>::infinity();
+        for (int64_t expert = 0; expert < kQwenRouterExpertCount; ++expert) {
+            max_logit = std::max(max_logit, logits[token * kQwenRouterExpertCount + expert]);
+        }
+        float total = 0.0f;
+        for (int64_t expert = 0; expert < kQwenRouterExpertCount; ++expert) {
+            probs[expert] = std::exp(logits[token * kQwenRouterExpertCount + expert] - max_logit);
+            total += probs[expert];
+        }
+        for (float & prob : probs) {
+            prob /= total;
+        }
+
         bool    used[kQwenRouterExpertCount]    = {};
         int64_t selected[kQwenRouterRouteCount] = {};
         for (int64_t route = 0; route < kQwenRouterRouteCount; ++route) {
             int64_t best_expert = -1;
-            float   best_value  = -std::numeric_limits<float>::infinity();
+            float   best_value  = -1.0f;
             for (int64_t expert = 0; expert < kQwenRouterExpertCount; ++expert) {
-                const float value = logits[token * kQwenRouterExpertCount + expert];
+                const float value = probs[expert];
                 if (!used[expert] &&
                     (best_expert < 0 || value > best_value || (value == best_value && expert < best_expert))) {
                     best_value  = value;
@@ -237,15 +254,10 @@ static std::vector<float> router_top8_weights_reference(const std::vector<float>
             used[best_expert] = true;
         }
 
-        float max_selected = -std::numeric_limits<float>::infinity();
-        for (const int64_t expert : selected) {
-            max_selected = std::max(max_selected, logits[token * kQwenRouterExpertCount + expert]);
-        }
         float sum = 0.0f;
         for (int64_t route = 0; route < kQwenRouterRouteCount; ++route) {
-            const float value = std::exp(logits[token * kQwenRouterExpertCount + selected[route]] - max_selected);
-            output[token * kQwenRouterRouteCount + route] = value;
-            sum += value;
+            output[token * kQwenRouterRouteCount + route] = probs[selected[route]];
+            sum += probs[selected[route]];
         }
         for (int64_t route = 0; route < kQwenRouterRouteCount; ++route) {
             output[token * kQwenRouterRouteCount + route] /= sum;
@@ -3000,6 +3012,80 @@ static void run_router_top8_case(int64_t token_count) {
     for (size_t i = 0; i < actual.size(); ++i) {
         const float diff = std::fabs(actual[i] - expected[i]);
         REQUIRE(diff <= 1.0e-5f);
+    }
+
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+}
+
+static void run_router_top8_softmax_tie_case() {
+    static constexpr int64_t kExpertCount = 256;
+    static constexpr int64_t kTokens      = 2;
+    ggml_backend_t backend = ggml_backend_hrx_init(0);
+    REQUIRE(backend != nullptr);
+
+    ggml_init_params params = {};
+    params.mem_size = static_cast<size_t>(kExpertCount * kTokens * sizeof(float) * 16 + 1024 * 1024);
+    params.no_alloc = true;
+    ggml_context * ctx = ggml_init(params);
+    REQUIRE(ctx != nullptr);
+
+    ggml_tensor * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kExpertCount, kTokens);
+    REQUIRE(logits != nullptr);
+    ggml_tensor * route_ids = nullptr;
+    ggml_tensor * output = build_qwen_router_top8_graph(ctx, logits, &route_ids);
+    ggml_set_output(route_ids);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    REQUIRE(graph != nullptr);
+    ggml_build_forward_expand(graph, output);
+    require_kernel_subsequence(scheduled_kernel_sequence(graph), { "qwen3_moe:qwen3_moe_router_top8_f32" });
+
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    REQUIRE(buffer != nullptr);
+
+    std::vector<float> logits_data(kExpertCount * kTokens);
+    for (int64_t token = 0; token < kTokens; ++token) {
+        for (int64_t expert = 0; expert < kExpertCount; ++expert) {
+            float value = -10.0f - 0.001f * static_cast<float>(expert);
+            if (expert < 7) {
+                value = 0.5f - 0.01f * static_cast<float>(expert);
+            } else if (expert == 8) {
+                value = 0.1f;
+            } else if (expert == 9) {
+                // One F32 ulp above expert 8: raw logits prefer 9, but the F32 softmax probability
+                // rounds equal and the generic chain/CPU reference tie-break picks the lower id 8.
+                value = std::nextafter(0.1f, std::numeric_limits<float>::infinity());
+            }
+            logits_data[token * kExpertCount + expert] = value;
+        }
+    }
+    ggml_backend_tensor_set(logits, logits_data.data(), 0, logits_data.size() * sizeof(float));
+    REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+
+    std::vector<int32_t> expected_ids(kTokens * kQwenRouterRouteCount);
+    for (int64_t token = 0; token < kTokens; ++token) {
+        for (int64_t route = 0; route < 7; ++route) {
+            expected_ids[token * kQwenRouterRouteCount + route] = static_cast<int32_t>(route);
+        }
+        expected_ids[token * kQwenRouterRouteCount + 7] = 8;
+    }
+    const size_t row_stride = route_ids->nb[1] / sizeof(int32_t);
+    const size_t span = (kTokens - 1) * row_stride + kQwenRouterRouteCount;
+    std::vector<int32_t> actual_ids(span);
+    ggml_backend_tensor_get(route_ids, actual_ids.data(), 0, span * sizeof(int32_t));
+    for (int64_t token = 0; token < kTokens; ++token) {
+        for (int64_t route = 0; route < kQwenRouterRouteCount; ++route) {
+            REQUIRE(actual_ids[token * row_stride + route] == expected_ids[token * kQwenRouterRouteCount + route]);
+        }
+    }
+
+    const std::vector<float> expected = router_top8_weights_reference(logits_data, kTokens);
+    std::vector<float> actual(expected.size());
+    ggml_backend_tensor_get(output, actual.data(), 0, actual.size() * sizeof(float));
+    for (size_t i = 0; i < actual.size(); ++i) {
+        REQUIRE(std::fabs(actual[i] - expected[i]) <= 1.0e-5f);
     }
 
     ggml_backend_buffer_free(buffer);
@@ -9869,6 +9955,8 @@ static void add_cases(test_runner::Suite & suite) {
         [=] { run_router_projection_case(4); });
     add(suite, "router_top8.4",
         [=] { run_router_top8_case(4); });
+    add(suite, "router_top8.softmax_tie",
+        [] { run_router_top8_softmax_tie_case(); });
     add(suite, "qwen_flash_attention",
         [=] { run_qwen_flash_attention_case(); });
     add(suite, "flash_attention.accumulator_range.128.1024.v100",
