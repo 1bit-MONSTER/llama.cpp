@@ -147,11 +147,24 @@ void print_unsupported(const char * op, const char * type, const char * shape, i
 }
 
 std::vector<uint8_t> quantize_weights(ggml_type type, const std::vector<float> & w, int64_t K, int64_t rows) {
+    if (type == GGML_TYPE_F32) {
+        std::vector<uint8_t> out(w.size() * sizeof(float));
+        std::memcpy(out.data(), w.data(), out.size());
+        return out;
+    }
     if (type == GGML_TYPE_F16) {
         std::vector<uint8_t> out(static_cast<size_t>(rows * K) * sizeof(ggml_fp16_t));
         ggml_fp16_t * f16 = reinterpret_cast<ggml_fp16_t *>(out.data());
         for (size_t i = 0; i < w.size(); ++i) {
             f16[i] = ggml_fp32_to_fp16(w[i]);
+        }
+        return out;
+    }
+    if (type == GGML_TYPE_BF16) {
+        std::vector<uint8_t> out(static_cast<size_t>(rows * K) * sizeof(ggml_bf16_t));
+        ggml_bf16_t * bf = reinterpret_cast<ggml_bf16_t *>(out.data());
+        for (size_t i = 0; i < w.size(); ++i) {
+            bf[i] = ggml_fp32_to_bf16(w[i]);
         }
         return out;
     }
@@ -210,7 +223,7 @@ Status run_mul_mat(ggml_backend_t backend, ggml_type type, int64_t K, int64_t N,
 int test_mul_mat(ggml_backend_t backend, bool strict_cpu, int & report_only) {
     const int64_t Ks[] = { 2048, 5120 };
     const int64_t N = 256;
-    const ggml_type types[] = { GGML_TYPE_F16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
     const bool strict_kquant_env = std::getenv("HRX_BATCH_STRICT_KQUANT") != nullptr;
     int failures = 0;
     uint32_t seed = 1;
@@ -223,7 +236,7 @@ int test_mul_mat(ggml_backend_t backend, bool strict_cpu, int & report_only) {
             const std::vector<uint8_t> wq = quantize_weights(type, w, K, N);
             std::vector<float> x(static_cast<size_t>(K * kMaxT));
             for (float & v : x) v = dist(rng);
-            const bool consume = strict_kquant_env && type != GGML_TYPE_F16;
+            const bool consume = strict_kquant_env;
 
             std::vector<std::vector<float>> refs(kMaxT);
             Status ref_status = Status::Ok;
@@ -258,7 +271,7 @@ int test_mul_mat(ggml_backend_t backend, bool strict_cpu, int & report_only) {
                     std::vector<float> slice(got.begin() + static_cast<long>(t * N), got.begin() + static_cast<long>((t + 1) * N));
                     merge_diff(all, compare(slice, refs[t]));
                 }
-                const bool strict_kquant = strict_kquant_env && type != GGML_TYPE_F16 && T <= 8;
+                const bool strict_kquant = strict_kquant_env && T <= 8;
                 record_row("MUL_MAT", ggml_type_name(type), shape, T, all, strict_cpu, failures, report_only,
                            strict_kquant);
             }
@@ -298,7 +311,7 @@ Status run_mul_mat_add(ggml_backend_t backend, ggml_type type, int64_t K, int64_
 
 int test_mul_mat_add(ggml_backend_t backend, bool strict_cpu, int & report_only) {
     const int64_t K = 2048, N = 256;
-    const ggml_type types[] = { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
     const bool strict_kquant_env = std::getenv("HRX_BATCH_STRICT_KQUANT") != nullptr;
     int failures = 0;
     uint32_t seed = 101;
@@ -525,7 +538,7 @@ int test_mul_mat_id(ggml_backend_t backend, bool strict_cpu, int & report_only) 
     const int64_t N = 256;
     const int64_t NE = 8;
     const int64_t TOPK = 2;
-    const ggml_type types[] = { GGML_TYPE_F16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
     int failures = 0;
     uint32_t seed = 101;
     for (int64_t K : Ks) {
