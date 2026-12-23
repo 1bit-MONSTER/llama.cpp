@@ -25,7 +25,10 @@
 //
 // Coverage:
 //   MUL_MAT        F16, Q4_K, Q5_K, Q6_K, Q8_0; K = 2048 and 5120; N = 256
-//   MUL_MAT_ID     8 experts, top-2; K = 2048 and 5120; N = 256; same 5 weight types
+//   MUL_MAT_ID     8 experts, top-2; K = 2048 and 5120; N = 256; same 5 weight types + IQ2_XXS/Q2_K;
+//                  DSV4-Flash MoE top-6 shape (K=4096,N=2048 IQ2_XXS gate/up and K=2048,N=4096 Q2_K down,
+//                  8 experts in place of 256 to bound test memory). HRX_BATCH_STRICT_MUL_MAT_ID=1 makes
+//                  the T<=8 rows require EXACT (the T=5..8 WMMA cliff regression gate).
 //   FLASH_ATTN_EXT F16 KV; n_kv = 64 and 512; DK = 256, 16 query / 2 KV heads
 //   T              1 column-by-column reference vs batched T in {2,3,5,6,8,9,16,17}
 
@@ -120,16 +123,17 @@ const char * class_name(RowClass c) {
 }
 
 bool record_row(const char * op, const char * type, const char * shape, int T, const Diff & d, bool strict_cpu,
-                int & failures, int & report_only) {
+                int & failures, int & report_only, bool force_strict = false) {
     const RowClass c = classify(d);
     const bool nonfinite = c == RowClass::NonFinite;
-    const bool cpu_mismatch = strict_cpu && c != RowClass::Exact;
-    const bool report_fail = !strict_cpu && c == RowClass::Fail;
+    const bool exact_required = strict_cpu || force_strict;
+    const bool cpu_mismatch = exact_required && c != RowClass::Exact;
+    const bool report_fail = !exact_required && c == RowClass::Fail;
     const char * suffix = "";
     if (nonfinite) {
         suffix = " (HARD)";
     } else if (cpu_mismatch) {
-        suffix = " (CPU requires EXACT)";
+        suffix = strict_cpu ? " (CPU requires EXACT)" : " (strict requires EXACT)";
     } else if (report_fail) {
         suffix = " (report-only)";
     }
@@ -155,7 +159,14 @@ std::vector<uint8_t> quantize_weights(ggml_type type, const std::vector<float> &
         return out;
     }
     std::vector<uint8_t> out(static_cast<size_t>(ggml_row_size(type, K) * rows));
-    ggml_quantize_chunk(type, w.data(), out.data(), 0, rows, K, nullptr);
+    std::vector<float> imatrix;
+    const float * im = nullptr;
+    if (ggml_quantize_requires_imatrix(type)) {
+        // IQ2_XXS/IQ2_XS/IQ1_S steer their code choice with an imatrix; a flat imatrix is enough for the test.
+        imatrix.assign(static_cast<size_t>(K) * static_cast<size_t>(rows), 1.0f);
+        im = imatrix.data();
+    }
+    ggml_quantize_chunk(type, w.data(), out.data(), 0, rows, K, im);
     return out;
 }
 
@@ -309,7 +320,9 @@ int test_mul_mat_id(ggml_backend_t backend, bool strict_cpu, int & report_only) 
     const int64_t N = 256;
     const int64_t NE = 8;
     const int64_t TOPK = 2;
-    const ggml_type types[] = { GGML_TYPE_F16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    const ggml_type types[] = { GGML_TYPE_F16, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+                                GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K };
+    const bool strict_id = std::getenv("HRX_BATCH_STRICT_MUL_MAT_ID") != nullptr;
     int failures = 0;
     uint32_t seed = 101;
     for (int64_t K : Ks) {
@@ -375,8 +388,94 @@ int test_mul_mat_id(ggml_backend_t backend, bool strict_cpu, int & report_only) 
                                              got.begin() + static_cast<long>((t + 1) * per_tok));
                     merge_diff(all, compare(slice, refs[t]));
                 }
-                record_row("MUL_MAT_ID", ggml_type_name(type), shape, T, all, strict_cpu, failures, report_only);
+                record_row("MUL_MAT_ID", ggml_type_name(type), shape, T, all, strict_cpu, failures, report_only,
+                           strict_id && T <= 8);
             }
+        }
+    }
+    return failures;
+}
+
+// DSV4-Flash MoE expert matmuls: gate/up [K=4096,N=2048,256] IQ2_XXS and down [K=2048,N=4096,256] Q2_K, top-6.
+// Expert count is 8 here (the T=5 cliff depends on token_count and route_count only: 5*6=30 <= 64 rows);
+// the real 256-expert weights would allocate ~0.7 GB quantized for a single test row.
+int test_mul_mat_id_dsv4(ggml_backend_t backend, bool strict_cpu, int & report_only) {
+    struct Case {
+        int64_t K, N;
+        ggml_type type;
+    };
+    const Case cases[] = {
+        { 4096, 2048, GGML_TYPE_IQ2_XXS },
+        { 2048, 4096, GGML_TYPE_Q2_K },
+    };
+    const int64_t NE = 8;
+    const int64_t TOPK = 6;
+    const bool strict_id = std::getenv("HRX_BATCH_STRICT_MUL_MAT_ID") != nullptr;
+    int failures = 0;
+    uint32_t seed = 1301;
+    for (const Case & c : cases) {
+        const int64_t K = c.K;
+        const int64_t N = c.N;
+        std::mt19937 rng(seed++);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> w(static_cast<size_t>(K * N * NE));
+        for (float & v : w) v = dist(rng);
+        const std::vector<uint8_t> wq = quantize_weights(c.type, w, K, N * NE);
+        std::vector<float> x(static_cast<size_t>(K * kMaxT));
+        for (float & v : x) v = dist(rng);
+        std::vector<int32_t> ids(static_cast<size_t>(kMaxT * TOPK));
+        for (int t = 0; t < kMaxT; ++t) {
+            for (int r = 0; r < TOPK; ++r) {
+                ids[static_cast<size_t>(t * TOPK + r)] = (t + r) % NE;
+            }
+        }
+        std::vector<std::vector<float>> refs(kMaxT);
+        Status ref_status = Status::Ok;
+        const size_t per_tok = static_cast<size_t>(N * TOPK);
+        for (int t = 0; t < kMaxT; ++t) {
+            ref_status = run_mul_mat_id(backend, c.type, K, N, NE, TOPK, 1, wq,
+                                        x.data() + static_cast<size_t>(t * K),
+                                        ids.data() + static_cast<size_t>(t * TOPK), refs[t]);
+            if (ref_status != Status::Ok) break;
+        }
+        char shape[96];
+        std::snprintf(shape, sizeof(shape), "K=%lld,N=%lld,E=%lld,top%lld", static_cast<long long>(K),
+                      static_cast<long long>(N), static_cast<long long>(NE), static_cast<long long>(TOPK));
+        for (int T : kTList) {
+            if (ref_status == Status::Unsupported) {
+                print_unsupported("MUL_MAT_ID", ggml_type_name(c.type), shape, T);
+                ++failures;
+                continue;
+            }
+            if (ref_status != Status::Ok) {
+                std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT_ID",
+                            ggml_type_name(c.type), shape, T, "-", "-", "-", "-");
+                ++failures;
+                continue;
+            }
+            std::vector<float> got;
+            const Status st = run_mul_mat_id(backend, c.type, K, N, NE, TOPK, T, wq, x.data(), ids.data(), got);
+            if (st != Status::Ok) {
+                std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT_ID",
+                            ggml_type_name(c.type), shape, T, "-", "-", "-", "-");
+                ++failures;
+                continue;
+            }
+            Diff all;
+            for (int t = 0; t < T; ++t) {
+                if (got.size() != per_tok * static_cast<size_t>(T)) {
+                    ++all.nonfinite;
+                    all.ndiff += 1;
+                    all.max_abs = INFINITY;
+                    all.max_rel = INFINITY;
+                    break;
+                }
+                std::vector<float> slice(got.begin() + static_cast<long>(t * per_tok),
+                                         got.begin() + static_cast<long>((t + 1) * per_tok));
+                merge_diff(all, compare(slice, refs[t]));
+            }
+            record_row("MUL_MAT_ID", ggml_type_name(c.type), shape, T, all, strict_cpu, failures, report_only,
+                       strict_id && T <= 8);
         }
     }
     return failures;
@@ -545,6 +644,7 @@ int main(int argc, char ** argv) {
     int report_only = 0;
     failures += test_mul_mat(backend, strict_cpu, report_only);
     failures += test_mul_mat_id(backend, strict_cpu, report_only);
+    failures += test_mul_mat_id_dsv4(backend, strict_cpu, report_only);
     failures += test_flash_attn(backend, strict_cpu, report_only);
 
     ggml_backend_free(backend);

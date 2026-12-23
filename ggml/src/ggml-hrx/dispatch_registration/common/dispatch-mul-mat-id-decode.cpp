@@ -29,7 +29,10 @@ static constexpr KernelCatalogRef kMulMatIdDecodeKernel =
     GGML_HRX_KERNEL_REF("loom_libs", "ggml_mul_mat_id_decode_f32_wave64");
 
 // The GEMV pays off while token * slot rows are few; past this the WMMA kernel's reuse wins.
-constexpr int64_t kMaximumDecodeTokens = 4;
+// T=5..8 stays on the f32 dot decode kernel (token-independent per-token body): the f16-staged WMMA
+// path begins at T=5 and is a different precision class (the T=5 MoE cliff). Top-8 active experts at
+// T=8 is 8*8 = 64 rows, exactly kMaximumDecodeRows; only T>8 or >64 routed rows fall back to WMMA.
+constexpr int64_t kMaximumDecodeTokens = 8;
 constexpr int64_t kMaximumDecodeRows   = 64;
 
 bool match_mul_mat_id_decode_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
