@@ -343,6 +343,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 llama_build_and_test(test-speculative-width.cpp)   # engine#4036 draft width
 llama_build_and_test(test-sched-unplaced.cpp  LINK ggml)   # BACKLOG 12-11: name the node no backend can place
 llama_build_and_test(test-rms-eps-loaded.cpp)   # BACKLOG 12-12: the GGUF's RMS eps reaches every RMS_NORM (qwen2vl built eps 0)
+llama_build_and_test(test-vocab-eog.cpp)   # BACKLOG 12-23: tokenizer.ggml.eog_token_ids + FLINT <|developer|> EOG
 llama_build_and_test(test-ds4-compat.cpp)   # engine#3849: ds4-format glm5-next GGUF names -> convert_hf_to_gguf layout
 llama_build_and_test(test-backend-tensor-get-abort.cpp  LINK ggml)   # BACKLOG 12-11: name the tensor an OOB read was on
 

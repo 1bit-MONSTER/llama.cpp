@@ -2172,6 +2172,7 @@ struct llama_vocab::impl {
     std::set<llama_token> special_eog_ids;
 
     std::vector<llama_token> suppress_tokens;
+    std::vector<llama_token> eog_token_ids; // explicit ends of generation from tokenizer.ggml.eog_token_ids
 
     std::unique_ptr<llm_tokenizer> tokenizer;
 
@@ -3074,6 +3075,55 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             }
         }
 
+        // explicit EOG token ids from the model metadata (tokenizer.ggml.eog_token_ids)
+        bool has_eog_ids_key = false;
+        {
+            const int eog_idx = gguf_find_key(ctx, kv(LLM_KV_TOKENIZER_EOG_IDS).c_str());
+            if (eog_idx != -1) {
+                has_eog_ids_key = true;
+                if (gguf_get_kv_type(ctx, eog_idx) != GGUF_TYPE_ARRAY) {
+                    throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_EOG_IDS).c_str()));
+                }
+                const enum gguf_type arr_type = gguf_get_arr_type(ctx, eog_idx);
+                const int n = gguf_get_arr_n(ctx, eog_idx);
+                const void * data = gguf_get_arr_data(ctx, eog_idx);
+                eog_token_ids.clear();
+                eog_token_ids.reserve(n);
+                auto add_id = [&](int64_t id) {
+                    if (id < 0 || id >= (int64_t) id_to_token.size()) {
+                        LLAMA_LOG_WARN("%s: ignoring out-of-range %s entry %lld\n",
+                                __func__, kv(LLM_KV_TOKENIZER_EOG_IDS).c_str(), (long long) id);
+                        return;
+                    }
+                    eog_token_ids.push_back((llama_token) id);
+                };
+                switch (arr_type) {
+                    case GGUF_TYPE_INT32:
+                        for (int i = 0; i < n; ++i) add_id(((const int32_t *) data)[i]);
+                        break;
+                    case GGUF_TYPE_UINT32:
+                        for (int i = 0; i < n; ++i) add_id(((const uint32_t *) data)[i]);
+                        break;
+                    case GGUF_TYPE_INT64:
+                        for (int i = 0; i < n; ++i) add_id(((const int64_t *) data)[i]);
+                        break;
+                    case GGUF_TYPE_UINT64:
+                        for (int i = 0; i < n; ++i) {
+                            const uint64_t id = ((const uint64_t *) data)[i];
+                            if (id >= (uint64_t) id_to_token.size()) {
+                                LLAMA_LOG_WARN("%s: ignoring out-of-range %s entry %llu\n",
+                                        __func__, kv(LLM_KV_TOKENIZER_EOG_IDS).c_str(), (unsigned long long) id);
+                                continue;
+                            }
+                            eog_token_ids.push_back((llama_token) id);
+                        }
+                        break;
+                    default:
+                        throw std::runtime_error(format("invalid gguf array type for %s", kv(LLM_KV_TOKENIZER_EOG_IDS).c_str()));
+                }
+            }
+        }
+
         // auto-detect special tokens by text
         // TODO: convert scripts should provide these tokens through the KV metadata LLM_KV_TOKENIZER_...
         //       for now, we apply this workaround to find the tokens based on their text
@@ -3300,7 +3350,12 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                     || t.first == "[EOT]" // Kimi-K2
                     || t.first == "[EOS]" // Kimi-K2
                     || t.first == "<|end_of_text|>"
-                    || (pre_type == LLAMA_VOCAB_PRE_TYPE_FLINT && (t.first == "<|user|>" || t.first == "<|observation|>"))
+                    // Flint generation_config.json eos [150001,150003,150005,150018] = end_of_text, user,
+                    // observation, developer; sglang/README.md:182 stops at all four (the 150018 fallback is
+                    // for GGUFs without tokenizer.ggml.eog_token_ids).
+                    || (pre_type == LLAMA_VOCAB_PRE_TYPE_FLINT && (
+                        t.first == "<|user|>" || t.first == "<|observation|>" ||
+                        (!has_eog_ids_key && t.first == "<|developer|>")))
                     || t.first == "<end_of_utterance>" // smoldocling
                     || t.first == "<eos>"            // gemma4
                     || t.first == "<turn|>"          // gemma4
@@ -3323,6 +3378,20 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                                 __func__, t.second, t.first.c_str());
                     }
                 }
+            }
+        }
+
+        // explicit EOG ids from tokenizer.ggml.eog_token_ids, when the GGUF supplies them
+        for (const llama_token id : eog_token_ids) {
+            if (id < 0 || id >= (llama_token) id_to_token.size()) {
+                continue;
+            }
+            special_eog_ids.insert(id);
+            auto & attr = id_to_token[id].attr;
+            if ((attr & LLAMA_TOKEN_ATTR_CONTROL) == 0) {
+                LLAMA_LOG_WARN("%s: %s token %6d '%s' was not control-type; this is probably a bug in the model. its type will be overridden\n",
+                        __func__, kv(LLM_KV_TOKENIZER_EOG_IDS).c_str(), id, id_to_token[id].text.c_str());
+                attr = (llama_token_attr) (attr | LLAMA_TOKEN_ATTR_CONTROL);
             }
         }
 
