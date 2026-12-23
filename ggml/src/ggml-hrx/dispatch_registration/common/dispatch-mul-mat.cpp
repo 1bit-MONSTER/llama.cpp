@@ -2020,6 +2020,102 @@ static bool match_plane_batched_decode_mul_mat_dispatch(const DispatchMatchConte
     return build_plane_batched_decode_mul_mat_dispatch(context, match, dispatch_match);
 }
 
+// Dense F32/F16/BF16 MUL_MAT at T=2..8: the decode kernel (ggml_mul_mat_f32_f32_decode_wave64) already
+// declares token_capacity 1..2048 and runs the same per-token row-pair body; admit T=2..8 on this path so
+// verify batches use the exact T=1 arithmetic (the WMMA/postops fusions stage F16 and change rounding).
+static bool match_decode_float_mul_mat_tokens_dispatch(const DispatchMatchContext & context,
+                                                       DispatchMatch &              dispatch_match) {
+    const Graph &     graph = context.graph;
+    const GraphNode * root  = context.root_node;
+    if (!graph.has_index() || root == nullptr || root->op != GGML_OP_MUL_MAT || root->inputs.size() != 2) {
+        return false;
+    }
+    CommonMulMatMatch match =
+        common_match_mul_mat_any_format(graph, root, kMulMatF32F32DecodeWave64Kernel, false, true);
+    if (!match.matched() || match.token_count < 2 || match.token_count > 8 ||
+        (match.weight->type != GGML_TYPE_F32 && match.weight->type != GGML_TYPE_F16 &&
+         match.weight->type != GGML_TYPE_BF16) ||
+        decode_matvec_format_refused(match.weight_format) ||
+        !common_is_supported_dense_decode_output_size(match.weight_format, match.input_size, match.output_size)) {
+        return false;
+    }
+    // Leave dense SwiGLU/paired-GLU patterns to their fused matcher (priority 290) and attention QKV
+    // postprocess (ROPE / SET_ROWS through layout aliases) to its fused matcher (priority 210): this family is
+    // plain MUL_MAT (+ optional one residual ADD), not those fused pairs.
+    std::vector<ValueId> pending = { root->output };
+    for (int depth = 0; depth < 4 && !pending.empty(); ++depth) {
+        std::vector<ValueId> next;
+        for (ValueId id : pending) {
+            for (const GraphNode * consumer : graph.index().consumers(id)) {
+                if (consumer == nullptr) {
+                    continue;
+                }
+                if (consumer->op == GGML_OP_GLU || consumer->op == GGML_OP_ROPE || consumer->op == GGML_OP_SET_ROWS) {
+                    return false;
+                }
+                if (is_layout_alias_node(graph, *consumer) && !consumer->inputs.empty()) {
+                    next.push_back(consumer->output);
+                }
+            }
+        }
+        pending = std::move(next);
+    }
+
+    // Fold one same-shape residual ADD exactly like the T=1 decode_add matcher; otherwise leave ADD/unary
+    // consumers to the graph, matching the T=1 decode path.
+    const GraphNode * add_node  = nullptr;
+    const Value *     residual  = nullptr;
+    const Value *     output    = match.output;
+    if (const GraphNode * cand = common_find_only_consumer_with_op(graph, match.output->id, GGML_OP_ADD);
+        cand != nullptr && common_binary_node_is_add(*cand) && cand->inputs.size() == 2) {
+        const bool    root_is_lhs = cand->inputs[0] == match.output->id;
+        const bool    root_is_rhs = cand->inputs[1] == match.output->id;
+        const ValueId residual_id = root_is_lhs ? cand->inputs[1] : cand->inputs[0];
+        const Value * r           = common_graph_value(graph, residual_id);
+        const Value * sum         = common_graph_value(graph, cand->output);
+        size_t        add_index   = 0;
+        if ((root_is_lhs || root_is_rhs) && r != nullptr && sum != nullptr && r->type == GGML_TYPE_F32 &&
+            sum->type == GGML_TYPE_F32 && r->contiguous && sum->contiguous && common_same_shape(*match.output, *r) &&
+            common_same_shape(*match.output, *sum) && graph.index().node_index(cand, add_index) &&
+            add_index < context.covered_nodes.size() && !context.covered_nodes[add_index]) {
+            add_node = cand;
+            residual = r;
+            output   = sum;
+        }
+    }
+
+    Dispatch dispatch;
+    if (add_node != nullptr) {
+        dispatch.kernel = make_kernel_specialization(kMulMatAddF32F32DecodeWave64Kernel);
+    } else {
+        dispatch.kernel = make_kernel_specialization(kMulMatF32F32DecodeWave64Kernel);
+    }
+    dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
+    dispatch.kernel.integer_parameters.emplace("input_size", match.input_size);
+    dispatch.kernel.integer_parameters.emplace("output_size", match.output_size);
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.token_capacity",
+                                               common_to_config_value(match.token_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.output_capacity",
+                                               common_to_config_value(match.output_size));
+    dispatch.kernel.compile_parameters.emplace(
+        "ggml.mul_mat_f32_f32_decode.weight_format",
+        common_to_config_value(common_mul_mat_format_config_value(match.weight_format)));
+    dispatch.bindings.push_back({ match.input->id, 0, match.input->byte_count });
+    dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count });
+    if (add_node != nullptr) {
+        dispatch.bindings.push_back({ residual->id, 0, residual->byte_count });
+    }
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    if (!append_covered_node_index_once(graph, context.covered_nodes, root, dispatch_match.covered_nodes) ||
+        (add_node != nullptr &&
+         !append_covered_node_index_once(graph, context.covered_nodes, add_node, dispatch_match.covered_nodes))) {
+        dispatch_match.covered_nodes.clear();
+        return false;
+    }
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
+}
+
 static bool match_mul_mat_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     CommonMulMatMatch match = common_match_mul_mat_any_format(context.graph, context.root_node, kMulMatF32F32WmmaKernel,
                                                              false, true, false, true, true);
@@ -2268,6 +2364,14 @@ registry.add({
         280,
         DispatchSource::Common,
         match_q5_k_symmetric_i8_prefill_dispatch,
+    });
+    registry.add({
+        "common.mul_mat.f32_f32_decode_tokens",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        291,
+        DispatchSource::Common,
+        match_decode_float_mul_mat_tokens_dispatch,
     });
     registry.add({
         "common.mul_mat_unary.f32_f32_wmma",
