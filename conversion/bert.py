@@ -18,6 +18,9 @@ from .base import ModelBase, SentencePieceTokenTypes, TextModel, gguf, jinja_str
 @ModelBase.example("BAAI/bge-small-en-v1.5", "dangvantuan/sentence-camembert-base")
 class BertModel(TextModel):
     model_arch = gguf.MODEL_ARCH.BERT
+    # BERT embedding models do not need the pooler; JinaBertV2Model overrides this because
+    # JinaBertForSequenceClassification applies JinaBertPooler (dense + tanh) before its classifier.
+    keep_pooler = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -96,8 +99,10 @@ class BertModel(TextModel):
         if name.endswith(".beta"):
             name = name[:-5] + ".bias"
 
-        # we are only using BERT for embeddings so we don't need the pooling layer
-        if name in ("embeddings.position_ids", "pooler.dense.weight", "pooler.dense.bias"):
+        # BERT embedding models don't need the pooling layer; Jina rerankers do (keep_pooler=True).
+        if name == "embeddings.position_ids":
+            return None
+        if not cls.keep_pooler and name in ("pooler.dense.weight", "pooler.dense.bias"):
             return None
 
         if name.startswith("cls.predictions"):
@@ -613,6 +618,9 @@ class XLMRobertaModel(BertModel):
 @ModelBase.example("jinaai/jina-embeddings-v2-base-en")
 class JinaBertV2Model(BertModel):
     model_arch = gguf.MODEL_ARCH.JINA_BERT_V2
+    # JinaBertForSequenceClassification uses JinaBertPooler (first token -> dense + tanh) before
+    # its linear classifier; the pooler tensor is required to reproduce the authors' scores.
+    keep_pooler = True
 
     def set_vocab(self):
         tokenizer_class = 'BertTokenizer'

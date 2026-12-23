@@ -927,6 +927,8 @@ struct llama_model {
     struct ggml_tensor * cls_out_b = nullptr;
     struct ggml_tensor * cls_norm  = nullptr;
     struct ggml_tensor * cls_norm_b = nullptr;
+    struct ggml_tensor * cls_pooler   = nullptr; // jina reranker pooler dense (before cls)
+    struct ggml_tensor * cls_pooler_b = nullptr;
 
     struct ggml_tensor * conv1d   = nullptr;
     struct ggml_tensor * conv1d_b = nullptr;
