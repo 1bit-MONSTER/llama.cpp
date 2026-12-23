@@ -2291,22 +2291,26 @@ ggml_tensor * llm_graph_context::build_ffn(
                     const float limit = hparams.swiglu_clamp_shexp[il];
                     constexpr float eps = 1e-6f;
                     if (limit > eps) {
-                        tmp = ggml_clamp(ctx0, tmp, -limit, limit);
-                        cb(tmp, "ffn_up_clamped", il);
-
-                        if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT ||
-                                (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0)) {
-                            cur = ggml_clamp(ctx0, cur, -INFINITY, limit);
-                            cb(cur, "ffn_gate_clamped", il);
-                            cur = ggml_swiglu_split(ctx0, cur, tmp);
+                        if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
+                            // DSV4/DSV4.1: keep the fused clamp op so the CPU graph matches the
+                            // reference clamp order and rounding (explicit clamp+split changed routing).
+                            cur = ggml_swiglu_clamp(ctx0, cur, tmp, limit);
                         } else {
                             tmp = ggml_clamp(ctx0, tmp, -limit, limit);
                             cb(tmp, "ffn_up_clamped", il);
-                            ggml_tensor * gate_act = ggml_silu(ctx0, cur);
-                            cb(gate_act, "ffn_silu", il);
-                            gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
-                            cb(gate_act, "ffn_silu_clamped", il);
-                            cur = ggml_mul(ctx0, gate_act, tmp);
+                            if (arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0)) {
+                                cur = ggml_clamp(ctx0, cur, -INFINITY, limit);
+                                cb(cur, "ffn_gate_clamped", il);
+                                cur = ggml_swiglu_split(ctx0, cur, tmp);
+                            } else {
+                                tmp = ggml_clamp(ctx0, tmp, -limit, limit);
+                                cb(tmp, "ffn_up_clamped", il);
+                                ggml_tensor * gate_act = ggml_silu(ctx0, cur);
+                                cb(gate_act, "ffn_silu", il);
+                                gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
+                                cb(gate_act, "ffn_silu_clamped", il);
+                                cur = ggml_mul(ctx0, gate_act, tmp);
+                            }
                         }
                         cb(cur, "ffn_swiglu_limited", il);
                         type_gate = LLM_FFN_SEQ;
@@ -2752,7 +2756,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                         const float limit = hparams.swiglu_clamp_exp[il];
                         constexpr float eps = 1e-6f;
                         if (limit > eps) {
-                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT ||
+                            if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
+                                // DSV4/DSV4.1: keep the fused clamp op so the CPU graph matches the
+                                // reference clamp order and rounding (explicit clamp+split changed routing).
+                                cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
+                            } else if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_GLM5_NEXT ||
                                     (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4 ||
                                     arch == LLM_ARCH_HY_V4_FLASH) {
                                 // [1bit] two CLAMP nodes and a split SwiGLU instead of ggml_swiglu_clamp: the HRX fused
