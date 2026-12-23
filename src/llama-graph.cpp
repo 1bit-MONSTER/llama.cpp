@@ -4804,7 +4804,20 @@ void llm_graph_context::build_pooling(
 
                 // classification head
                 // https://github.com/huggingface/transformers/blob/5af7d41e49bbfc8319f462eb45253dcb3863dfb7/src/transformers/models/roberta/modeling_roberta.py#L1566
-                if (cls) {
+                if (arch == LLM_ARCH_JINA_BERT_V2 && model.cls_pooler && cls) {
+                    // JinaBertForSequenceClassification authors' order: JinaBertPooler (dense + tanh
+                    // on the first token) then the linear classifier (no activation on the logit).
+                    // Old GGUFs without the pooler tensor keep the fallback path below.
+                    cur = build_lora_mm(model.cls_pooler, cur);
+                    if (model.cls_pooler_b) {
+                        cur = ggml_add(ctx0, cur, model.cls_pooler_b);
+                    }
+                    cur = ggml_unary(ctx0, cur, GGML_UNARY_OP_TANH);
+                    cur = build_lora_mm(cls, cur);
+                    if (cls_b) {
+                        cur = ggml_add(ctx0, cur, cls_b);
+                    }
+                } else if (cls) {
                     cur = build_lora_mm(cls, cur);
                     if (cls_b) {
                         cur = ggml_add(ctx0, cur, cls_b);

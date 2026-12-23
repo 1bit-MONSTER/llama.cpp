@@ -22,6 +22,11 @@ void llama_model_jina_bert_v2::load_arch_tensors(llama_model_loader & ml) {
 
     cls   = create_tensor(tn(LLM_TENSOR_CLS, "weight"), {n_embd, 1}, TENSOR_NOT_REQUIRED);
     cls_b = create_tensor(tn(LLM_TENSOR_CLS, "bias"),   {1},         TENSOR_NOT_REQUIRED);
+
+    // JinaBertForSequenceClassification: JinaBertPooler (dense + tanh on CLS) before the classifier.
+    // Optional: older GGUFs (and embedding-only conversions) omit it and fall back to cls + tanh.
+    cls_pooler   = create_tensor(tn(LLM_TENSOR_CLS_POOLER, "weight"), {n_embd, n_embd}, TENSOR_NOT_REQUIRED);
+    cls_pooler_b = create_tensor(tn(LLM_TENSOR_CLS_POOLER, "bias"),   {n_embd},         TENSOR_NOT_REQUIRED);
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i]; // JinaBertLayer
 

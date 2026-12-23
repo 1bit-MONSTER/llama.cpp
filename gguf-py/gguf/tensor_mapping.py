@@ -1968,6 +1968,10 @@ class TensorNameMap:
             "head.norm", # modern-bert
             "scorer.0",  # laya
         ),
+
+        MODEL_TENSOR.CLS_POOLER: (
+            "pooler.dense", # jina reranker (JinaBertPooler before classifier)
+        ),
         #############################################################################
 
         MODEL_TENSOR.CONVNEXT_DW: (

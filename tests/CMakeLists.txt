@@ -232,6 +232,17 @@ if (NOT WIN32)
             ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-gpt2-convert.py
         )
         set_tests_properties(test-gpt2-convert PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+        # Jina reranker: bert.pooler.dense is kept for jina-bert-v2 rerankers and the rank graph applies
+        # pooler dense + tanh on CLS before the classifier (falling back when the tensor is absent).
+        # Builds a tiny synthetic checkpoint, converts it in-process, and drives llama-server /v1/rerank.
+        llama_test_cmd(
+            ${Python3_EXECUTABLE}
+            NAME test-jina-reranker-pooler
+            ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-jina-reranker-pooler.py
+                 ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/llama-server
+        )
+        set_tests_properties(test-jina-reranker-pooler PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endif()
 
     llama_test_cmd(
