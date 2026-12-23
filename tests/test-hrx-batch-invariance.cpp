@@ -26,7 +26,8 @@
 // Coverage:
 //   MUL_MAT        F32, F16, BF16, Q4_K, Q5_K, Q6_K, Q8_0; K = 2048 and 5120; N = 256 (strict T<=8 rows)
 //   MUL_MAT_ADD    F32, F16, BF16, Q4_K, Q5_K, Q6_K, Q8_0; K = 2048; N = 256 (strict T<=8 rows)
-//   MUL_MAT_BATCHED Q8_0 DSV4 wo_a shape K=4096,N=1024,planes=8 and F16 K=2048,N=256,planes=8 (strict T<=8 rows)
+//   MUL_MAT_BATCHED Q8_0 DSV4 wo_a shape K=4096,N=1024,planes=8 (contiguous and permuted [K,planes,T] view),
+//   and F16 K=2048,N=256,planes=8 (Q8_0 strict T<=8 rows)
 //   MUL_MAT_ID     8 experts, top-2; K = 2048 and 5120; N = 256; same 5 weight types + IQ2_XXS/Q2_K;
 //                  DSV4-Flash MoE top-6 shape (K=4096,N=2048 IQ2_XXS gate/up and K=2048,N=4096 Q2_K down,
 //                  8 experts in place of 256 to bound test memory). HRX_BATCH_STRICT_MUL_MAT_ID=1 makes
@@ -371,14 +372,23 @@ int test_mul_mat_add(ggml_backend_t backend, bool strict_cpu, int & report_only)
 }
 
 // Batched (plane) MUL_MAT: weight [K,N,P], input [K,T,P] -> output [N,T,P]; each token/plane compared to T=1.
+// permuted=true builds the DSV4 wo_a activation layout: allocate [K, planes, T] and permute to [K, T, planes].
+// At T=1 the permuted view is contiguous; at T>1 it is row-strided, as in DeepSeek-V4's attention output.
 Status run_mul_mat_batched(ggml_backend_t backend, ggml_type type, int64_t K, int64_t N, int64_t P, int T,
-                           const std::vector<uint8_t> & wq, const std::vector<float> & x,
+                           bool permuted, const std::vector<uint8_t> & wq, const std::vector<float> & x,
                            std::vector<float> & out) {
     ggml_init_params ip = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(ip);
     if (!ctx) return Status::ComputeFailed;
     ggml_tensor * a = ggml_new_tensor_3d(ctx, type, K, N, P);
-    ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, T, P);
+    ggml_tensor * b = nullptr;
+    ggml_tensor * base = nullptr;
+    if (permuted) {
+        base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, P, T);
+        b = ggml_permute(ctx, base, 0, 2, 1, 3);
+    } else {
+        b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, T, P);
+    }
     ggml_tensor * c = ggml_mul_mat(ctx, a, b);
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, c);
@@ -386,7 +396,9 @@ Status run_mul_mat_batched(ggml_backend_t backend, ggml_type type, int64_t K, in
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
     if (!buf) { ggml_free(ctx); return Status::ComputeFailed; }
     ggml_backend_tensor_set(a, wq.data(), 0, wq.size());
-    ggml_backend_tensor_set(b, x.data(), 0, x.size() * sizeof(float));
+    // x is in the backing tensor's memory order: contiguous [K, T, P] when not permuted, and [K, P, T]
+    // for the permuted case (the caller packs xIn[k + K*(p + P*t)] = logical x[k, t, p]).
+    ggml_backend_tensor_set(base != nullptr ? base : b, x.data(), 0, x.size() * sizeof(float));
     const bool ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
     if (ok) {
         out.resize(static_cast<size_t>(N * T * P));
@@ -398,10 +410,11 @@ Status run_mul_mat_batched(ggml_backend_t backend, ggml_type type, int64_t K, in
 }
 
 int test_mul_mat_batched(ggml_backend_t backend, bool strict_cpu, int & report_only) {
-    struct Case { ggml_type type; int64_t K, N, P; };
+    struct Case { ggml_type type; int64_t K, N, P; bool permuted; bool strict; };
     const Case cases[] = {
-        { GGML_TYPE_Q8_0, 4096, 1024, 8 },
-        { GGML_TYPE_F16,  2048,  256, 8 },
+        { GGML_TYPE_Q8_0, 4096, 1024, 8, false, true  },
+        { GGML_TYPE_Q8_0, 4096, 1024, 8, true,  true  },
+        { GGML_TYPE_F16,  2048,  256, 8, false, false },
     };
     const bool strict_env = std::getenv("HRX_BATCH_STRICT_KQUANT") != nullptr;
     int failures = 0;
@@ -424,12 +437,12 @@ int test_mul_mat_batched(ggml_backend_t backend, bool strict_cpu, int & report_o
                     b1[static_cast<size_t>(p * K + k)] = x[static_cast<size_t>(k + K * (t + kMaxT * p))];
                 }
             }
-            ref_status = run_mul_mat_batched(backend, c.type, K, N, P, 1, wq, b1, refs[t]);
+            ref_status = run_mul_mat_batched(backend, c.type, K, N, P, 1, c.permuted, wq, b1, refs[t]);
             if (ref_status != Status::Ok) break;
         }
         char shape[96];
-        std::snprintf(shape, sizeof(shape), "K=%lld,N=%lld,P=%lld", static_cast<long long>(K),
-                      static_cast<long long>(N), static_cast<long long>(P));
+        std::snprintf(shape, sizeof(shape), "K=%lld,N=%lld,P=%lld%s", static_cast<long long>(K),
+                      static_cast<long long>(N), static_cast<long long>(P), c.permuted ? ",permute" : "");
         for (int T : kTList) {
             if (ref_status == Status::Unsupported) { print_unsupported("MUL_MAT_BATCHED", ggml_type_name(c.type), shape, T); ++failures; continue; }
             if (ref_status != Status::Ok) {
@@ -445,8 +458,21 @@ int test_mul_mat_batched(ggml_backend_t backend, bool strict_cpu, int & report_o
                     }
                 }
             }
+            std::vector<float> xIn = xT;
+            if (c.permuted) {
+                // The backing [K, planes, T] tensor stores base[k + K*(p + P*t)] = xT[k + K*(t + T*p)].
+                xIn.assign(static_cast<size_t>(K * T * P), 0.0f);
+                for (int64_t p = 0; p < P; ++p) {
+                    for (int t = 0; t < T; ++t) {
+                        for (int64_t k = 0; k < K; ++k) {
+                            xIn[static_cast<size_t>(k + K * (p + P * t))] =
+                                xT[static_cast<size_t>(k + K * (t + T * p))];
+                        }
+                    }
+                }
+            }
             std::vector<float> got;
-            const Status st = run_mul_mat_batched(backend, c.type, K, N, P, T, wq, xT, got);
+            const Status st = run_mul_mat_batched(backend, c.type, K, N, P, T, c.permuted, wq, xIn, got);
             if (st != Status::Ok) {
                 std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT_BATCHED",
                             ggml_type_name(c.type), shape, T, "-", "-", "-", "-");
@@ -470,7 +496,7 @@ int test_mul_mat_batched(ggml_backend_t backend, bool strict_cpu, int & report_o
                 }
             }
             record_row("MUL_MAT_BATCHED", ggml_type_name(c.type), shape, T, all, strict_cpu, failures, report_only,
-                       strict_env && T <= 8);
+                       strict_env && c.strict && T <= 8);
         }
     }
     return failures;

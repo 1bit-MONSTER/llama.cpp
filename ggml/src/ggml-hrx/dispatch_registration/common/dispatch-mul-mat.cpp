@@ -1947,18 +1947,82 @@ static bool match_batched_decode_mul_mat_dispatch(const DispatchMatchContext & c
 
 // Batched dense MUL_MAT at T=2..8 (e.g. DeepSeek-V4's grouped attention output wo_a [K,N,planes] with
 // [K,T,planes] activations): the multi-token path took the f16-staged WMMA batched kernel while T=1
-// took the decode kernel per plane, so a speculative verify batch differed from T=1. Emit the decode
-// kernel once per plane with the full token capacity; its body is per-token, so T=2..8 matches T=1.
+// took the decode kernel per plane, so a speculative verify batch differed from T=1. DeepSeek-V4's
+// activation is also a permuted view of the [K,planes,T] attention output: contiguous at T=1 (so T=1
+// stays on HRX) and row-padded/non-contiguous at T>1. Emit one decode-kernel dispatch per (plane, token)
+// with token_count=1, binding each token row by its own stride and sharing the per-plane weight; this is
+// the exact T=1 arithmetic whether the activation is contiguous or a row-strided view.
 static bool match_batched_decode_tokens_mul_mat_dispatch(const DispatchMatchContext & context,
                                                          DispatchMatch &              dispatch_match) {
     CommonMulMatMatch match = common_match_mul_mat_any_format(context.graph, context.root_node,
-                                                              kMulMatF32F32DecodeWave64Kernel, false, true, true);
+                                                              kMulMatF32F32DecodeWave64Kernel, false, true, true, true);
     if (!match.matched() || match.plane_count < 2 || match.token_count < 2 || match.token_count > 8 ||
+        match.weight->type == GGML_TYPE_F16 || match.weight->type == GGML_TYPE_BF16 ||
         decode_matvec_format_refused(match.weight_format) ||
         !common_is_supported_dense_decode_output_size(match.weight_format, match.input_size, match.output_size)) {
         return false;
     }
-    return build_batched_mul_mat_dispatch(context, match, dispatch_match, true);
+    const Value & input  = *match.input;
+    const Value & output = *match.output;
+    const Value & weight = *match.weight;
+    const size_t input_row_bytes  = static_cast<size_t>(match.input_size) * sizeof(float);
+    const size_t output_row_bytes = static_cast<size_t>(match.output_size) * sizeof(float);
+    if (input.nb[0] != sizeof(float) || input.nb[1] < input_row_bytes ||
+        output.nb[0] != sizeof(float) || output.nb[1] < output_row_bytes) {
+        return false;
+    }
+    // Validate every row binding lies inside its value's own byte span, including a permuted activation
+    // whose row stride and plane stride can be larger than the row itself (the T=1 graph is contiguous,
+    // but the same node at T>1 carries the [K, planes, T] storage layout with rows T apart).
+    for (int64_t plane = 0; plane < match.plane_count; ++plane) {
+        const size_t input_plane  = common_plane_offset(input, plane);
+        const size_t output_plane = common_plane_offset(output, plane);
+        size_t weight_offset = 0;
+        if (match.batched_weight) {
+            weight_offset = common_plane_offset(weight, plane);
+        }
+        if (weight_offset > weight.byte_count) {
+            return false;
+        }
+        for (int64_t t = 0; t < match.token_count; ++t) {
+            const size_t in_off  = input_plane + static_cast<size_t>(t) * input.nb[1];
+            const size_t out_off = output_plane + static_cast<size_t>(t) * output.nb[1];
+            if (in_off > input.byte_count || input_row_bytes > input.byte_count - in_off ||
+                out_off > output.byte_count || output_row_bytes > output.byte_count - out_off) {
+                return false;
+            }
+        }
+    }
+
+    for (int64_t plane = 0; plane < match.plane_count; ++plane) {
+        const size_t input_plane  = common_plane_offset(input, plane);
+        const size_t output_plane = common_plane_offset(output, plane);
+        const size_t weight_offset = match.batched_weight ? common_plane_offset(weight, plane) : 0;
+        const size_t weight_bytes  = weight.byte_count - weight_offset;
+        for (int64_t t = 0; t < match.token_count; ++t) {
+            Dispatch dispatch;
+            dispatch.kernel = make_kernel_specialization(kMulMatF32F32DecodeWave64Kernel);
+            dispatch.kernel.integer_parameters.emplace("token_count", 1);
+            dispatch.kernel.integer_parameters.emplace("input_size", match.input_size);
+            dispatch.kernel.integer_parameters.emplace("output_size", match.output_size);
+            dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.token_capacity", "1");
+            dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.output_capacity",
+                                                       common_to_config_value(match.output_size));
+            dispatch.kernel.compile_parameters.emplace(
+                "ggml.mul_mat_f32_f32_decode.weight_format",
+                common_to_config_value(common_mul_mat_format_config_value(match.weight_format)));
+            dispatch.bindings.push_back({ match.input->id,
+                                          input_plane + static_cast<size_t>(t) * input.nb[1],
+                                          input_row_bytes });
+            dispatch.bindings.push_back({ match.weight->id, weight_offset, weight_bytes });
+            dispatch.bindings.push_back({ match.output->id,
+                                          output_plane + static_cast<size_t>(t) * output.nb[1],
+                                          output_row_bytes });
+            dispatch_match.dispatches.push_back(std::move(dispatch));
+        }
+    }
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    return true;
 }
 
 // engine#3721: a batched decode matvec is one independent 128x128 matvec per plane, and the per-plane loop above turns
