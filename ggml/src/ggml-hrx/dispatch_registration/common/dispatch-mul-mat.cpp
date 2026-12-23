@@ -13,6 +13,7 @@
 #include "dispatch-mul-mat-iq3-xxs.h"
 #include "dispatch-mul-mat-rocmfp4.h"
 #include "dispatch-mul-mat-tail.h"
+#include "rope-claim-params.h"
 #include "dispatch_registration/immutable-program-resource.h"
 #include "iq-codebook-resource.h"
 #include "ggml.h"
@@ -2041,7 +2042,21 @@ static bool match_decode_float_mul_mat_tokens_dispatch(const DispatchMatchContex
     }
     // Leave dense SwiGLU/paired-GLU patterns to their fused matcher (priority 290) and attention QKV
     // postprocess (ROPE / SET_ROWS through layout aliases) to its fused matcher (priority 210): this family is
-    // plain MUL_MAT (+ optional one residual ADD), not those fused pairs.
+    // plain MUL_MAT (+ optional one residual ADD), not those fused pairs. A ROPE whose parameters that fusion
+    // declines (for example a partial rotation, n_dims < head_size) is not claimed by it, so this plain matcher
+    // takes the projection and leaves the ROPE node in the graph, matching the T=1 decode + separate ROPE path.
+    auto rope_would_use_attention_fusion = [&](const GraphNode & rope) {
+        if (rope.op != GGML_OP_ROPE || rope.inputs.empty()) {
+            return false;
+        }
+        const Value * in = common_graph_value(graph, rope.inputs[0]);
+        const RopeParams * params = op_params_as<RopeParams>(rope.params);
+        if (in == nullptr || params == nullptr || in->ne[0] < 4 || in->ne[0] > 1024 || in->ne[0] % 4 != 0 ||
+            in->ne[1] < 1 || in->ne[1] > 64) {
+            return false;
+        }
+        return rope_params_supported_by_attention_fusion(*params, in->ne[0]);
+    };
     std::vector<ValueId> pending = { root->output };
     for (int depth = 0; depth < 4 && !pending.empty(); ++depth) {
         std::vector<ValueId> next;
@@ -2050,7 +2065,10 @@ static bool match_decode_float_mul_mat_tokens_dispatch(const DispatchMatchContex
                 if (consumer == nullptr) {
                     continue;
                 }
-                if (consumer->op == GGML_OP_GLU || consumer->op == GGML_OP_ROPE || consumer->op == GGML_OP_SET_ROWS) {
+                if (consumer->op == GGML_OP_GLU || consumer->op == GGML_OP_SET_ROWS) {
+                    return false;
+                }
+                if (consumer->op == GGML_OP_ROPE && rope_would_use_attention_fusion(*consumer)) {
                     return false;
                 }
                 if (is_layout_alias_node(graph, *consumer) && !consumer->inputs.empty()) {
