@@ -175,7 +175,7 @@ static bool llama_rs_replay_supported(const llama_model & model, uint32_t n_rs_s
 
 // [1bit] archs whose builders still have the snapshot rollback form (delta-net-base build_conv_state_snapshots and
 // build_recurrent_attn_snapshots): they use it where a device declines the replay form.
-// KDA archs (KIMI_K3, KIMI_K31, GLM5_NEXT, BAILINGMOE3, RAON1_MINI) have no snapshot form and keep replay: on HRX their 10-source GDN nodes run on the CPU.
+// KDA archs (KIMI_K3, KIMI_K31, GLM5_NEXT, BAILINGMOE3, RAON1_MINI) have no snapshot form and keep replay: on HRX the 128-wide ones are served by llm.gated_delta_net.kda_f32_head128 (replay kernel); other widths, and q / k with fewer heads than v, run on the CPU.
 static bool llama_arch_has_rs_snapshots(llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_QWEN35:
