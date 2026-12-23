@@ -92,7 +92,7 @@ def expected_score(with_pooler: bool) -> float:
     return math.tanh(sum(CLS_W[i] * V[i] for i in range(H)) + CLS_B)
 
 
-def make_checkpoint(ckpt: Path) -> None:
+def make_checkpoint(ckpt: Path, include_classifier: bool = True) -> None:
     ckpt.mkdir(parents=True, exist_ok=True)
     tok = Tokenizer(models.BPE(vocab=VOCAB, merges=[("h", "e")]))
     tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -134,9 +134,10 @@ def make_checkpoint(ckpt: Path) -> None:
         "bert.embeddings.LayerNorm.bias": z(H),
         "bert.pooler.dense.weight": torch.diag(torch.tensor(POOLER_W, dtype=torch.float32)),
         "bert.pooler.dense.bias": torch.tensor(POOLER_B, dtype=torch.float32),
-        "classifier.weight": torch.tensor([CLS_W], dtype=torch.float32),
-        "classifier.bias": torch.tensor([CLS_B], dtype=torch.float32),
     }
+    if include_classifier:
+        tensors["classifier.weight"] = torch.tensor([CLS_W], dtype=torch.float32)
+        tensors["classifier.bias"] = torch.tensor([CLS_B], dtype=torch.float32)
     p = "bert.encoder.layer.0."
     for nm, shape in [
         ("attention.self.query.weight", (H, H)), ("attention.self.query.bias", (H,)),
@@ -257,6 +258,18 @@ def main() -> int:
         check(old_score is not None and abs(old_score - want_old) < 1e-3,
               "without pooler: old path tanh(classifier(CLS)) is preserved",
               f"got {old_score!r}, want {want_old:.6f}")
+
+        # Embedding-only jina-bert-v2 checkpoints carry pooler.dense but no classifier. Emitting
+        # cls.pooler.* there changes their bytes and makes the GGUFs unloadable on older builds.
+        emb_ckpt = tmp / "tiny-jina-embed"
+        make_checkpoint(emb_ckpt, include_classifier=False)
+        emb_gguf = tmp / "embedding-only.gguf"
+        convert(emb_ckpt, emb_gguf, None)
+        emb_names = tensor_names(emb_gguf)
+        check("cls.pooler.weight" not in emb_names and "cls.pooler.bias" not in emb_names,
+              "embedding-shaped checkpoint emits no cls.pooler.* tensors", str(sorted(emb_names)))
+        check("cls.weight" not in emb_names and "cls.bias" not in emb_names,
+              "embedding-shaped checkpoint has no classifier tensors", str(sorted(emb_names)))
     print(f"test-jina-reranker-pooler: {'ok' if not FAILS else str(len(FAILS)) + ' failure(s)'}")
     return 0 if not FAILS else 1
 

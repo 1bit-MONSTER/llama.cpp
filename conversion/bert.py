@@ -622,6 +622,22 @@ class JinaBertV2Model(BertModel):
     # its linear classifier; the pooler tensor is required to reproduce the authors' scores.
     keep_pooler = True
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Embedding-only jina-bert-v2 checkpoints (jina-embeddings-v2) also carry pooler.dense
+        # but never use it. Emitting cls.pooler.* there changes their bytes and makes the GGUFs
+        # unloadable on builds without the tensor, so keep the pooler only for rerankers
+        # (checkpoints that actually carry a classifier).
+        has_classifier = any(
+            name.endswith(("classifier.weight", "classifier.bias"))
+            for name in self._source_tensor_names
+        )
+        if not has_classifier:
+            for src, dst in list(self._source_tensor_names.items()):
+                if dst and "pooler.dense." in dst:
+                    self.model_tensors.pop(dst, None)
+                    self._source_tensor_names[src] = None
+
     def set_vocab(self):
         tokenizer_class = 'BertTokenizer'
         with open(self.dir_model / "tokenizer_config.json", "r", encoding="utf-8") as f:
