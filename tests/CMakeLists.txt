@@ -407,6 +407,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
     llama_build_and_test(test-llama-archs.cpp)
+    llama_test(test-llama-archs NAME test-dsv4-swiglu-clamp LABEL "main behavior" ARGS --check-dsv4-swiglu)
     # the no-device arm for test-llama-archs' parent-side classification: a child that prints the registry message
     # AND exits non-zero must count as a failure, not a skip (BACKLOG 12-12, cl-review, follow-up to fork#636)
     llama_build_and_test(test-llama-archs-classify.cpp)
