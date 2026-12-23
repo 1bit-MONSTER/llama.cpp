@@ -1945,6 +1945,22 @@ static bool match_batched_decode_mul_mat_dispatch(const DispatchMatchContext & c
     return build_batched_mul_mat_dispatch(context, match, dispatch_match, true);
 }
 
+// Batched dense MUL_MAT at T=2..8 (e.g. DeepSeek-V4's grouped attention output wo_a [K,N,planes] with
+// [K,T,planes] activations): the multi-token path took the f16-staged WMMA batched kernel while T=1
+// took the decode kernel per plane, so a speculative verify batch differed from T=1. Emit the decode
+// kernel once per plane with the full token capacity; its body is per-token, so T=2..8 matches T=1.
+static bool match_batched_decode_tokens_mul_mat_dispatch(const DispatchMatchContext & context,
+                                                         DispatchMatch &              dispatch_match) {
+    CommonMulMatMatch match = common_match_mul_mat_any_format(context.graph, context.root_node,
+                                                              kMulMatF32F32DecodeWave64Kernel, false, true, true);
+    if (!match.matched() || match.plane_count < 2 || match.token_count < 2 || match.token_count > 8 ||
+        decode_matvec_format_refused(match.weight_format) ||
+        !common_is_supported_dense_decode_output_size(match.weight_format, match.input_size, match.output_size)) {
+        return false;
+    }
+    return build_batched_mul_mat_dispatch(context, match, dispatch_match, true);
+}
+
 // engine#3721: a batched decode matvec is one independent 128x128 matvec per plane, and the per-plane loop above turns
 // each of them into its own dispatch: 10 dispatches of a 64-workgroup grid per cca_conv_grp node, 880 per ZAYA token,
 // 4.2 us and 19 GB/s each (8.5% of the streaming roof) because one small grid cannot fill the machine, plus one launch
@@ -2414,6 +2430,14 @@ registry.add({
         82,
         DispatchSource::Common,
         match_batched_mul_mat_dispatch,
+    });
+    registry.add({
+        "common.mul_mat.f32_f32_decode_batched_tokens",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        87,
+        DispatchSource::Common,
+        match_batched_decode_tokens_mul_mat_dispatch,
     });
     registry.add({
         "common.mul_mat.f32_f32_decode_planes",
