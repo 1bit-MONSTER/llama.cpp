@@ -26,6 +26,7 @@
 // Coverage:
 //   MUL_MAT        F32, F16, BF16, Q4_K, Q5_K, Q6_K, Q8_0; K = 2048 and 5120; N = 256 (strict T<=8 rows)
 //   MUL_MAT_ADD    F32, F16, BF16, Q4_K, Q5_K, Q6_K, Q8_0; K = 2048; N = 256 (strict T<=8 rows)
+//   MUL_MAT_BATCHED Q8_0 DSV4 wo_a shape K=4096,N=1024,planes=8 and F16 K=2048,N=256,planes=8 (strict T<=8 rows)
 //   MUL_MAT_ID     8 experts, top-2; K = 2048 and 5120; N = 256; same 5 weight types + IQ2_XXS/Q2_K;
 //                  DSV4-Flash MoE top-6 shape (K=4096,N=2048 IQ2_XXS gate/up and K=2048,N=4096 Q2_K down,
 //                  8 experts in place of 256 to bound test memory). HRX_BATCH_STRICT_MUL_MAT_ID=1 makes
@@ -364,6 +365,112 @@ int test_mul_mat_add(ggml_backend_t backend, bool strict_cpu, int & report_only)
             }
             record_row("MUL_MAT_ADD", ggml_type_name(type), shape, T, all, strict_cpu, failures, report_only,
                        strict_kquant && T <= 8);
+        }
+    }
+    return failures;
+}
+
+// Batched (plane) MUL_MAT: weight [K,N,P], input [K,T,P] -> output [N,T,P]; each token/plane compared to T=1.
+Status run_mul_mat_batched(ggml_backend_t backend, ggml_type type, int64_t K, int64_t N, int64_t P, int T,
+                           const std::vector<uint8_t> & wq, const std::vector<float> & x,
+                           std::vector<float> & out) {
+    ggml_init_params ip = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) return Status::ComputeFailed;
+    ggml_tensor * a = ggml_new_tensor_3d(ctx, type, K, N, P);
+    ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, T, P);
+    ggml_tensor * c = ggml_mul_mat(ctx, a, b);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, c);
+    if (!ggml_backend_supports_op(backend, c)) { ggml_free(ctx); return Status::Unsupported; }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buf) { ggml_free(ctx); return Status::ComputeFailed; }
+    ggml_backend_tensor_set(a, wq.data(), 0, wq.size());
+    ggml_backend_tensor_set(b, x.data(), 0, x.size() * sizeof(float));
+    const bool ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+    if (ok) {
+        out.resize(static_cast<size_t>(N * T * P));
+        ggml_backend_tensor_get(c, out.data(), 0, out.size() * sizeof(float));
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok ? Status::Ok : Status::ComputeFailed;
+}
+
+int test_mul_mat_batched(ggml_backend_t backend, bool strict_cpu, int & report_only) {
+    struct Case { ggml_type type; int64_t K, N, P; };
+    const Case cases[] = {
+        { GGML_TYPE_Q8_0, 4096, 1024, 8 },
+        { GGML_TYPE_F16,  2048,  256, 8 },
+    };
+    const bool strict_env = std::getenv("HRX_BATCH_STRICT_KQUANT") != nullptr;
+    int failures = 0;
+    uint32_t seed = 1601;
+    for (const Case & c : cases) {
+        const int64_t K = c.K, N = c.N, P = c.P;
+        std::mt19937 rng(seed++);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> w(static_cast<size_t>(K * N * P));
+        for (float & v : w) v = dist(rng);
+        const std::vector<uint8_t> wq = quantize_weights(c.type, w, K, N * P);
+        std::vector<float> x(static_cast<size_t>(K * kMaxT * P));
+        for (float & v : x) v = dist(rng);
+        std::vector<std::vector<float>> refs(kMaxT);
+        Status ref_status = Status::Ok;
+        for (int t = 0; t < kMaxT; ++t) {
+            std::vector<float> b1(static_cast<size_t>(K * P));
+            for (int64_t p = 0; p < P; ++p) {
+                for (int64_t k = 0; k < K; ++k) {
+                    b1[static_cast<size_t>(p * K + k)] = x[static_cast<size_t>(k + K * (t + kMaxT * p))];
+                }
+            }
+            ref_status = run_mul_mat_batched(backend, c.type, K, N, P, 1, wq, b1, refs[t]);
+            if (ref_status != Status::Ok) break;
+        }
+        char shape[96];
+        std::snprintf(shape, sizeof(shape), "K=%lld,N=%lld,P=%lld", static_cast<long long>(K),
+                      static_cast<long long>(N), static_cast<long long>(P));
+        for (int T : kTList) {
+            if (ref_status == Status::Unsupported) { print_unsupported("MUL_MAT_BATCHED", ggml_type_name(c.type), shape, T); ++failures; continue; }
+            if (ref_status != Status::Ok) {
+                std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT_BATCHED",
+                            ggml_type_name(c.type), shape, T, "-", "-", "-", "-");
+                ++failures; continue;
+            }
+            std::vector<float> xT(static_cast<size_t>(K * T * P));
+            for (int64_t p = 0; p < P; ++p) {
+                for (int t = 0; t < T; ++t) {
+                    for (int64_t k = 0; k < K; ++k) {
+                        xT[static_cast<size_t>(k + K * (t + T * p))] = x[static_cast<size_t>(k + K * (t + kMaxT * p))];
+                    }
+                }
+            }
+            std::vector<float> got;
+            const Status st = run_mul_mat_batched(backend, c.type, K, N, P, T, wq, xT, got);
+            if (st != Status::Ok) {
+                std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT_BATCHED",
+                            ggml_type_name(c.type), shape, T, "-", "-", "-", "-");
+                ++failures; continue;
+            }
+            Diff all;
+            for (int t = 0; t < T; ++t) {
+                for (int64_t p = 0; p < P; ++p) {
+                    for (int64_t n = 0; n < N; ++n) {
+                        const float g = got[static_cast<size_t>(n + N * (t + T * p))];
+                        const float r = refs[t][static_cast<size_t>(p * N + n)];
+                        Diff d;
+                        if (!std::isfinite(g) || !std::isfinite(r)) { d.nonfinite = 1; d.ndiff = 1; d.max_abs = INFINITY; d.max_rel = INFINITY; }
+                        else {
+                            d.max_abs = std::fabs(g - r);
+                            d.max_rel = d.max_abs / std::max<double>(std::fabs(r), 1e-6);
+                            d.ndiff = (g != r) ? 1 : 0;
+                        }
+                        merge_diff(all, d);
+                    }
+                }
+            }
+            record_row("MUL_MAT_BATCHED", ggml_type_name(c.type), shape, T, all, strict_cpu, failures, report_only,
+                       strict_env && T <= 8);
         }
     }
     return failures;
@@ -745,6 +852,7 @@ int main(int argc, char ** argv) {
     int report_only = 0;
     failures += test_mul_mat(backend, strict_cpu, report_only);
     failures += test_mul_mat_add(backend, strict_cpu, report_only);
+    failures += test_mul_mat_batched(backend, strict_cpu, report_only);
     failures += test_mul_mat_id(backend, strict_cpu, report_only);
     failures += test_mul_mat_id_dsv4(backend, strict_cpu, report_only);
     failures += test_flash_attn(backend, strict_cpu, report_only);
