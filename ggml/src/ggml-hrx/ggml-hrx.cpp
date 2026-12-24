@@ -2291,7 +2291,10 @@ static bool device_supports_op(ggml_backend_dev_t device, const ggml_tensor * op
     }
     // The replay form of GATED_DELTA_NET (src[6..9], upstream #31669) has no HRX dispatch: every matcher takes the
     // 6-source form. llama_context asks this to keep the snapshot rollback for qwen35 / qwen35moe on HRX.
-    if (op->op == GGML_OP_GATED_DELTA_NET && op->src[6] != nullptr) {
+    // [1bit] The per-channel-gate (KDA, glm5-next) replay form has one: llm.gated_delta_net.kda_f32_head128 serves it,
+    // so only the scalar-gate replay is declined here and the registry decides the KDA node.
+    if (op->op == GGML_OP_GATED_DELTA_NET && op->src[6] != nullptr &&
+        !(op->src[3] != nullptr && op->src[2] != nullptr && op->src[3]->ne[0] > 1 && op->src[3]->ne[0] == op->src[2]->ne[0])) {
         return false;
     }
     // FLASH_ATTN_EXT with an attention bias (src[6], indexed by src[7]: ggml_flash_attn_ext_set_bias, v1.1.1) has no

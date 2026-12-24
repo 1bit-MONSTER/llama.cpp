@@ -904,6 +904,9 @@
   },
   {
    "path": "ops/cumsum_f32.loom"
+  },
+  {
+   "path": "ops/gated_delta_net_kda_f32.loom"
   }
  ],
  "exports": [
@@ -16796,6 +16799,264 @@
     "mode": "direct",
     "primary_sources": [
      "ops/cumsum_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "llm_gated_delta_net_kda_f32_head128",
+   "family": "loom_libs",
+   "symbol": "llm_gated_delta_net_kda_f32_head128",
+   "source": "ops/gated_delta_net_kda_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "heads",
+     "type": "index"
+    },
+    {
+     "name": "seqs",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "heads",
+     "type": "index"
+    },
+    {
+     "name": "seqs",
+     "type": "index"
+    },
+    {
+     "name": "tokens",
+     "type": "index"
+    },
+    {
+     "name": "q_stride1",
+     "type": "index"
+    },
+    {
+     "name": "q_stride2",
+     "type": "index"
+    },
+    {
+     "name": "q_stride3",
+     "type": "index"
+    },
+    {
+     "name": "q_span",
+     "type": "index"
+    },
+    {
+     "name": "k_stride1",
+     "type": "index"
+    },
+    {
+     "name": "k_stride2",
+     "type": "index"
+    },
+    {
+     "name": "k_stride3",
+     "type": "index"
+    },
+    {
+     "name": "k_span",
+     "type": "index"
+    },
+    {
+     "name": "v_stride1",
+     "type": "index"
+    },
+    {
+     "name": "v_stride2",
+     "type": "index"
+    },
+    {
+     "name": "v_stride3",
+     "type": "index"
+    },
+    {
+     "name": "v_span",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "q",
+    "k",
+    "v",
+    "g",
+    "beta",
+    "state_in",
+    "dst"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read",
+    "read",
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/gated_delta_net_kda_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "llm_gated_delta_net_kda_replay_f32_head128",
+   "family": "loom_libs",
+   "symbol": "llm_gated_delta_net_kda_replay_f32_head128",
+   "source": "ops/gated_delta_net_kda_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "heads",
+     "type": "index"
+    },
+    {
+     "name": "seqs",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "heads",
+     "type": "index"
+    },
+    {
+     "name": "seqs",
+     "type": "index"
+    },
+    {
+     "name": "tokens",
+     "type": "index"
+    },
+    {
+     "name": "n_pend",
+     "type": "index"
+    },
+    {
+     "name": "keep",
+     "type": "index"
+    },
+    {
+     "name": "q_stride1",
+     "type": "index"
+    },
+    {
+     "name": "q_stride2",
+     "type": "index"
+    },
+    {
+     "name": "q_stride3",
+     "type": "index"
+    },
+    {
+     "name": "q_span",
+     "type": "index"
+    },
+    {
+     "name": "k_stride1",
+     "type": "index"
+    },
+    {
+     "name": "k_stride2",
+     "type": "index"
+    },
+    {
+     "name": "k_stride3",
+     "type": "index"
+    },
+    {
+     "name": "k_span",
+     "type": "index"
+    },
+    {
+     "name": "v_stride1",
+     "type": "index"
+    },
+    {
+     "name": "v_stride2",
+     "type": "index"
+    },
+    {
+     "name": "v_stride3",
+     "type": "index"
+    },
+    {
+     "name": "v_span",
+     "type": "index"
+    },
+    {
+     "name": "pk_stride1",
+     "type": "index"
+    },
+    {
+     "name": "pk_stride2",
+     "type": "index"
+    },
+    {
+     "name": "pk_stride3",
+     "type": "index"
+    },
+    {
+     "name": "pk_span",
+     "type": "index"
+    },
+    {
+     "name": "pv_stride1",
+     "type": "index"
+    },
+    {
+     "name": "pv_stride2",
+     "type": "index"
+    },
+    {
+     "name": "pv_stride3",
+     "type": "index"
+    },
+    {
+     "name": "pv_span",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "q",
+    "k",
+    "v",
+    "g",
+    "beta",
+    "state_in",
+    "pend_k",
+    "pend_v",
+    "pend_gb",
+    "n_rep_in",
+    "dst"
+   ],
+   "binding_access": [
+    "read",
+    "read",
+    "read",
+    "read",
+    "read",
+    "read",
+    "read",
+    "read",
+    "read",
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/gated_delta_net_kda_f32.loom"
     ],
     "library_sources": []
    },
