@@ -1,4 +1,7 @@
 #include "llama-model-loader.h"
+#include "llama-hrx-admission.h"
+#include "ggml-hrx/mul-mat-id-admission.h"
+#include <cstdlib>
 #include "llama-ds4-compat.h"
 
 #include "llama-ciru-old43.h"
@@ -604,20 +607,7 @@ llama_model_loader::llama_model_loader(
         // so we build a unified tensors index for weights.
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
             std::string tensor_name = std::string(cur->name);
-            // ROCmFP4/ROCmFPX tensors have a CPU reference dequant but no vec_dot, so a model that carries
-            // them cannot be computed anywhere yet. Refuse it here with a name, not later with a placement
-            // error or a NULL vec_dot (engine#3851).
             llama_ciru_refuse_old43(ctx, cur);
-            if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
-                // the codes stay in place: the HRX backend computes these types with the
-                // kernel-corpus mul_mat_vec_rocmfp4_f32 kernel; --dequant-rocmfp4 f16 is the
-                // fallback for a backend without it (engine#3851)
-                has_rocmfp4 = true;
-                if (rocmfp4_dequant != 0) {
-                    rocmfp4_src_bytes += ggml_nbytes(cur);
-                    rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
-                }
-            }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
@@ -630,7 +620,6 @@ llama_model_loader::llama_model_loader(
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", tensor_name.c_str()));
             }
         }
-        prepare_rocmfp4_load();
         auto paths = splits;
         uint16_t n_split = 0;
         size_t n_backbone = 1;
@@ -825,20 +814,7 @@ llama_model_loader::llama_model_loader(
         // Save tensors data offset info of the main file.
         for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
             std::string tensor_name = std::string(cur->name);
-            // ROCmFP4/ROCmFPX tensors have a CPU reference dequant but no vec_dot, so a model that carries
-            // them cannot be computed anywhere yet. Refuse it here with a name, not later with a placement
-            // error or a NULL vec_dot (engine#3851).
             llama_ciru_refuse_old43(ctx, cur);
-            if (cur->type == GGML_TYPE_Q4_0_ROCMFP4 || cur->type == GGML_TYPE_Q4_0_ROCMFP4_FAST) {
-                // the codes stay in place: the HRX backend computes these types with the
-                // kernel-corpus mul_mat_vec_rocmfp4_f32 kernel; --dequant-rocmfp4 f16 is the
-                // fallback for a backend without it (engine#3851)
-                has_rocmfp4 = true;
-                if (rocmfp4_dequant != 0) {
-                    rocmfp4_src_bytes += ggml_nbytes(cur);
-                    rocmfp4_f16_bytes += ggml_nelements(cur) * sizeof(ggml_fp16_t);
-                }
-            }
             // make sure there is no duplicated tensor names
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
@@ -851,12 +827,12 @@ llama_model_loader::llama_model_loader(
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", tensor_name.c_str()));
             }
         }
-        prepare_rocmfp4_load();
     } else {
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
     }
 
+    prepare_rocmfp4_load();
     prepare_c1_load();
 
     n_kv      = gguf_get_n_kv(metadata);
@@ -1623,8 +1599,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     // --dequant-rocmfp4 f16: these types have a dequantiser and no vec_dot, so the model can only run if the
     // weights are materialised as F16. The tensor is created at the target type here; its data is converted
     // in load_all_data (a real copy, never a mapping).
-    if (rocmfp4_dequant == 1 &&
-            (t_meta.type == GGML_TYPE_Q4_0_ROCMFP4 || t_meta.type == GGML_TYPE_Q4_0_ROCMFP4_FAST)) {
+    if (materialize_rocmfp4_as_f16(t_meta.type, tn.str())) {
         rocmfp4_src[tn.str()] = t_meta.type;
         t_meta.type = GGML_TYPE_F16;
         t_meta.nb[0] = ggml_type_size(GGML_TYPE_F16);
@@ -1711,6 +1686,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
+    if (!rocmfp4_packed_experts.empty() && rocmfp4_packed_experts.count(tn.str())) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (!dev || std::strncmp(ggml_backend_dev_name(dev), "HRX", 3) != 0 ||
+                buft != ggml_backend_dev_buffer_type(dev) || llm_tensor_info_for(tn.tensor).op != GGML_OP_MUL_MAT_ID) {
+            throw std::runtime_error(format("packed expert '%s' requires an HRX MUL_MAT_ID buffer", tn.str().c_str()));
+        }
+    }
     ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
@@ -1998,7 +1980,47 @@ static size_t llama_cgroup_headroom() {
     return lim > cur ? lim - cur : 0;
 }
 
+// Engine admission may budget packed weights only with a matching loader.
+extern "C" LLAMA_API bool llama_hrx_packed_experts_v1(void) {
+    return true;
+}
+
 void llama_model_loader::prepare_rocmfp4_load() {
+    // Plan after all shards and overrides. A scale may live in a different shard.
+    const char * flag = std::getenv("LLAMA_HRX_PACKED_EXPERTS");
+    const bool mixed = rocmfp4_dequant == 1 && flag && std::strcmp(flag, "1") == 0;
+    for (const auto & entry : weights_map) {
+        const ggml_tensor * t = entry.second.tensor;
+        if (!ggml::hrx::rocmfp4_expert_type(t->type)) {
+            continue;
+        }
+        has_rocmfp4 = true;
+        if (rocmfp4_dequant == 0) {
+            continue;
+        }
+        const std::string & name = entry.first;
+        if (mixed && ggml::hrx::tensor_is_routed_expert(name.c_str())) {
+            const std::string base = name.substr(0, name.size() - sizeof(".weight") + 1);
+            const auto scale = weights_map.find(base + ".scale");
+            if (weights_map.count(base + ".input_scale")) {
+                throw std::runtime_error(format("packed expert '%s' has an unsupported input scale", name.c_str()));
+            }
+            if (ggml::hrx::rocmfp4_expert_supported(t, scale == weights_map.end() ? nullptr : scale->second.tensor)) {
+                rocmfp4_packed_experts.insert(name);
+                rocmfp4_packed_bytes += ggml_nbytes(t);
+                continue;
+            }
+        }
+        rocmfp4_src_bytes += ggml_nbytes(t);
+        rocmfp4_f16_bytes += ggml_nelements(t) * sizeof(ggml_fp16_t);
+    }
+    if (!rocmfp4_packed_experts.empty()) {
+        if (!llama_hrx_strict_requested()) {
+            throw std::runtime_error("LLAMA_HRX_PACKED_EXPERTS=1 requires GGML_HRX_STRICT=1");
+        }
+        LLAMA_LOG_INFO("%s: LLAMA_HRX_PACKED_EXPERTS=1 keeps %zu indexed ROCmFP4 weights packed (%zu bytes), "
+                       "other ROCmFP4 weights expand to F16\n", __func__, rocmfp4_packed_experts.size(), rocmfp4_packed_bytes);
+    }
     if (!has_rocmfp4) {
         return;
     }
@@ -2018,7 +2040,7 @@ void llama_model_loader::prepare_rocmfp4_load() {
     }
 
     // With mmap off EVERY tensor is resident, not only the converted ones: that is what the fit has to count.
-    const size_t resident = n_bytes - rocmfp4_src_bytes + rocmfp4_f16_bytes;
+    const size_t resident = rocmfp4_resident_bytes();
 
     // available memory: the smaller of host headroom and cgroup headroom, because being inside a memory
     // cgroup is the normal case on this box and MemAvailable there is a lie about what we may use
@@ -2345,7 +2367,7 @@ bool llama_model_loader::load_all_data(
                 } else {
                     ggml_backend_tensor_set(cur, dst.data(), 0, n_size);
                 }
-                size_done += n_size;
+                size_done += ggml_nbytes(weight->tensor); // size_data counts bytes on disk
                 continue;
             }
         }

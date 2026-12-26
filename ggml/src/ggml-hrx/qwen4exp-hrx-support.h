@@ -178,6 +178,14 @@ inline bool mul_mat_id_requires_cpu(const ggml_tensor * op) {
         return false;
     }
     const ggml_tensor * weight = op->src[0];
+    if (rocmfp4_expert_type(weight->type)) {
+        // A prompt chunk can request no logits. Let the scheduler elide its empty final layer.
+        return op->src[4] != nullptr ||
+               !rocmfp4_mul_mat_id_supported(weight, op->src[1], op->src[2], op->src[3], op, /*allow_empty=*/true);
+    }
+    if (weight->type == GGML_TYPE_F16 && !mul_mat_id_expert_shape(weight->ne)) {
+        return true;
+    }
     if (mul_mat_id_weight_type_requires_cpu(weight->type)) {
         return true;
     }
@@ -185,15 +193,8 @@ inline bool mul_mat_id_requires_cpu(const ggml_tensor * op) {
         return true;
     }
     // Upstream PR 28898/33266: a scaled node that HRX does not execute exactly stays on the CPU.
-    if (op->src[4] != nullptr || (weight->type != GGML_TYPE_NVFP4 && op->src[3] != nullptr)) {
-        return true;
-    }
-    if (weight->type == GGML_TYPE_NVFP4) {
-        // Only the 4-input ggml_mul_mat_id_ext form with a per-expert [128] f32 scale and 128
-        // experts has an HRX matcher (the f32-accumulating scaled kernel binds that exact layout).
-        if (!ggml::hrx::mul_mat_id_scaled_layout_supported(op)) {
-            return true;
-        }
+    if (weight->type == GGML_TYPE_NVFP4 || mul_mat_id_has_scale_input(op)) {
+        return !mul_mat_id_scaled_layout_supported(op);
     }
     return false;
 }

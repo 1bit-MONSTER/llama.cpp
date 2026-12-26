@@ -1898,6 +1898,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 break;
             }
         }
+        if (!ml.packed_expert_device_ok(llama_hrx_strict_requested(), has_hrx_device, devices.size(), n_gpu_layers, n_layer_all)) {
+            throw std::runtime_error("LLAMA_HRX_PACKED_EXPERTS=1 requires strict placement on a single HRX device with all layers offloaded");
+        }
         if (has_hrx_device) {
             const std::string refusal = llama_hrx_expert_admission_refusal(ml);
             if (!refusal.empty()) {

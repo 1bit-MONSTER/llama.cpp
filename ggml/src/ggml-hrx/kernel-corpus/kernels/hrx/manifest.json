@@ -10,6 +10,15 @@
     },
     {
       "path": "mul_mat_vec_rocmfp4_f32.loom"
+    },
+    {
+      "path": "mul_mat_id_rocmfp4_f32.loom"
+    },
+    {
+      "path": "mul_mat_id_rocmfp4_f32.gfx1201.loom"
+    },
+    {
+      "path": "mul_mat_id_rocmfp4_f32.gfx1151.loom"
     }
   ],
   "exports": [
@@ -125,6 +134,7 @@
     },
     {
       "name": "ggml_mul_mat_vec_rocmfp4_f32",
+      "wave64_targets": ["gfx1201"],
       "symbol": "ggml_mul_mat_vec_rocmfp4_f32",
       "source": "mul_mat_vec_rocmfp4_f32.loom",
       "workload_parameters": [
@@ -183,6 +193,273 @@
       },
       "compile_dependencies": [],
       "family": "hrx"
+    },
+    {
+      "name": "ggml_mul_mat_id_rocmfp4_f32",
+      "symbol": "ggml_mul_mat_id_rocmfp4_f32",
+      "source": "mul_mat_id_rocmfp4_f32.loom",
+      "workload_parameters": [
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        },
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "route_count",
+          "type": "index"
+        }
+      ],
+      "launch_parameters": [
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        },
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "route_count",
+          "type": "index"
+        },
+        {
+          "name": "input_route_count",
+          "type": "index"
+        },
+        {
+          "name": "expert_count",
+          "type": "index"
+        },
+        {
+          "name": "route_stride",
+          "type": "index"
+        },
+        {
+          "name": "block_bytes",
+          "type": "index"
+        },
+        {
+          "name": "dual_scale",
+          "type": "index"
+        },
+        {
+          "name": "has_scale",
+          "type": "index"
+        }
+      ],
+      "bindings": [
+        "activation",
+        "weight",
+        "route_ids",
+        "scale",
+        "output"
+      ],
+      "binding_access": [
+        "read",
+        "read",
+        "read",
+        "read",
+        "write"
+      ],
+      "target_selector": "",
+      "compile_recipe": {
+        "mode": "direct",
+        "primary_sources": [
+          "mul_mat_id_rocmfp4_f32.loom"
+        ],
+        "library_sources": []
+      },
+      "compile_dependencies": [],
+      "family": "hrx"
+    },
+    {
+      "name": "ggml_mul_mat_id_rocmfp4_f32",
+      "symbol": "ggml_mul_mat_id_rocmfp4_f32",
+      "source": "mul_mat_id_rocmfp4_f32.gfx1201.loom",
+      "workload_parameters": [
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        },
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "route_count",
+          "type": "index"
+        }
+      ],
+      "launch_parameters": [
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        },
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "route_count",
+          "type": "index"
+        },
+        {
+          "name": "input_route_count",
+          "type": "index"
+        },
+        {
+          "name": "expert_count",
+          "type": "index"
+        },
+        {
+          "name": "route_stride",
+          "type": "index"
+        },
+        {
+          "name": "block_bytes",
+          "type": "index"
+        },
+        {
+          "name": "dual_scale",
+          "type": "index"
+        },
+        {
+          "name": "has_scale",
+          "type": "index"
+        }
+      ],
+      "bindings": [
+        "activation",
+        "weight",
+        "route_ids",
+        "scale",
+        "output"
+      ],
+      "binding_access": [
+        "read",
+        "read",
+        "read",
+        "read",
+        "write"
+      ],
+      "target_selector": "gfx1201",
+      "compile_recipe": {
+        "mode": "direct",
+        "primary_sources": [
+          "mul_mat_id_rocmfp4_f32.gfx1201.loom"
+        ],
+        "library_sources": []
+      },
+      "compile_dependencies": [],
+      "family": "hrx"
+    },
+    {
+      "name": "ggml_mul_mat_id_rocmfp4_f32",
+      "symbol": "ggml_mul_mat_id_rocmfp4_f32",
+      "source": "mul_mat_id_rocmfp4_f32.gfx1151.loom",
+      "workload_parameters": [
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        },
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "route_count",
+          "type": "index"
+        }
+      ],
+      "launch_parameters": [
+        {
+          "name": "input_size",
+          "type": "index"
+        },
+        {
+          "name": "output_size",
+          "type": "index"
+        },
+        {
+          "name": "token_count",
+          "type": "index"
+        },
+        {
+          "name": "route_count",
+          "type": "index"
+        },
+        {
+          "name": "input_route_count",
+          "type": "index"
+        },
+        {
+          "name": "expert_count",
+          "type": "index"
+        },
+        {
+          "name": "route_stride",
+          "type": "index"
+        },
+        {
+          "name": "block_bytes",
+          "type": "index"
+        },
+        {
+          "name": "dual_scale",
+          "type": "index"
+        },
+        {
+          "name": "has_scale",
+          "type": "index"
+        }
+      ],
+      "bindings": [
+        "activation",
+        "weight",
+        "route_ids",
+        "scale",
+        "output"
+      ],
+      "binding_access": [
+        "read",
+        "read",
+        "read",
+        "read",
+        "write"
+      ],
+      "target_selector": "gfx1151",
+      "compile_recipe": {
+        "mode": "direct",
+        "primary_sources": [
+          "mul_mat_id_rocmfp4_f32.gfx1151.loom"
+        ],
+        "library_sources": []
+      },
+      "compile_dependencies": [],
+      "family": "hrx_rocmfp4_fast"
     }
   ],
   "link_modules": [],

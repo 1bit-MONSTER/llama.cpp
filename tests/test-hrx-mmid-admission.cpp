@@ -244,24 +244,47 @@ int main() {
     // 4. The same answer through the REAL loader: not the metadata helper, but the object `load_tensors` holds, built on
     //    the same file with a sparse hole where the weights would be. This is the point of the fix -- the loader knows
     //    enough to refuse before it reads a byte -- so it is asserted against the loader itself rather than a model of it.
-    //    Two shapes: Q8_0 at 224 (below the range) refused, Q8_0 at 704 (the Qwen3.8-Flash-Next down width) admitted.
+    //    Gemma-4-26B-A4B ROCmFP4 has 704-wide down experts. When converted, placement sees F16.
+    //    Without conversion the packed type must still face its own placement rules.
     {
-        const struct { ggml_type type; int64_t ne0; bool expect_refusal; const char * what; } cases[] = {
-            { GGML_TYPE_Q8_0, 224, true,  "refused (224 is below range 256..32768)" },
-            { GGML_TYPE_Q8_0, 704, false, "admitted (704 % 32 == 0, in range)" },
+        const struct {
+            ggml_type type;
+            int64_t ne0;
+            bool expect_refusal;
+            const char * what;
+            int dequant;
+            bool scaled = false;
+            int n_expert = 4;
+        } cases[] = {
+            { GGML_TYPE_Q8_0,              224, true,  "Q8_0 224 below range", 0 },
+            { GGML_TYPE_Q8_0,              704, false, "Q8_0 704 in range", 0 },
+            { GGML_TYPE_Q4_0_ROCMFP4_FAST, 704, false, "packed ROCmFP4 fast 704", 0 },
+            { GGML_TYPE_Q4_0_ROCMFP4,      704, false, "packed ROCmFP4 704 with an explicit scale", 0, true },
+            { GGML_TYPE_Q4_0_ROCMFP4_FAST, 704, false, "ROCmFP4 fast 704 converted to F16", 1 },
+            { GGML_TYPE_Q4_0_ROCMFP4,      704, false, "ROCmFP4 704 converted to F16", 1 },
+            { GGML_TYPE_Q4_0_ROCMFP4_FAST, 704, true,  "four-expert ROCmFP4 scale unsupported", 1, true },
+            { GGML_TYPE_F16,               704, true,  "four-expert F16 scale unsupported", 0, true },
+            { GGML_TYPE_Q4_0_ROCMFP4_FAST, 704, false, "Gemma 4 F16 conversion with 128 F32 scales", 1, true, 128 },
+            { GGML_TYPE_F16,               704, false, "native F16 with 128 F32 scales", 0, true, 128 },
+            { GGML_TYPE_Q4_0_ROCMFP4_FAST, 224, true,  "converted F16 224 below range", 1 },
         };
         for (const auto & c : cases) {
             const char * path_d = "test-hrx-mmid-admission-d.gguf";
 
-            ggml_init_params params = { 1024 * 1024, nullptr, false };
+            ggml_init_params params = { 1024 * 1024, nullptr, true };
             ggml_context * tmp = ggml_init(params);
             struct gguf_context * w = gguf_init_empty();
             gguf_set_val_str(w, "general.architecture", "llama");
             gguf_set_val_u32(w, "llama.block_count", 1);
             gguf_set_val_u32(w, "llama.context_length", 64);
-            ggml_tensor * tensor = ggml_new_tensor_2d(tmp, c.type, c.ne0, 8);
+            ggml_tensor * tensor = ggml_new_tensor_3d(tmp, c.type, c.ne0, 8, c.n_expert);
             ggml_set_name(tensor, "blk.0.ffn_gate_exps.weight");
             gguf_add_tensor(w, tensor);
+            if (c.scaled) {
+                ggml_tensor * scale = ggml_new_tensor_1d(tmp, GGML_TYPE_F32, c.n_expert);
+                ggml_set_name(scale, "blk.0.ffn_gate_exps.scale");
+                gguf_add_tensor(w, scale);
+            }
             gguf_write_to_file(w, path_d, /*only_meta =*/ true);
             gguf_free(w);
             ggml_free(tmp);
@@ -289,18 +312,24 @@ int main() {
                     std::vector<std::string> splits;
                     llama_model_loader ml(meta, nullptr, nullptr, path_d, splits, file, LLAMA_LOAD_MODE_MMAP,
                                           /*check_tensors =*/ false, /*no_alloc =*/ true, /*load_mtp =*/ false,
-                                          nullptr, nullptr, 0);
-                    check(ml.n_tensors == 1, "the loader sees the expert tensor in its metadata map");
+                                          nullptr, nullptr, c.dequant);
+                    check(ml.n_tensors == (c.scaled ? 2 : 1), "the loader sees the expert tensor in its metadata map");
 
                     const std::string refusal = llama_hrx_expert_admission_refusal(ml);
-                    check(c.expect_refusal == !refusal.empty(),
-                          c.expect_refusal ? "the loader path refuses the pack -- Q8_0 224" : "the loader path admits the pack -- Q8_0 704");
+                    check(c.expect_refusal == !refusal.empty(), c.what);
                     if (c.expect_refusal && !refusal.empty()) {
                         check(contains(refusal, "blk.0.ffn_gate_exps.weight"), "the loader refusal names the tensor");
-                        check(contains(refusal, "ne0=224"), "the loader refusal names the contraction");
+                        check(refusal.find("ne0=" + std::to_string(c.ne0) + " ") != std::string::npos,
+                              "the loader refusal names the contraction");
+                        if (c.scaled) {
+                            check(contains(refusal, "explicit scale"), "refusal names the unsupported scale input");
+                        }
+                        if (c.dequant) {
+                            check(contains(refusal, "is f16 "), "refusal names the materialised type");
+                        }
                         std::printf("  line: %s\n", refusal.c_str());
                     }
-                    (void) c.what;
+
                     std::fclose(file);
                 }
             }
@@ -311,9 +340,79 @@ int main() {
         }
     }
 
-    // 5. Quantized-weight scales (upstream PR 28898 / 33266): HRX has no dense scaled MUL_MAT epilogue and only
-    //    the 4-input NVFP4 [128]-expert per-expert [128] f32 scale for MUL_MAT_ID. Every other scaled node must be
-    //    refused to the CPU (mul_mat_id_requires_cpu / device_supports_op), never run with its scale dropped.
+    // Gemma 4 broadcasts the gate/up input. The down projection uses one input per route.
+    for (auto type : { GGML_TYPE_Q4_0_ROCMFP4, GGML_TYPE_Q4_0_ROCMFP4_FAST }) {
+        using namespace ggml::hrx;
+        ggml_context * tmp = ggml_init({ 1024 * 1024, nullptr, true });
+        auto * gate = ggml_new_tensor_3d(tmp, type, 2816, 1408, 128);
+        auto * down = ggml_new_tensor_3d(tmp, type, 704, 2816, 128);
+        auto * broadcast = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, 2816, 1, 17);
+        auto * routed = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, 704, 8, 17);
+        auto * ids = ggml_new_tensor_2d(tmp, GGML_TYPE_I32, 8, 17);
+        ids->nb[1] = 128 * sizeof(int32_t);
+        auto * scale = ggml_new_tensor_1d(tmp, GGML_TYPE_F32, 128);
+        auto * up = ggml_mul_mat_id(tmp, gate, broadcast, ids);
+        auto * out = ggml_mul_mat_id_ext(tmp, down, routed, ids, scale, nullptr);
+        check(!mul_mat_id_requires_cpu(up), "packed gate/up with broadcast input");
+        check(mul_mat_id_scaled_layout_supported(out) && !mul_mat_id_requires_cpu(out), "packed down with F32 scale");
+        auto * empty_ids = ggml_new_tensor_2d(tmp, GGML_TYPE_I32, 8, 0);
+        empty_ids->nb[1] = 128 * sizeof(int32_t);
+        auto * empty_x = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, 2816, 1, 0);
+        auto * empty_y = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, 704, 8, 0);
+        auto * empty_up = ggml_mul_mat_id(tmp, gate, empty_x, empty_ids);
+        auto * empty_down = ggml_mul_mat_id_ext(tmp, down, empty_y, empty_ids, scale, nullptr);
+        for (auto * op : { empty_up, empty_down }) {
+            check(!mul_mat_id_requires_cpu(op), "empty packed expert stays on HRX for elision");
+            check(!rocmfp4_mul_mat_id_supported(op->src[0], op->src[1], op->src[2], op->src[3], op),
+                  "empty packed expert never launches a kernel");
+            op->ne[2] = 1;
+            check(mul_mat_id_requires_cpu(op), "empty routes cannot produce nonempty outputs");
+        }
+        for (int tokens : { 1, 2048, 2049, 4096, 4097 }) {
+            auto * routes = ggml_new_tensor_2d(tmp, GGML_TYPE_I32, 8, tokens);
+            routes->nb[1] = 128 * sizeof(int32_t);
+            auto * x = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, 2816, 1, tokens);
+            auto * y = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, 704, 8, tokens);
+            check(mul_mat_id_requires_cpu(ggml_mul_mat_id(tmp, gate, x, routes)) == (tokens > 4096),
+                  "packed gate/up token limit");
+            check(mul_mat_id_requires_cpu(ggml_mul_mat_id_ext(tmp, down, y, routes, scale, nullptr)) == (tokens > 4096),
+                  "packed down token limit");
+        }
+        auto * wide = ggml_new_tensor_3d(tmp, type, 32768, 8, 128);
+        auto * many = ggml_new_tensor_2d(tmp, GGML_TYPE_I32, 32, 4096);
+        auto * at_limit = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, 32768, 16, 4096);
+        auto * over = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, 32768, 32, 4096);
+        check(!mul_mat_id_requires_cpu(ggml_mul_mat_id(tmp, wide, at_limit, many)), "last activation index fits i32");
+        check(mul_mat_id_requires_cpu(ggml_mul_mat_id(tmp, wide, over, many)), "activation index overflow refused");
+        out->src[4] = scale;
+        check(mul_mat_id_requires_cpu(out), "packed input scale refused");
+        out->src[4] = nullptr;
+        scale->ne[0] = 1;
+        check(mul_mat_id_requires_cpu(out), "per-tensor scale refused for 128 experts");
+        scale->ne[0] = 128;
+        scale->nb[0] *= 2;
+        check(mul_mat_id_requires_cpu(out), "strided expert scale refused");
+        scale->nb[0] = sizeof(float);
+        ids->nb[1] = 513 * sizeof(int32_t);
+        check(mul_mat_id_requires_cpu(out), "route stride above 512 refused");
+        ids->nb[1] = 7 * sizeof(int32_t);
+        check(mul_mat_id_requires_cpu(up), "overlapping ID rows refused");
+        ids->nb[1] = 8 * sizeof(int32_t) + 1;
+        check(mul_mat_id_requires_cpu(up), "unaligned ID rows refused");
+        ids->nb[1] = 8 * sizeof(int32_t);
+        routed->ne[1] = 3;
+        check(mul_mat_id_requires_cpu(out), "non-divisor input route count refused");
+        broadcast->nb[2] += sizeof(float);
+        check(mul_mat_id_requires_cpu(up), "strided activation refused");
+        down->nb[2] += ggml_type_size(type);
+        check(!rocmfp4_expert_supported(down, scale), "padded expert storage refused");
+        check(mul_mat_id_input_size_supported(type, 32) && mul_mat_id_input_size_supported(type, 32768) &&
+              !mul_mat_id_input_size_supported(type, 48) && !mul_mat_id_input_size_supported(type, 32800),
+              "packed contraction boundaries");
+        ggml_free(tmp);
+    }
+
+    // NVFP4 still requires 128 F32 scales. Dense scaled MUL_MAT stays on CPU.
     {
         using namespace ggml::hrx;
         ggml_init_params params = { 4 * 1024 * 1024, nullptr, true };
@@ -339,7 +438,7 @@ int main() {
         check(mul_mat_id_has_scale_input(scaled_nvfp4), "4-input NVFP4 node is recognised as scaled");
         check(!mul_mat_id_has_scale_input(unscaled_q4), "3-input MUL_MAT_ID node is unscaled");
         check(mul_mat_id_scaled_layout_supported(scaled_nvfp4),
-              "the 4-input NVFP4 128-expert [128] f32 scale is the one handled layout");
+              "4-input NVFP4 with 128 experts and 128 F32 scales");
         check(!mul_mat_id_requires_cpu(scaled_nvfp4), "the handled NVFP4 scaled layout stays on HRX");
         check(mul_mat_id_scaled_layout_supported(scaled_nvfp4) && !mul_mat_id_requires_cpu(scaled_nvfp4),
               "HRX handles exactly the 4-input NVFP4 [128] layout");
@@ -349,13 +448,26 @@ int main() {
         check(!mul_mat_id_scaled_layout_supported(scaled_tensor) && mul_mat_id_requires_cpu(scaled_tensor),
               "NVFP4 scaled node with a per-tensor scalar scale is refused to the CPU");
         check(!mul_mat_id_scaled_layout_supported(scaled_q4) && mul_mat_id_requires_cpu(scaled_q4),
-              "non-NVFP4 weight with a MUL_MAT_ID scale input is refused to the CPU");
+              "Q4_K weight with a MUL_MAT_ID scale input is refused to the CPU");
         check(!mul_mat_id_scaled_layout_supported(scaled_b) && mul_mat_id_requires_cpu(scaled_b),
               "MUL_MAT_ID with a scale_b (src[4]) is refused to the CPU");
         check(!mul_mat_id_requires_cpu(unscaled_q4), "an unscaled Q4_K routed expert is still admitted");
 
         ggml_tensor * dense_weight = ggml_new_tensor_2d(tmp, GGML_TYPE_Q4_K, 256, 8);
         ggml_tensor * dense_input  = ggml_new_tensor_2d(tmp, GGML_TYPE_F32, 256, 2);
+        // Gemma 4 down projection after ROCmFP4 expansion. Both decode and prefill use eight routes.
+        ggml_tensor * down = ggml_new_tensor_3d(tmp, GGML_TYPE_F16, 704, 2816, 128);
+        for (int tokens : {1, 17}) {
+            ggml_tensor * x = ggml_new_tensor_3d(tmp, GGML_TYPE_F32, 704, 8, tokens);
+            ggml_tensor * routes = ggml_new_tensor_2d(tmp, GGML_TYPE_I32, 8, tokens);
+            ggml_tensor * mm = ggml_mul_mat_id_ext(tmp, down, x, routes, scale128, nullptr);
+            check(mul_mat_id_scaled_layout_supported(mm) && !mul_mat_id_requires_cpu(mm),
+                  "Gemma 4 F16 down experts use scaled WMMA");
+            check(mul_mat_id_requires_cpu(ggml_mul_mat_id_ext(tmp, down, x, routes, scalar, nullptr)),
+                  "F16 per-tensor scale stays on CPU");
+            check(mul_mat_id_requires_cpu(ggml_mul_mat_id_ext(tmp, down, x, routes, scale128, scalar)),
+                  "F16 activation scale stays on CPU");
+        }
         ggml_tensor * dense_scaled = ggml_mul_mat_ext(tmp, dense_weight, dense_input, scalar, nullptr);
         ggml_tensor * dense_plain  = ggml_mul_mat(tmp, dense_weight, dense_input);
         check(mul_mat_has_scale_input(dense_scaled), "scaled dense MUL_MAT is recognised");

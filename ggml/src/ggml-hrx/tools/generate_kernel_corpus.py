@@ -634,12 +634,47 @@ def write_depfile(path: pathlib.Path, outputs: List[pathlib.Path], inputs: List[
     path.write_text(f"{targets}: {' '.join(entries)}\n")
 
 
+def add_wave64_variants(manifest: dict, paths: Dict[str, pathlib.Path], directory: pathlib.Path) -> dict:
+    # An authored gfx11 record rejects RDNA4 specialization. Removing it would silently
+    # select wave32. Generate only explicitly reviewed direct kernels, before bytecode conversion.
+    variants = []
+    for export in manifest["exports"]:
+        for target in export.get("wave64_targets", []):
+            recipe = export["compile_recipe"]
+            source = export["source"]
+            if (target != "gfx1201" or export.get("target_selector") or recipe["mode"] != "direct" or
+                    recipe["primary_sources"] != [source] or recipe["library_sources"]):
+                raise RuntimeError(f"invalid wave64 variant {source}@{target}")
+            data = read_bytes(paths[source])
+            record = rb"(?m)^amdgpu\.target<gfx11-generic>( @\w+ \{subgroup_size = 64\})$"
+            data, count = re.subn(record, rb"amdgpu.target<" + target.encode() + rb">\1", data)
+            name = pathlib.Path(source).stem + "." + target + ".loom"
+            if count != 1 or name in paths:
+                raise RuntimeError(f"ambiguous wave64 variant {name}")
+            paths[name] = directory / name
+            paths[name].write_bytes(data)
+            manifest["files"].append({"path": name})
+            variants.append(dict(export, source=name, target_selector=target,
+                                 compile_recipe=dict(recipe, primary_sources=[name])))
+    if not variants:
+        return manifest
+    manifest["exports"].extend(variants)
+    require_unique_export_variants(manifest["exports"])
+    completed = complete_manifest_source_metadata(manifest, paths)
+    completed["build_bazel_sha256"] = manifest["build_bazel_sha256"]
+    return completed
+
+
 def main() -> int:
     args = parse_args()
     try:
         manifest, source_paths = merge_manifests(args.manifest, args.corpus_dir)
-        source_include, corpus_include, catalog_include, input_files, byte_count = generate_includes(
-            args, manifest, source_paths)
+        with tempfile.TemporaryDirectory(prefix="ggml-hrx-target-") as tmp:
+            directory = pathlib.Path(tmp)
+            manifest = add_wave64_variants(manifest, source_paths, directory)
+            source_include, corpus_include, catalog_include, input_files, byte_count = generate_includes(
+                args, manifest, source_paths)
+            input_files = [path for path in input_files if path.parent != directory]
         args.source_output.parent.mkdir(parents=True, exist_ok=True)
         args.corpus_output.parent.mkdir(parents=True, exist_ok=True)
         args.catalog_output.parent.mkdir(parents=True, exist_ok=True)

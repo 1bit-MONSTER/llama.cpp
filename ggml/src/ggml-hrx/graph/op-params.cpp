@@ -311,6 +311,13 @@ OpParams import_op_params(const ggml_tensor & tensor) {
                 ggml_get_op_params_f32(&tensor, 0),
                 ggml_get_op_params_f32(&tensor, 1),
             };
+        case GGML_OP_POOL_2D:
+            return Pool2DParams{
+                static_cast<ggml_op_pool>(ggml_get_op_params_i32(&tensor, 0)),
+                ggml_get_op_params_i32(&tensor, 1), ggml_get_op_params_i32(&tensor, 2),
+                ggml_get_op_params_i32(&tensor, 3), ggml_get_op_params_i32(&tensor, 4),
+                ggml_get_op_params_i32(&tensor, 5), ggml_get_op_params_i32(&tensor, 6),
+            };
         case GGML_OP_POOL_1D:
             return Pool1DParams{
                 static_cast<ggml_op_pool>(ggml_get_op_params_i32(&tensor, 0)),
@@ -389,6 +396,12 @@ bool op_params_equivalent(ggml_op op, const OpParams & lhs, const OpParams & rhs
             return argsort_params_equivalent(lhs, rhs);
         case GGML_OP_CLAMP:
             return clamp_params_equivalent(lhs, rhs);
+        case GGML_OP_POOL_2D: {
+            const auto * a = op_params_as<Pool2DParams>(lhs);
+            const auto * b = op_params_as<Pool2DParams>(rhs);
+            return a && b && a->op == b->op && a->kx == b->kx && a->ky == b->ky && a->sx == b->sx &&
+                   a->sy == b->sy && a->px == b->px && a->py == b->py;
+        }
         case GGML_OP_POOL_1D:
             return pool_1d_params_equivalent(lhs, rhs);
         case GGML_OP_GLU:
