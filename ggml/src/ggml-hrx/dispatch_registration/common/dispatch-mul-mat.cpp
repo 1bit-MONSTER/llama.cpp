@@ -13,6 +13,7 @@
 #include "dispatch-mul-mat-iq3-xxs.h"
 #include "dispatch-mul-mat-rocmfp4.h"
 #include "dispatch-mul-mat-tail.h"
+#include "rope-claim-params.h"
 #include "dispatch_registration/immutable-program-resource.h"
 #include "iq-codebook-resource.h"
 #include "ggml.h"
@@ -1944,6 +1945,86 @@ static bool match_batched_decode_mul_mat_dispatch(const DispatchMatchContext & c
     return build_batched_mul_mat_dispatch(context, match, dispatch_match, true);
 }
 
+// Batched dense MUL_MAT at T=2..8 (e.g. DeepSeek-V4's grouped attention output wo_a [K,N,planes] with
+// [K,T,planes] activations): the multi-token path took the f16-staged WMMA batched kernel while T=1
+// took the decode kernel per plane, so a speculative verify batch differed from T=1. DeepSeek-V4's
+// activation is also a permuted view of the [K,planes,T] attention output: contiguous at T=1 (so T=1
+// stays on HRX) and row-padded/non-contiguous at T>1. Emit one decode-kernel dispatch per (plane, token)
+// with token_count=1, binding each token row by its own stride and sharing the per-plane weight; this is
+// the exact T=1 arithmetic whether the activation is contiguous or a row-strided view.
+static bool match_batched_decode_tokens_mul_mat_dispatch(const DispatchMatchContext & context,
+                                                         DispatchMatch &              dispatch_match) {
+    CommonMulMatMatch match = common_match_mul_mat_any_format(context.graph, context.root_node,
+                                                              kMulMatF32F32DecodeWave64Kernel, false, true, true, true);
+    if (!match.matched() || match.plane_count < 2 || match.token_count < 2 || match.token_count > 8 ||
+        match.weight->type == GGML_TYPE_F16 || match.weight->type == GGML_TYPE_BF16 ||
+        decode_matvec_format_refused(match.weight_format) ||
+        !common_is_supported_dense_decode_output_size(match.weight_format, match.input_size, match.output_size)) {
+        return false;
+    }
+    const Value & input  = *match.input;
+    const Value & output = *match.output;
+    const Value & weight = *match.weight;
+    const size_t input_row_bytes  = static_cast<size_t>(match.input_size) * sizeof(float);
+    const size_t output_row_bytes = static_cast<size_t>(match.output_size) * sizeof(float);
+    if (input.nb[0] != sizeof(float) || input.nb[1] < input_row_bytes ||
+        output.nb[0] != sizeof(float) || output.nb[1] < output_row_bytes) {
+        return false;
+    }
+    // Validate every row binding lies inside its value's own byte span, including a permuted activation
+    // whose row stride and plane stride can be larger than the row itself (the T=1 graph is contiguous,
+    // but the same node at T>1 carries the [K, planes, T] storage layout with rows T apart).
+    for (int64_t plane = 0; plane < match.plane_count; ++plane) {
+        const size_t input_plane  = common_plane_offset(input, plane);
+        const size_t output_plane = common_plane_offset(output, plane);
+        size_t weight_offset = 0;
+        if (match.batched_weight) {
+            weight_offset = common_plane_offset(weight, plane);
+        }
+        if (weight_offset > weight.byte_count) {
+            return false;
+        }
+        for (int64_t t = 0; t < match.token_count; ++t) {
+            const size_t in_off  = input_plane + static_cast<size_t>(t) * input.nb[1];
+            const size_t out_off = output_plane + static_cast<size_t>(t) * output.nb[1];
+            if (in_off > input.byte_count || input_row_bytes > input.byte_count - in_off ||
+                out_off > output.byte_count || output_row_bytes > output.byte_count - out_off) {
+                return false;
+            }
+        }
+    }
+
+    for (int64_t plane = 0; plane < match.plane_count; ++plane) {
+        const size_t input_plane  = common_plane_offset(input, plane);
+        const size_t output_plane = common_plane_offset(output, plane);
+        const size_t weight_offset = match.batched_weight ? common_plane_offset(weight, plane) : 0;
+        const size_t weight_bytes  = weight.byte_count - weight_offset;
+        for (int64_t t = 0; t < match.token_count; ++t) {
+            Dispatch dispatch;
+            dispatch.kernel = make_kernel_specialization(kMulMatF32F32DecodeWave64Kernel);
+            dispatch.kernel.integer_parameters.emplace("token_count", 1);
+            dispatch.kernel.integer_parameters.emplace("input_size", match.input_size);
+            dispatch.kernel.integer_parameters.emplace("output_size", match.output_size);
+            dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.token_capacity", "1");
+            dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.output_capacity",
+                                                       common_to_config_value(match.output_size));
+            dispatch.kernel.compile_parameters.emplace(
+                "ggml.mul_mat_f32_f32_decode.weight_format",
+                common_to_config_value(common_mul_mat_format_config_value(match.weight_format)));
+            dispatch.bindings.push_back({ match.input->id,
+                                          input_plane + static_cast<size_t>(t) * input.nb[1],
+                                          input_row_bytes });
+            dispatch.bindings.push_back({ match.weight->id, weight_offset, weight_bytes });
+            dispatch.bindings.push_back({ match.output->id,
+                                          output_plane + static_cast<size_t>(t) * output.nb[1],
+                                          output_row_bytes });
+            dispatch_match.dispatches.push_back(std::move(dispatch));
+        }
+    }
+    dispatch_match.covered_nodes.push_back(context.root_index);
+    return true;
+}
+
 // engine#3721: a batched decode matvec is one independent 128x128 matvec per plane, and the per-plane loop above turns
 // each of them into its own dispatch: 10 dispatches of a 64-workgroup grid per cca_conv_grp node, 880 per ZAYA token,
 // 4.2 us and 19 GB/s each (8.5% of the streaming roof) because one small grid cannot fill the machine, plus one launch
@@ -2018,6 +2099,119 @@ static bool match_plane_batched_decode_mul_mat_dispatch(const DispatchMatchConte
         return false;
     }
     return build_plane_batched_decode_mul_mat_dispatch(context, match, dispatch_match);
+}
+
+// Dense F32/F16/BF16 MUL_MAT at T=2..8: the decode kernel (ggml_mul_mat_f32_f32_decode_wave64) already
+// declares token_capacity 1..2048 and runs the same per-token row-pair body; admit T=2..8 on this path so
+// verify batches use the exact T=1 arithmetic (the WMMA/postops fusions stage F16 and change rounding).
+static bool match_decode_float_mul_mat_tokens_dispatch(const DispatchMatchContext & context,
+                                                       DispatchMatch &              dispatch_match) {
+    const Graph &     graph = context.graph;
+    const GraphNode * root  = context.root_node;
+    if (!graph.has_index() || root == nullptr || root->op != GGML_OP_MUL_MAT || root->inputs.size() != 2) {
+        return false;
+    }
+    CommonMulMatMatch match =
+        common_match_mul_mat_any_format(graph, root, kMulMatF32F32DecodeWave64Kernel, false, true);
+    if (!match.matched() || match.token_count < 2 || match.token_count > 8 ||
+        (match.weight->type != GGML_TYPE_F32 && match.weight->type != GGML_TYPE_F16 &&
+         match.weight->type != GGML_TYPE_BF16) ||
+        decode_matvec_format_refused(match.weight_format) ||
+        !common_is_supported_dense_decode_output_size(match.weight_format, match.input_size, match.output_size)) {
+        return false;
+    }
+    // Leave dense SwiGLU/paired-GLU patterns to their fused matcher (priority 290) and attention QKV
+    // postprocess (ROPE / SET_ROWS through layout aliases) to its fused matcher (priority 210): this family is
+    // plain MUL_MAT (+ optional one residual ADD), not those fused pairs. A ROPE whose parameters that fusion
+    // declines (for example a partial rotation, n_dims < head_size) is not claimed by it, so this plain matcher
+    // takes the projection and leaves the ROPE node in the graph, matching the T=1 decode + separate ROPE path.
+    auto rope_would_use_attention_fusion = [&](const GraphNode & rope) {
+        if (rope.op != GGML_OP_ROPE || rope.inputs.empty()) {
+            return false;
+        }
+        const Value * in = common_graph_value(graph, rope.inputs[0]);
+        const RopeParams * params = op_params_as<RopeParams>(rope.params);
+        if (in == nullptr || params == nullptr || in->ne[0] < 4 || in->ne[0] > 1024 || in->ne[0] % 4 != 0 ||
+            in->ne[1] < 1 || in->ne[1] > 64) {
+            return false;
+        }
+        return rope_params_supported_by_attention_fusion(*params, in->ne[0]);
+    };
+    std::vector<ValueId> pending = { root->output };
+    for (int depth = 0; depth < 4 && !pending.empty(); ++depth) {
+        std::vector<ValueId> next;
+        for (ValueId id : pending) {
+            for (const GraphNode * consumer : graph.index().consumers(id)) {
+                if (consumer == nullptr) {
+                    continue;
+                }
+                if (consumer->op == GGML_OP_GLU || consumer->op == GGML_OP_SET_ROWS) {
+                    return false;
+                }
+                if (consumer->op == GGML_OP_ROPE && rope_would_use_attention_fusion(*consumer)) {
+                    return false;
+                }
+                if (is_layout_alias_node(graph, *consumer) && !consumer->inputs.empty()) {
+                    next.push_back(consumer->output);
+                }
+            }
+        }
+        pending = std::move(next);
+    }
+
+    // Fold one same-shape residual ADD exactly like the T=1 decode_add matcher; otherwise leave ADD/unary
+    // consumers to the graph, matching the T=1 decode path.
+    const GraphNode * add_node  = nullptr;
+    const Value *     residual  = nullptr;
+    const Value *     output    = match.output;
+    if (const GraphNode * cand = common_find_only_consumer_with_op(graph, match.output->id, GGML_OP_ADD);
+        cand != nullptr && common_binary_node_is_add(*cand) && cand->inputs.size() == 2) {
+        const bool    root_is_lhs = cand->inputs[0] == match.output->id;
+        const bool    root_is_rhs = cand->inputs[1] == match.output->id;
+        const ValueId residual_id = root_is_lhs ? cand->inputs[1] : cand->inputs[0];
+        const Value * r           = common_graph_value(graph, residual_id);
+        const Value * sum         = common_graph_value(graph, cand->output);
+        size_t        add_index   = 0;
+        if ((root_is_lhs || root_is_rhs) && r != nullptr && sum != nullptr && r->type == GGML_TYPE_F32 &&
+            sum->type == GGML_TYPE_F32 && r->contiguous && sum->contiguous && common_same_shape(*match.output, *r) &&
+            common_same_shape(*match.output, *sum) && graph.index().node_index(cand, add_index) &&
+            add_index < context.covered_nodes.size() && !context.covered_nodes[add_index]) {
+            add_node = cand;
+            residual = r;
+            output   = sum;
+        }
+    }
+
+    Dispatch dispatch;
+    if (add_node != nullptr) {
+        dispatch.kernel = make_kernel_specialization(kMulMatAddF32F32DecodeWave64Kernel);
+    } else {
+        dispatch.kernel = make_kernel_specialization(kMulMatF32F32DecodeWave64Kernel);
+    }
+    dispatch.kernel.integer_parameters.emplace("token_count", match.token_count);
+    dispatch.kernel.integer_parameters.emplace("input_size", match.input_size);
+    dispatch.kernel.integer_parameters.emplace("output_size", match.output_size);
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.token_capacity",
+                                               common_to_config_value(match.token_count));
+    dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.output_capacity",
+                                               common_to_config_value(match.output_size));
+    dispatch.kernel.compile_parameters.emplace(
+        "ggml.mul_mat_f32_f32_decode.weight_format",
+        common_to_config_value(common_mul_mat_format_config_value(match.weight_format)));
+    dispatch.bindings.push_back({ match.input->id, 0, match.input->byte_count });
+    dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count });
+    if (add_node != nullptr) {
+        dispatch.bindings.push_back({ residual->id, 0, residual->byte_count });
+    }
+    dispatch.bindings.push_back({ output->id, 0, output->byte_count });
+    if (!append_covered_node_index_once(graph, context.covered_nodes, root, dispatch_match.covered_nodes) ||
+        (add_node != nullptr &&
+         !append_covered_node_index_once(graph, context.covered_nodes, add_node, dispatch_match.covered_nodes))) {
+        dispatch_match.covered_nodes.clear();
+        return false;
+    }
+    dispatch_match.dispatches.push_back(std::move(dispatch));
+    return true;
 }
 
 static bool match_mul_mat_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
@@ -2270,6 +2464,14 @@ registry.add({
         match_q5_k_symmetric_i8_prefill_dispatch,
     });
     registry.add({
+        "common.mul_mat.f32_f32_decode_tokens",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        291,
+        DispatchSource::Common,
+        match_decode_float_mul_mat_tokens_dispatch,
+    });
+    registry.add({
         "common.mul_mat_unary.f32_f32_wmma",
         GGML_OP_MUL_MAT,
         DispatchMatchKind::Fused,
@@ -2292,6 +2494,14 @@ registry.add({
         82,
         DispatchSource::Common,
         match_batched_mul_mat_dispatch,
+    });
+    registry.add({
+        "common.mul_mat.f32_f32_decode_batched_tokens",
+        GGML_OP_MUL_MAT,
+        DispatchMatchKind::Fused,
+        87,
+        DispatchSource::Common,
+        match_batched_decode_tokens_mul_mat_dispatch,
     });
     registry.add({
         "common.mul_mat.f32_f32_decode_planes",

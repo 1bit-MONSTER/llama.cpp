@@ -404,20 +404,49 @@ bool match_kquant_mul_mat_decode_impl(const DispatchMatchContext & context, Disp
         return false;
     }
 
-    Dispatch dispatch;
-    dispatch.kernel = make_kernel_specialization(root.token_count == 1 ? kKQuantMulMatDecodeKernel :
-                                                                         kKQuantMulMatDecodeTokensKernel);
+    auto make_decode_dispatch = [&](KernelCatalogRef kernel) {
+        Dispatch d;
+        d.kernel = make_kernel_specialization(kernel);
+        d.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.input_size",
+                                            std::to_string(root.input_size));
+        d.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.output_size",
+                                            std::to_string(root.output_size));
+        d.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.weight_format",
+                                            std::to_string(kquant_format_value(root)));
+        d.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.add", addend != nullptr ? "1" : "0");
+        return d;
+    };
+
+    // 2..8 tokens (speculative verify / MTP): run the one-token kernel once per token on its input and output
+    // rows instead of the tokens kernel. This is the exact T=1 per-token accumulation order, so a verify batch
+    // is bit-identical to decode; weights stay one shared binding per token.
+    if (root.token_count > 1 && root.token_count <= kMaxTokens && root.input->contiguous && root.output->contiguous &&
+        (addend == nullptr || addend->contiguous)) {
+        const size_t input_row  = static_cast<size_t>(root.input->nb[1]);
+        const size_t input_last = static_cast<size_t>(root.input_size) * sizeof(float);
+        const size_t output_row = static_cast<size_t>(output->nb[1]);
+        const size_t output_last = static_cast<size_t>(root.output_size) * sizeof(float);
+        const size_t other_row  = addend != nullptr ? static_cast<size_t>(addend->nb[1]) : input_row;
+        const size_t other_last = addend != nullptr ? output_last : input_last;
+        for (int64_t t = 0; t < root.token_count; ++t) {
+            Dispatch part = make_decode_dispatch(kKQuantMulMatDecodeKernel);
+            part.bindings.push_back({ root.input->id, static_cast<size_t>(t) * input_row, input_last });
+            part.bindings.push_back(kquant_weight_binding(root));
+            // Without an ADD the addend is never read; bind this token's input row in its place.
+            const ValueId other_id = addend != nullptr ? addend->id : root.input->id;
+            part.bindings.push_back({ other_id, static_cast<size_t>(t) * other_row, other_last });
+            part.bindings.push_back({ output->id, static_cast<size_t>(t) * output_row, output_last });
+            dispatch_match.dispatches.push_back(std::move(part));
+        }
+        return true;
+    }
+
+    Dispatch dispatch = make_decode_dispatch(root.token_count == 1 ? kKQuantMulMatDecodeKernel :
+                                                                      kKQuantMulMatDecodeTokensKernel);
     if (root.token_count > 1) {
         dispatch.kernel.compile_parameters.emplace("ggml.kquant_decode.token_count",
                                                    std::to_string(root.token_count));
     }
-    dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.input_size",
-                                               std::to_string(root.input_size));
-    dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.output_size",
-                                               std::to_string(root.output_size));
-    dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.weight_format",
-                                               std::to_string(kquant_format_value(root)));
-    dispatch.kernel.compile_parameters.emplace("ggml.kquant_mul_mat_decode.add", addend != nullptr ? "1" : "0");
     dispatch.bindings.push_back({ root.input->id, 0, root.input->byte_count });
     dispatch.bindings.push_back(kquant_weight_binding(root));
     // Without an ADD the addend is never read; bind the input in its place.
