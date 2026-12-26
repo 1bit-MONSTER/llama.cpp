@@ -3,6 +3,18 @@
 void llama_model_bitnet::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
+    // 1bitLLM checkpoints use silu (stock/legacy GGUFs without the key default here);
+    // microsoft bitnet-b1.58-2B-4T sets hidden_act=relu2.
+    hparams.llm_ffn_op = LLM_FFN_SILU;
+    std::string hidden_act;
+    if (ml.get_key(LLM_KV_HIDDEN_ACT, hidden_act, false)) {
+        if (hidden_act == "relu2") {
+            hparams.llm_ffn_op = LLM_FFN_RELU_SQR;
+        } else if (hidden_act != "silu") {
+            throw std::runtime_error("unsupported BitNet hidden activation: " + hidden_act);
+        }
+    }
+
     switch (hparams.n_layer()) {
         case 26: type = LLM_TYPE_3B; break;
         default: type = LLM_TYPE_UNKNOWN;
@@ -108,13 +120,29 @@ llama_model_bitnet::graph::graph(const llm_graph_params & params) : llm_graph_co
                 LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
-        cur = build_ffn(cur,
-                model.layers[il].ffn_up,   NULL,
-                model.layers[il].ffn_gate, NULL,
-                NULL,                      NULL,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(cur, "ffn_sub_out", il);
+        if (hparams.llm_ffn_op == LLM_FFN_RELU_SQR) {
+            // bitnet-b1.58-2B-4T (HF BitNetMLP):
+            // down_proj(ffn_sub_norm(relu2(gate_proj(x)) * up_proj(x))).
+            ggml_tensor * gate_lin = build_lora_mm(model.layers[il].ffn_gate, cur);
+            cb(gate_lin, "ffn_gate", il);
+            gate_lin = ggml_relu(ctx0, gate_lin);
+            cb(gate_lin, "ffn_gate_relu", il);
+            gate_lin = ggml_sqr(ctx0, gate_lin);
+            cb(gate_lin, "ffn_gate_relu2", il);
+            ggml_tensor * up_lin = build_lora_mm(model.layers[il].ffn_up, cur);
+            cb(up_lin, "ffn_up", il);
+            cur = ggml_mul(ctx0, gate_lin, up_lin);
+            cb(cur, "ffn_sub_out", il);
+        } else {
+            // 1bitLLM BitNet: down_proj(ffn_layernorm(silu(gate_proj(x)) * up_proj(x))).
+            cur = build_ffn(cur,
+                    model.layers[il].ffn_up,   NULL,
+                    model.layers[il].ffn_gate, NULL,
+                    NULL,                      NULL,
+                    NULL,
+                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(cur, "ffn_sub_out", il);
+        }
 
         cur = build_norm(cur,
                 model.layers[il].ffn_sub_norm, NULL,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Iterable, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -14,12 +15,27 @@ class BitnetModel(TextModel):
     model_arch = gguf.MODEL_ARCH.BITNET
 
     def set_vocab(self):
-        self._set_vocab_sentencepiece()
+        # bitnet-b1.58-2B-4T ships a Llama-3 BPE tokenizer.json and no tokenizer.model
+        if (self.dir_model / "tokenizer.model").is_file():
+            self._set_vocab_sentencepiece()
+        else:
+            self._set_vocab_gpt2()
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
         self.gguf_writer.add_rope_scaling_type(gguf.RopeScalingType.LINEAR)
         self.gguf_writer.add_rope_scaling_factor(1.0)
+        # 1bitLLM BitNet uses silu; microsoft bitnet-b1.58-2B-4T uses relu2.
+        # AutoConfig supplies a default even for a missing source field. Only
+        # serialize an explicit activation, keeping legacy files on SiLU.
+        config = self.dir_model / "config.json"
+        if config.is_file():
+            with config.open(encoding="utf-8") as f:
+                hidden_act = json.load(f).get("hidden_act")
+            if hidden_act is not None:
+                if hidden_act not in ("silu", "relu2"):
+                    raise ValueError(f"unsupported BitNet hidden activation: {hidden_act}")
+                self.gguf_writer.add_hidden_act(hidden_act)
 
     def weight_quant(self, weight: Tensor) -> Tensor:
         dtype = weight.dtype
