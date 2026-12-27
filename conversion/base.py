@@ -3616,12 +3616,12 @@ def get_model_architecture(hparams: dict[str, Any], model_type: ModelType) -> st
         return arch
 
     # if "architectures" is found in the sub-config, use that instead
-    if model_type == ModelType.TEXT and text_config.get("architectures") is not None:
+    if model_type == ModelType.TEXT and text_config.get("architectures"):
         arch = text_config["architectures"][0]
-    elif model_type == ModelType.MMPROJ and vision_config.get("architectures") is not None:
+    elif model_type == ModelType.MMPROJ and vision_config.get("architectures"):
         arch = vision_config["architectures"][0]
     # some models (llava_onevision2) only declare the architecture inside text_config
-    if arch is None and text_config.get("architectures") is not None:
+    if arch is None and text_config.get("architectures"):
         arch = text_config["architectures"][0]
     # some configs only have a model_type (fishaudio/s2-pro)
     if arch is None:
