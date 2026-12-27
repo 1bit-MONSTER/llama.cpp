@@ -25,6 +25,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -147,6 +149,75 @@ static bool match_sum_rows(const DispatchMatchContext & context, DispatchMatch &
     dispatch.bindings.push_back({ input->id, 0, input->byte_count });
     dispatch.bindings.push_back({ output->id, 0, output->byte_count });
     finish(context, match, std::move(dispatch));
+    return true;
+}
+
+// Lower a packed, non-overlapping average pool to existing Loom kernels. The strided copy
+// turns each spatial tile into a single contiguous row. Its fourth coordinate combines
+// output y, channel and batch, which all advance by the same number of source rows.
+static bool match_avg_pool_2d(const DispatchMatchContext & context, DispatchMatch & match) {
+    const Value * input = nullptr;
+    const Value * output = nullptr;
+    if (!row_op_values(context, GGML_OP_POOL_2D, GGML_TYPE_F32, input, output)) {
+        return false;
+    }
+    const auto * p = op_params_as<Pool2DParams>(context.root_node->params);
+    if (!p || p->op != GGML_OP_POOL_AVG || p->kx <= 0 || p->ky <= 0 || p->sx != p->kx || p->sy != p->ky ||
+        p->px != 0 || p->py != 0) {
+        return false;
+    }
+    const int64_t width = input->ne[0];
+    const int64_t height = input->ne[1];
+    const int64_t columns = int64_t(p->kx) * p->ky;
+    const int64_t rows = output->element_count;
+    if (width % p->kx || height % p->ky || width / p->kx != output->ne[0] || height / p->ky != output->ne[1] ||
+        input->ne[2] != output->ne[2] || input->ne[3] != output->ne[3] ||
+        columns >= 4096 || rows <= 0 || rows >= 16777216 || input->element_count != columns * rows ||
+        input->element_count >= 268435456 || input->byte_count != size_t(input->element_count) * sizeof(float) ||
+        output->byte_count != size_t(rows) * sizeof(float)) {
+        return false;
+    }
+
+    const ValueId tiles(context.next_plan_value.value);
+    const ValueId sums(tiles.value + 1);
+    match.transients.push_back({ tiles, "common.pool2d.tiles", input->byte_count, 256 });
+    match.transients.push_back({ sums, "common.pool2d.sums", output->byte_count, 256 });
+
+    Dispatch copy;
+    copy.kernel = make_kernel_specialization(kCopyStridedKernel);
+    auto & dims = copy.kernel.integer_parameters;
+    dims.emplace("ne0", p->kx);
+    dims.emplace("ne1", p->ky);
+    dims.emplace("ne2", output->ne[0]);
+    dims.emplace("ne3", rows / output->ne[0]);
+    dims.emplace("s0", 1);
+    dims.emplace("s1", width);
+    dims.emplace("s2", p->kx);
+    dims.emplace("s3", width * p->ky);
+    dims.emplace("source_extent", input->element_count);
+    copy.bindings.push_back({ input->id, 0, input->byte_count });
+    copy.bindings.push_back({ tiles, 0, input->byte_count });
+    match.dispatches.push_back(std::move(copy));
+
+    Dispatch sum;
+    sum.kernel = make_kernel_specialization(kSumRowsKernel);
+    sum.kernel.integer_parameters.emplace("column_count", columns);
+    sum.kernel.integer_parameters.emplace("row_count", rows);
+    sum.bindings.push_back({ tiles, 0, input->byte_count });
+    sum.bindings.push_back({ sums, 0, output->byte_count });
+    match.dispatches.push_back(std::move(sum));
+
+    static constexpr KernelCatalogRef scale_kernel = GGML_HRX_KERNEL_REF("loom_libs", "ggml_scale_bias_f32");
+    Dispatch scale;
+    scale.kernel = make_kernel_specialization(scale_kernel);
+    scale.kernel.integer_parameters.emplace("element_count", rows);
+    std::ostringstream factor;
+    factor << std::setprecision(std::numeric_limits<float>::max_digits10) << 1.0f / columns;
+    scale.kernel.compile_parameters.emplace("ggml.scale.scale", factor.str());
+    scale.kernel.compile_parameters.emplace("ggml.scale.bias", "0");
+    scale.bindings.push_back({ sums, 0, output->byte_count });
+    scale.bindings.push_back({ output->id, 0, output->byte_count });
+    finish(context, match, std::move(scale));
     return true;
 }
 
@@ -1300,6 +1371,8 @@ void register_small_rows_dispatches(DispatchRegistryBuilder & registry) {
                    DispatchSource::Common, match_dsv4_hc_comb });
     registry.add({ "common.norm_rows_f32", GGML_OP_NORM, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
                    match_norm_rows });
+    registry.add({ "common.avg_pool_2d_f32", GGML_OP_POOL_2D, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
+                   match_avg_pool_2d });
     registry.add({ "common.sum_rows_f32", GGML_OP_SUM_ROWS, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,
                    match_sum_rows });
     registry.add({ "common.argsort_rows_f32", GGML_OP_ARGSORT, DispatchMatchKind::SingleOp, 0, DispatchSource::Common,

@@ -4,6 +4,7 @@
 #include "dispatch-moe-routing-layout.h"
 #include "dispatch-mul-mat-weight-format.h"
 #include "ggml.h"
+#include "mul-mat-id-admission.h"
 #include "graph/graph-matcher.h"
 #include "kernel-corpus/kernel-corpus-catalog-verify.h"
 
@@ -32,6 +33,11 @@ struct CommonMulMatIdMatch {
     int64_t                     input_route_count  = 0;
     int64_t                     expert_count       = 0;
     CommonMulMatWeightFormat    weight_format      = CommonMulMatWeightFormat::Q4K;
+
+    int64_t packed_format = 0;
+    int64_t config_format() const {
+        return packed_format ? packed_format : common_mul_mat_format_config_value(weight_format);
+    }
 
     bool matched() const { return input != nullptr && weight != nullptr && output != nullptr && route_ids != nullptr; }
 };
@@ -217,7 +223,8 @@ inline bool common_mul_mat_id_bundle_matches(const CommandPlanMoeRoutingBundle &
 inline CommonMulMatIdMatch common_match_mul_mat_id_any_format(const Graph &       graph,
                                                               const GraphNode *   node,
                                                               const CommandPlan & plan,
-                                                              bool                allow_scale = false) {
+                                                              bool                allow_scale = false,
+                                                              bool                allow_packed = false) {
     CommonMulMatIdMatch match;
     if (node == nullptr || node->op != GGML_OP_MUL_MAT_ID || !graph.has_index()) {
         return match;
@@ -239,7 +246,12 @@ inline CommonMulMatIdMatch common_match_mul_mat_id_any_format(const Graph &     
     }
 
     CommonMulMatWeightFormat format = CommonMulMatWeightFormat::Q4K;
-    if (!common_mul_mat_format_for_type(weight->type, format)) {
+    if (allow_packed && rocmfp4_mul_mat_id_supported(weight, input, route_ids, scale, output) &&
+        !(output->tensor && output->tensor->src[4])) {
+        // These variants use the dense F16 packet geometry, decoding four packed values at load time.
+        format = CommonMulMatWeightFormat::F16;
+        match.packed_format = weight->type == GGML_TYPE_Q4_0_ROCMFP4_FAST ? 101 : 100;
+    } else if (!common_mul_mat_format_for_type(weight->type, format)) {
         return {};
     }
 

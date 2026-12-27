@@ -198,7 +198,9 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
             LOG_WRN("%s: please report this on github as an issue\n", __func__);
             LOG_WRN("%s: *****************************************************************\n", __func__);
             flash_attn_type = MTMD_FLASH_ATTN_TYPE_DISABLED;
-            reserve_compute_meta(batch);
+            // The fallback rebuilds the graph in the same metadata buffer. Both the
+            // support flags and tensor pointers must describe the replacement graph.
+            info = reserve_compute_meta(batch);
         }
     } else {
         info = reserve_compute_meta(batch);
@@ -255,11 +257,22 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
         /*.ops      = */ {},
     };
 
-    // check op support
-    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+    // Query backend support separately from actual scheduler placement.
+    int aliases = 0;
+    int unsupported = 0;
+    for (int i = 0; i < n_nodes; i++) {
         ggml_tensor * node = ggml_graph_node(gf, i);
+        // Match ggml_is_view_op in the scheduler. These aliases inherit storage
+        // from their source and require no standalone backend kernel.
+        if (node->view_src != nullptr &&
+            (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+             node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE)) {
+            ++aliases;
+            continue;
+        }
         res.ops.push_back({node, true});
         if (!ggml_backend_supports_op(backends.backend, node)) {
+            ++unsupported;
             res.ops.back().is_accel = false;
             if (node->op == GGML_OP_FLASH_ATTN_EXT) {
                 res.fattn    = false;
@@ -268,6 +281,10 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
         }
     }
 
+    LOG_INF("%s: reserve only, backend=%s, flash_attn=%s, supported=%d, unsupported=%d, aliases=%d, nodes=%d\n",
+            __func__, ggml_backend_name(backends.backend),
+            flash_attn_type == MTMD_FLASH_ATTN_TYPE_ENABLED ? "enabled" : "disabled",
+            n_nodes - aliases - unsupported, unsupported, aliases, n_nodes);
     return res;
 }
 

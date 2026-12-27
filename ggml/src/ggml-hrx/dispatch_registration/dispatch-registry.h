@@ -59,6 +59,8 @@ struct DispatchMatchContext {
     // therefore declines a match that covers the later end of a pair whose earlier end has not been scheduled, and a
     // narrower registration takes the root. Null: nothing is known (a capability probe).
     const std::vector<std::pair<size_t, size_t>> * alias_order_edges = nullptr;
+    // Capability probes without a target retain the default implementation.
+    const DispatchTarget * target = nullptr;
 };
 
 // Non-native weight bindings require bytes that remain available after graph import.

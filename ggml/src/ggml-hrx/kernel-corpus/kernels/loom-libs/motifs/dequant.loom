@@ -11511,7 +11511,15 @@ func.def inline @ggml_dequant_weight_row_bytes(%weight_format: index, %hidden_si
   %prism_ptq1_row_bytes = index.scale %q1_0_block_count, %prism_ptq1_block_bytes : index, offset -> offset
   %selected1 = scf.select %is_prism_pq2, %prism_pq2_row_bytes, %selected0 : offset
   %selected = scf.select %is_prism_ptq1, %prism_ptq1_row_bytes, %selected1 : offset
-  func.return %selected : offset
+  %dual_fp4 = index.constant 100 : index
+  %fast_fp4 = index.constant 101 : index
+  %is_dual_fp4 = index.cmp eq, %weight_format, %dual_fp4 : index
+  %is_fast_fp4 = index.cmp eq, %weight_format, %fast_fp4 : index
+  %fast_bytes = index.constant 17 : offset
+  %fast_row = index.scale %legacy_block_count, %fast_bytes : index, offset -> offset
+  %with_dual = scf.select %is_dual_fp4, %nvfp4_row_bytes, %selected : offset
+  %with_fast = scf.select %is_fast_fp4, %fast_row, %with_dual : offset
+  func.return %with_fast : offset
 }
 
 // Centralizes row-format decoding for FP16 WMMA staging. Each format path is
@@ -11526,6 +11534,112 @@ func.def inline @ggml_dequant_weight_row_bytes(%weight_format: index, %hidden_si
 //   39/43/34/35: MXFP4/NVFP4/TQ1_0/TQ2_0 (motifs/dequant_1bit.loom)
 //   80/81: Q8_0/Q8_1
 //   16/30/32: F16/BF16/F32
+// ROCmFPX (MIT, charlie12345/ROCmFPX@fb08d7cdb). Four-value variant of
+// hrx/mul_mat_id_rocmfp4_f32.gfx1151.loom for the F16 expert kernels.
+// Each work item loads four aligned-in-K codes from one 16-value half.
+// FAST blocks have one UE4M3 scale and no byte at offset 17.
+func.def inline @ggml_mmid_rocmfp4_values4(%codes: vector<1xi32>) -> (vector<4xf32>) {
+  // Four bytes in parallel. For m = code & 7, add (m & 3) only when m >= 4.
+  %mask7 = vector.splati 117901063 : vector<1xi32>
+  %mask4 = vector.splati 67372036 : vector<1xi32>
+  %shift2 = vector.splati 2 : vector<1xi32>
+  %shift3 = vector.splati 3 : vector<1xi32>
+  %shift7 = vector.splati 7 : vector<1xi32>
+  %bias = vector.splati -2139062144 : vector<1xi32>
+  %m = vector.andi %codes, %mask7 : vector<1xi32>
+  %flag = vector.andi %m, %mask4 : vector<1xi32>
+  %flag1 = vector.shrui %flag, %shift2 : vector<1xi32>
+  %sel = vector.subi %flag, %flag1 : vector<1xi32>
+  %extra = vector.andi %sel, %m : vector<1xi32>
+  %mag = vector.addi %m, %extra : vector<1xi32>
+  // Negative codes use (127 ^ mag) + 1. Positive codes use mag + 128.
+  // The resulting biased bytes are always in [118,138], so no inter-byte carry.
+  %mask8 = vector.splati 134744072 : vector<1xi32>
+  %sign0 = vector.andi %codes, %mask8 : vector<1xi32>
+  %sign = vector.shrui %sign0, %shift3 : vector<1xi32>
+  %signbit = vector.shli %sign, %shift7 : vector<1xi32>
+  %mask = vector.subi %signbit, %sign : vector<1xi32>
+  %flip = vector.xori %mag, %mask : vector<1xi32>
+  %inc = vector.subi %bias, %mask : vector<1xi32>
+  %biased = vector.addi %flip, %inc : vector<1xi32>
+  %bytes = vector.bitcast %biased : vector<1xi32> to vector<4xi8>
+  %n = vector.uitofp %bytes : vector<4xi8> to vector<4xf32>
+  %c128 = vector.splatf 128.0 : vector<4xf32>
+  %value = vector.subf %n, %c128 : vector<4xf32>
+  func.return %value : vector<4xf32>
+}
+
+func.def inline @ggml_mmid_rocmfp4_ue4m3_to_f32(%e: index) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %c119 = index.constant 119 : index
+  %c126 = index.constant 126 : index
+  %c1048576 = index.constant 1048576 : index
+  %c8388608 = index.constant 8388608 : index
+  %inv1024 = scalar.constant 0.0009765625 : f32
+  %zero = scalar.constant 0.0 : f32
+  %exp = index.div %e, %c8 : index
+  %man = index.rem %e, %c8 : index
+  %exp0 = index.cmp eq, %exp, %c0 : index
+  %expb = index.add %exp, %c119 : index
+  %expbs = index.mul %expb, %c8388608 : index
+  %mans = index.mul %man, %c1048576 : index
+  %bits = index.add %expbs, %mans : index
+  %bits32 = index.cast %bits : index to i32
+  %norm = scalar.bitcast %bits32 : i32 to f32
+  %man32 = index.cast %man : index to i32
+  %manf = scalar.sitofp %man32 : i32 to f32
+  %subf = scalar.mulf %manf, %inv1024 : f32
+  %decoded = scf.select %exp0, %subf, %norm : f32
+  // the publisher's helper returns 0 for every scale byte above 0x7e
+  %nonfinite = index.cmp ugt, %e, %c126 : index
+  %out = scf.select %nonfinite, %zero, %decoded : f32
+  func.return %out : f32
+}
+
+func.def inline @ggml_mmid_rocmfp4_read4(%weight: buffer, %row: offset, %k: index, %stride: index) -> (vector<4xf16>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c18 = index.constant 18 : index
+  %c32 = index.constant 32 : index
+  %c255 = index.constant 255 : index
+  %o1 = index.constant 1 : offset
+  %ib = index.div %k, %c32 : index
+  %within = index.rem %k, %c32 : index
+  %upper = index.cmp uge, %within, %c16 : index
+  %dual = index.cmp eq, %stride, %c18 : index
+  %second = scalar.andi %upper, %dual : i1
+  %inc = scf.select %second, %c1, %c0 : index
+  %si = index.add %c16, %inc : index
+  %so = index.scale %si, %o1 : index, offset -> offset
+  %off = index.mul %ib, %stride : index
+  %delta = index.scale %off, %o1 : index, offset -> offset
+  %block = index.add %row, %delta : offset
+  %scale_pos = index.add %block, %so : offset
+  %sv = buffer.view %weight[%scale_pos] : buffer -> view<1xi8>
+  %sb = view.load %sv[%c0] : view<1xi8> -> i8
+  %sext = index.cast %sb : i8 to index
+  %e = index.andi %sext, %c255 : index
+  %scale = func.call @ggml_mmid_rocmfp4_ue4m3_to_f32(%e) : (index) -> (f32)
+  %scales = vector.from_elements %scale, %scale, %scale, %scale : vector<4xf32>
+  %start = index.rem %k, %c16 : index
+  %start_off = index.scale %start, %o1 : index, offset -> offset
+  %first = index.add %block, %start_off : offset
+  %v = buffer.view %weight[%first] : buffer -> view<4xi8, align(1)>
+  %bytes = vector.load %v[%c0] : view<4xi8, align(1)> -> vector<4xi8>
+  %raw = vector.bitcast %bytes : vector<4xi8> to vector<1xi32>
+  %four = vector.splati 4 : vector<1xi32>
+  %shifted = vector.shrui %raw, %four : vector<1xi32>
+  %selected = scf.select %upper, %shifted, %raw : vector<1xi32>
+  %mask = vector.splati 252645135 : vector<1xi32>
+  %codes = vector.andi %selected, %mask : vector<1xi32>
+  %values = func.call @ggml_mmid_rocmfp4_values4(%codes) : (vector<1xi32>) -> (vector<4xf32>)
+  %scaled = vector.mulf %values, %scales : vector<4xf32>
+  %result = vector.fptrunc %scaled : vector<4xf32> to vector<4xf16>
+  func.return %result : vector<4xf16>
+}
+
 func.def inline @ggml_dequant_f16_vector4(%iq4nl_table: vector<16xi8>, %iq3s_grid_low0: vector<32xf32>, %iq3s_grid_low1: vector<32xf32>, %iq3s_grid_low2: vector<32xf32>, %iq3s_grid_low3: vector<32xf32>, %iq3s_grid_low4: vector<32xf32>, %iq3s_grid_low5: vector<32xf32>, %iq3s_grid_low6: vector<32xf32>, %iq3s_grid_low7: vector<32xf32>, %iq3s_grid_low8: vector<32xf32>, %iq3s_grid_low9: vector<32xf32>, %iq3s_grid_low10: vector<32xf32>, %iq3s_grid_low11: vector<32xf32>, %iq3s_grid_low12: vector<32xf32>, %iq3s_grid_low13: vector<32xf32>, %iq3s_grid_low14: vector<32xf32>, %iq3s_grid_low15: vector<32xf32>, %iq3s_grid_high0: vector<32xf32>, %iq3s_grid_high1: vector<32xf32>, %iq3s_grid_high2: vector<32xf32>, %iq3s_grid_high3: vector<32xf32>, %iq3s_grid_high4: vector<32xf32>, %iq3s_grid_high5: vector<32xf32>, %iq3s_grid_high6: vector<32xf32>, %iq3s_grid_high7: vector<32xf32>, %iq3s_grid_high8: vector<32xf32>, %iq3s_grid_high9: vector<32xf32>, %iq3s_grid_high10: vector<32xf32>, %iq3s_grid_high11: vector<32xf32>, %iq3s_grid_high12: vector<32xf32>, %iq3s_grid_high13: vector<32xf32>, %iq3s_grid_high14: vector<32xf32>, %iq3s_grid_high15: vector<32xf32>, %weight_format: index, %weight: buffer, %row_byte_base: offset, %input_size: index, %quant_block: index, %quant_group: index, %packet: index, %k: index) -> (vector<4xf16>) {
   %q1_0_format = index.constant 10 : index
   %c3 = index.constant 11 : index
@@ -11850,7 +11964,21 @@ func.def inline @ggml_dequant_f16_vector4(%iq4nl_table: vector<16xi8>, %iq3s_gri
   }
   %selected1 = scf.select %is_prism_pq2, %prism_pq2_values, %selected0 : vector<4xf16>
   %selected = scf.select %is_prism_ptq1, %prism_ptq1_values, %selected1 : vector<4xf16>
-  func.return %selected : vector<4xf16>
+  %dual_fp4 = index.constant 100 : index
+  %fast_fp4 = index.constant 101 : index
+  %is_dual_fp4 = index.cmp eq, %weight_format, %dual_fp4 : index
+  %is_fast_fp4 = index.cmp eq, %weight_format, %fast_fp4 : index
+  %packed = scalar.ori %is_dual_fp4, %is_fast_fp4 : i1
+  %result_fp4 = scf.if %packed -> (vector<4xf16>) {
+    %stride_dual = index.constant 18 : index
+    %stride_fast = index.constant 17 : index
+    %stride_fp4 = scf.select %is_dual_fp4, %stride_dual, %stride_fast : index
+    %values_fp4 = func.call @ggml_mmid_rocmfp4_read4(%weight, %row_byte_base, %k, %stride_fp4) : (buffer, offset, index, index) -> (vector<4xf16>)
+    scf.yield %values_fp4 : vector<4xf16>
+  } else {
+    scf.yield %selected : vector<4xf16>
+  }
+  func.return %result_fp4 : vector<4xf16>
 }
 
 // Centralizes row-format decoding for F32 row-gather outputs.

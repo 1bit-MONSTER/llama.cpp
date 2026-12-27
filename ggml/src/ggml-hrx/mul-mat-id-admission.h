@@ -50,6 +50,9 @@ enum class mul_mat_id_placement {
     placeable,
     weight_type,     // no kernel dequantizes this type for routed experts
     contraction,     // the contraction width is one the HRX MUL_MAT_ID kernels do not take
+    scaled_f16,      // an explicit per-expert scale remains after ROCmFP4 conversion
+    f16_layout,
+    rocmfp4_layout,
     scaled_layout,   // NVFP4 needs the scaled MUL_MAT_ID kernels' 128-expert [128] f32 per-expert layout
 };
 
@@ -65,11 +68,7 @@ inline bool mul_mat_id_weight_type_refused(enum ggml_type type) {
     return ggml_needs_scale(type) && type != GGML_TYPE_NVFP4;
 }
 
-// Quantized-weight scales (upstream PR 28898 / 33266): a backend without a scale epilogue must reject a
-// scaled MUL_MAT / MUL_MAT_ID so the CPU computes it. No HRX dense MUL_MAT matcher binds src[2]/src[3], and
-// the only scaled MUL_MAT_ID form HRX executes is the 4-input NVFP4 per-expert [128] f32 layout matched by
-// common.mul_mat_id.scaled_nvfp4.f32_f32_wmma. Every other scaled form is refused, never run with its scale
-// dropped. These predicates are also what device_supports_op and mul_mat_id_requires_cpu ask.
+// HRX has no dense scale epilogue. Only the routed NVFP4, F16 and ROCmFP4 matchers bind explicit weight scales.
 inline bool mul_mat_has_scale_input(const ggml_tensor * op) {
     return op != nullptr && (op->src[2] != nullptr || op->src[3] != nullptr);
 }
@@ -78,15 +77,86 @@ inline bool mul_mat_id_has_scale_input(const ggml_tensor * op) {
     return op != nullptr && (op->src[3] != nullptr || op->src[4] != nullptr);
 }
 
+inline bool mul_mat_id_expert_scale_supported(int64_t experts, const ggml_tensor * scale) {
+    return experts == 128 && scale != nullptr && scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
+           scale->ne[0] == 128 && scale->ne[1] == 1 && scale->ne[2] == 1 && scale->ne[3] == 1;
+}
+
+inline bool rocmfp4_expert_type(ggml_type type) {
+    return type == GGML_TYPE_Q4_0_ROCMFP4 || type == GGML_TYPE_Q4_0_ROCMFP4_FAST;
+}
+
+inline bool mul_mat_id_expert_shape(const int64_t * ne) {
+    return ne[1] >= 1 && ne[1] <= 262144 && ne[2] >= 1 && ne[2] <= 512 && ne[3] == 1;
+}
+
+inline bool rocmfp4_expert_shape(const int64_t * ne) {
+    return ne[0] >= 32 && ne[0] <= 32768 && ne[0] % 32 == 0 && mul_mat_id_expert_shape(ne);
+}
+
+inline bool rocmfp4_expert_scale(ggml_type type, const int64_t * ne, int64_t experts) {
+    return type == GGML_TYPE_F32 && ne[0] == experts && ne[1] == 1 && ne[2] == 1 && ne[3] == 1;
+}
+
+// Graph values and scheduler tensors use the same kernel layout.
+template <typename Tensor>
+inline bool rocmfp4_expert_layout(const Tensor * weight, const Tensor * scale) {
+    if (!weight || !rocmfp4_expert_type(weight->type) || !rocmfp4_expert_shape(&weight->ne[0])) {
+        return false;
+    }
+    const size_t block = ggml_type_size(weight->type);
+    const size_t row = block * (weight->ne[0] / 32);
+    return weight->nb[0] == block && weight->nb[1] == row && weight->nb[2] == row * weight->ne[1] &&
+           (!scale || (rocmfp4_expert_scale(scale->type, &scale->ne[0], weight->ne[2]) &&
+                       scale->nb[0] == sizeof(float)));
+}
+
+inline bool rocmfp4_expert_supported(const ggml_tensor * weight, const ggml_tensor * scale) {
+    return rocmfp4_expert_layout(weight, scale);
+}
+
+template <typename Tensor>
+inline bool rocmfp4_mul_mat_id_supported(const Tensor * weight, const Tensor * input, const Tensor * ids,
+                                        const Tensor * scale, const Tensor * output, bool allow_empty = false) {
+    if (!rocmfp4_expert_layout(weight, scale) || !input || !ids || !output ||
+        ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 || ids->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    const int64_t routes = ids->ne[0];
+    const int64_t tokens = ids->ne[1];
+    if (routes < 1 || routes > 32 || tokens < (allow_empty ? 0 : 1) || tokens > 4096 ||
+        input->ne[1] < 1 || routes % input->ne[1] != 0) {
+        return false;
+    }
+    // Activation rows use index arithmetic before the kernel converts to byte offsets.
+    // Keep the last element within signed i32, including for the 4096-token fit graph.
+    if (tokens * input->ne[1] * weight->ne[0] > (int64_t(1) << 31)) {
+        return false;
+    }
+    if (tokens > 1 && (ids->nb[1] % sizeof(int32_t) != 0 || ids->nb[1] < size_t(routes) * sizeof(int32_t) ||
+                       ids->nb[1] > 512 * sizeof(int32_t))) {
+        return false;
+    }
+    auto dense = [tokens](const Tensor * tensor, int64_t width, int64_t count) {
+        const size_t bytes = sizeof(float) * width;
+        return tensor->type == GGML_TYPE_F32 && tensor->ne[0] == width && tensor->ne[1] == count &&
+               tensor->ne[2] == tokens && tensor->ne[3] == 1 && tensor->nb[0] == sizeof(float) &&
+               (count == 1 || tensor->nb[1] == bytes) && (tokens == 1 || tensor->nb[2] == count * bytes);
+    };
+    return dense(input, weight->ne[0], input->ne[1]) && dense(output, weight->ne[1], routes);
+}
+
 inline bool mul_mat_id_scaled_layout_supported(const ggml_tensor * op) {
     if (op == nullptr || op->op != GGML_OP_MUL_MAT_ID || op->src[0] == nullptr || op->src[4] != nullptr) {
         return false;
     }
     const ggml_tensor * weight = op->src[0];
     const ggml_tensor * scale  = op->src[3];
-    return weight->type == GGML_TYPE_NVFP4 && weight->ne[2] == 128 && scale != nullptr &&
-           scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) && scale->ne[0] == 128 &&
-           scale->ne[1] == 1 && scale->ne[2] == 1 && scale->ne[3] == 1;
+    if (rocmfp4_expert_type(weight->type)) {
+        return scale != nullptr && rocmfp4_expert_supported(weight, scale);
+    }
+    return (weight->type == GGML_TYPE_NVFP4 || weight->type == GGML_TYPE_F16) &&
+           mul_mat_id_expert_scale_supported(weight->ne[2], op->src[3]);
 }
 
 // The contraction widths the HRX MUL_MAT_ID kernels take for a weight of `type`: the per-format table the matchers
@@ -101,6 +171,9 @@ inline bool mul_mat_id_scaled_layout_supported(const ggml_tensor * op) {
 inline bool mul_mat_id_input_size_supported(enum ggml_type type, int64_t ne0) {
     if (ne0 <= 0) {
         return true;   // unknown width: no contraction refusal, as the rule this replaced did
+    }
+    if (rocmfp4_expert_type(type)) {
+        return ne0 >= 32 && ne0 <= 32768 && ne0 % 32 == 0;
     }
     if (ne0 < 256 || ne0 > 32768) {
         return false;
@@ -173,7 +246,16 @@ inline std::string mul_mat_id_refusal_message(const std::string & name, enum ggm
         case mul_mat_id_placement::contraction:
             rule = "the contraction is not a width the HRX MUL_MAT_ID kernels take for this weight type "
                    "(range 256..32768: Q1_0/PQ2_0/PTQ1_0 %128, Q2_0 %64, Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL/MXFP4/"
-                   "Q8_0/Q8_1/F16/BF16/F32 %32, IQ2_S and every other type %256; NVFP4 %64)";
+                   "Q8_0/Q8_1/F16/BF16/F32 %32, IQ2_S and every other type %256; NVFP4 %64; ROCmFP4 32..32768 %32)";
+            break;
+        case mul_mat_id_placement::rocmfp4_layout:
+            rule = "packed ROCmFP4 routed experts need contiguous [K,M,E] weights, M <= 262144, E <= 512 and an optional F32 [E] scale";
+            break;
+        case mul_mat_id_placement::f16_layout:
+            rule = "F16 routed experts need [K,M,E] with M <= 262144 and E <= 512";
+            break;
+        case mul_mat_id_placement::scaled_f16:
+            rule = "F16 routed experts with an explicit scale need 128 experts, a [128] F32 weight scale and no input scale";
             break;
         case mul_mat_id_placement::scaled_layout:
             rule = "NVFP4 routed experts need the 128-expert layout and a per-expert [128] F32 scale tensor "
@@ -216,6 +298,26 @@ inline std::string mul_mat_id_metadata_refusal(const struct gguf_context * meta)
         const int64_t * ne = gguf_get_tensor_ne(meta, i);
         const int64_t ne0 = ne[0];
         mul_mat_id_placement placement = mul_mat_id_placement_of(type, ne0);
+        if (placement == mul_mat_id_placement::placeable && rocmfp4_expert_type(type)) {
+            const std::string base(name, std::strlen(name) - (sizeof(".weight") - 1));
+            const int64_t sid = gguf_find_tensor(meta, (base + ".scale").c_str());
+            if (!rocmfp4_expert_shape(ne) ||
+                (sid >= 0 && !rocmfp4_expert_scale(gguf_get_tensor_type(meta, sid), gguf_get_tensor_ne(meta, sid), ne[2])) ||
+                gguf_find_tensor(meta, (base + ".input_scale").c_str()) >= 0) {
+                placement = mul_mat_id_placement::rocmfp4_layout;
+            }
+        }
+        if (placement == mul_mat_id_placement::placeable && type == GGML_TYPE_F16) {
+            const std::string base(name, std::strlen(name) - (sizeof(".weight") - 1));
+            const int64_t sid = gguf_find_tensor(meta, (base + ".scale").c_str());
+            if (!mul_mat_id_expert_shape(ne)) {
+                placement = mul_mat_id_placement::f16_layout;
+            } else if (gguf_find_tensor(meta, (base + ".input_scale").c_str()) >= 0 ||
+                       (sid >= 0 && (ne[2] != 128 || !rocmfp4_expert_scale(gguf_get_tensor_type(meta, sid),
+                                                                         gguf_get_tensor_ne(meta, sid), 128)))) {
+                placement = mul_mat_id_placement::scaled_f16;
+            }
+        }
         if (placement == mul_mat_id_placement::placeable && type == GGML_TYPE_NVFP4) {
             // The scaled MUL_MAT_ID kernels hard-code the per-expert scales vector as 128 f32 values
             // and the model's scale tensor is `<tensor>.scale` beside `<tensor>.weight`.

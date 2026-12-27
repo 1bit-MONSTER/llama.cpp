@@ -65,6 +65,11 @@ struct Pool1DParams {
     int32_t      padding = 0;
 };
 
+struct Pool2DParams {
+    ggml_op_pool op;
+    int32_t kx, ky, sx, sy, px, py;
+};
+
 struct GluParams {
     ggml_glu_op op = GGML_GLU_OP_REGLU;
     bool        swapped = false;
@@ -196,7 +201,8 @@ using OpParams = std::variant<
     UpscaleParams,
     Im2colParams,
     SsmScanParams,
-    ArangeParams>;
+    ArangeParams,
+    Pool2DParams>;
 // clang-format on
 
 template <typename T> const T * op_params_as(const OpParams & params) {

@@ -21,7 +21,7 @@ config.decl @ggml.mul_mat_id.route_count : %value: index where [range(%value, 1,
 
 config.decl @ggml.mul_mat_id.input_route_count : %value: index where [range(%value, 1, 32)]
 
-config.decl @ggml.mul_mat_id.weight_format : %value: index where [range(%value, 4, 81)]
+config.decl @ggml.mul_mat_id.weight_format : %value: index where [range(%value, 4, 101)]
 
 config.decl @ggml.workload.token_capacity : %value: index where [range(%value, 1, 2048)]
 

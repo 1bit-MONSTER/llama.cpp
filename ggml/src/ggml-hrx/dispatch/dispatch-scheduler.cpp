@@ -42,7 +42,7 @@ static bool try_match_registration(const Graph &              graph,
                                    const std::vector<std::pair<size_t, size_t>> * alias_order_edges = nullptr) {
     const DispatchMatchContext context = {
         graph, node, node_index, covered_nodes, plan, next_plan_value, nullptr, target.row64_weight_policy,
-        alias_order_edges,
+        alias_order_edges, &target,
     };
     return registry.match(context, match, diagnostics);
 }

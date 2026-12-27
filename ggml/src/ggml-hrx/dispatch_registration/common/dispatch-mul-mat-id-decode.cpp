@@ -33,7 +33,8 @@ constexpr int64_t kMaximumDecodeTokens = 4;
 constexpr int64_t kMaximumDecodeRows   = 64;
 
 bool match_mul_mat_id_decode_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
-    const CommonMulMatIdMatch match = common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan);
+    const CommonMulMatIdMatch match = common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan, false,
+            context.target && context.target->architecture == "gfx1151");
     if (!match.matched() || match.token_count < 1 || match.token_count > kMaximumDecodeTokens ||
         match.token_count * match.route_count > kMaximumDecodeRows || match.route_stride < match.route_count ||
         match.input_size < 256 || match.input_size > 32768 || match.input_size % 32 != 0 ||
@@ -62,7 +63,7 @@ bool match_mul_mat_id_decode_dispatch(const DispatchMatchContext & context, Disp
                                                common_mul_mat_id_to_config_value(match.output_size));
     dispatch.kernel.compile_parameters.emplace(
         "ggml.mul_mat_id_decode.weight_format",
-        common_mul_mat_id_to_config_value(common_mul_mat_format_config_value(match.weight_format)));
+        common_mul_mat_id_to_config_value(match.config_format()));
     dispatch.bindings.push_back({ match.input->id, 0, match.input->byte_count });
     dispatch.bindings.push_back({ match.weight->id, 0, match.weight->byte_count });
     dispatch.bindings.push_back({ match.route_ids->id, 0, match.route_ids->byte_count });

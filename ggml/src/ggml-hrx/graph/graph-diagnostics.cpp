@@ -184,6 +184,13 @@ json op_params_json(const OpParams & params) {
                     { "kind", "mul_mat"  },
                     { "hint", value.hint }
                 };
+            } else if constexpr (std::is_same_v<T, Pool2DParams>) {
+                return {
+                    { "op", static_cast<int>(value.op) },
+                    { "kernel", { value.kx, value.ky } },
+                    { "stride", { value.sx, value.sy } },
+                    { "padding", { value.px, value.py } }
+                };
             } else if constexpr (std::is_same_v<T, Pool1DParams>) {
                 return {
                     { "op",      static_cast<int>(value.op) },

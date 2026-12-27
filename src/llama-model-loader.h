@@ -18,6 +18,9 @@
 #include <unordered_map>
 #include <unordered_set>
 
+// Versioned loader capability for embedded engine memory admission.
+extern "C" LLAMA_API bool llama_hrx_packed_experts_v1(void);
+
 // lists of buffer types used for each layer
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
 
@@ -133,6 +136,14 @@ struct llama_model_loader {
     int32_t rocmfp4_dequant = 0;
     std::map<std::string, ggml_type> rocmfp4_src;   // tensor name -> the type the file carries
     bool   has_rocmfp4 = false;
+    std::unordered_set<std::string> rocmfp4_packed_experts;
+    size_t rocmfp4_packed_bytes = 0;
+    size_t rocmfp4_resident_bytes() const {
+        return n_bytes - rocmfp4_src_bytes + rocmfp4_f16_bytes;
+    }
+    bool packed_expert_device_ok(bool strict, bool hrx, size_t devices, int layers, int required) const {
+        return rocmfp4_packed_experts.empty() || (strict && hrx && devices == 1 && layers >= required);
+    }
     size_t rocmfp4_f16_bytes = 0;                   // what the materialised weights will occupy
     size_t rocmfp4_src_bytes = 0;                   // what they occupy in the file
 
@@ -142,6 +153,13 @@ struct llama_model_loader {
     // run once the tensor index is built: a converted tensor needs its own buffer (never a mapping), and the
     // load is refused when the F16 table would not fit in the memory actually available
     void prepare_rocmfp4_load();
+
+    // Placement and tensor creation must agree on the type the backend will receive.
+    bool materialize_rocmfp4_as_f16(ggml_type type, const std::string & name) const {
+        return rocmfp4_dequant == 1 &&
+               (type == GGML_TYPE_Q4_0_ROCMFP4 || type == GGML_TYPE_Q4_0_ROCMFP4_FAST) &&
+               !rocmfp4_packed_experts.count(name);
+    }
 
     // C1_G16 (types 45/46, engine#3853): decode each expert row with its c1_rows/c1_table companions and
     // requantise to Q8_0 in the model cache while loading, so the file loads straight into serve.
@@ -293,7 +311,7 @@ struct llama_model_loader {
 
     void done_getting_tensors(bool partial = false) const;
 
-    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
+    LLAMA_API void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
 
     // byte range within a mapped file
     struct mapping_range {
@@ -314,7 +332,7 @@ struct llama_model_loader {
     const void * load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const;
 
     // Returns false if cancelled by progress_callback
-    bool load_all_data(
+    LLAMA_API bool load_all_data(
             struct ggml_context * ctx,
             std::vector<ggml_backend_buffer_t> & bufs,
             llama_mlocks * lmlocks,

@@ -8123,6 +8123,15 @@ static void run_vision_op_cpu_reference_case(
     ggml_backend_free(hrx_backend);
 }
 
+static void run_vision_pool_case(int64_t width, int64_t height, int64_t channels, int64_t batch, int kx, int ky) {
+    run_vision_op_cpu_reference_case(
+        { { GGML_TYPE_F32, { width, height, channels, batch } } },
+        [=](ggml_context * c, const std::vector<ggml_tensor *> & x) {
+            return ggml_pool_2d(c, x[0], GGML_OP_POOL_AVG, kx, ky, kx, ky, 0, 0);
+        },
+        "loom_libs:ggml_sum_rows_f32", 1e-6f, 1e-6f);
+}
+
 static void run_vision_upscale_case(int64_t src, int64_t dst, int64_t channels, bool align_corners, bool strided) {
     const int32_t mode = GGML_SCALE_MODE_BILINEAR | (align_corners ? GGML_SCALE_FLAG_ALIGN_CORNERS : 0);
     VisionOpInput in{ GGML_TYPE_F32, { strided ? src + 5 : src, src, channels, 1 } };
@@ -8880,6 +8889,8 @@ static void add_cases(test_runner::Suite & suite) {
     add(suite, "vision_patch_embed_mul_mat_f16.odd_k",
         [=] { run_vision_patch_embed_mul_mat_f16_case(100, 7, 5); });
     // engine#3549: the Qwen3.5 vision projector's shapes (scaled-down channels), plus border/stride variants
+    add(suite, "vision_pool.gemma4_27_to_9", [=] { run_vision_pool_case(27, 27, 1152, 1, 3, 3); });
+    add(suite, "vision_pool.rectangular_batch", [=] { run_vision_pool_case(8, 15, 7, 2, 2, 3); });
     add(suite, "vision_upscale.align_corners_48_to_6", [=] { run_vision_upscale_case(48, 6, 8, true, false); });
     add(suite, "vision_upscale.align_corners_6_to_48_strided", [=] { run_vision_upscale_case(6, 48, 3, true, true); });
     add(suite, "vision_upscale.half_pixel_7_to_12", [=] { run_vision_upscale_case(7, 12, 5, false, false); });
