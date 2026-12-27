@@ -19,7 +19,7 @@
 // and copied here unchanged apart from the weight row (expert * output_size + row) and the input
 // row. The WMMA mul_mat_id kernel does the same work for one token at ~45 GB/s on ZAYA1-8B.
 
-config.decl @ggml.mul_mat_id_decode.weight_format : %value: index where [range(%value, 4, 81)]
+config.decl @ggml.mul_mat_id_decode.weight_format : %value: index where [range(%value, 4, 101)]
 config.decl @ggml.mul_mat_id_decode.row_capacity : %value: index where [range(%value, 1, 2048)]
 config.decl @ggml.mul_mat_id_decode.output_capacity : %value: index where [range(%value, 1, 1048576)]
 

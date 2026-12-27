@@ -1199,6 +1199,11 @@ if (TARGET ggml-hrx AND NOT GGML_BACKEND_DL)
     add_test(NAME test-hrx-attention-q-decode-head-size COMMAND test-hrx-attention-q-decode-head-size)
     set_tests_properties(test-hrx-attention-q-decode-head-size PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(test-hrx-rocmfp4-experts test-hrx-rocmfp4-experts.cpp)
+    target_link_libraries(test-hrx-rocmfp4-experts PRIVATE ggml-hrx ggml hrx::hrx loomc::loomc)
+    target_include_directories(test-hrx-rocmfp4-experts PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)
+    add_test(NAME test-hrx-rocmfp4-experts COMMAND test-hrx-rocmfp4-experts)
+
     add_executable(test-hrx-mul-mat-id-k32 test-hrx-mul-mat-id-k32.cpp)
     target_link_libraries(test-hrx-mul-mat-id-k32 PRIVATE ggml-hrx ggml hrx::hrx loomc::loomc)
     target_include_directories(test-hrx-mul-mat-id-k32 PRIVATE ../ggml/include ../ggml/src ../ggml/src/ggml-hrx)

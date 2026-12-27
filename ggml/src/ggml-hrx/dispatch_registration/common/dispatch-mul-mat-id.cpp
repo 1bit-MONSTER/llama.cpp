@@ -214,7 +214,8 @@ static bool match_mul_mat_id_rocmfp4_dispatch(const DispatchMatchContext & conte
 
 static bool match_mul_mat_id_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     const CommonMulMatIdMatch match =
-        common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan);
+        common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan, false,
+            context.target && context.target->architecture == "gfx1151");
     if (!match.matched()) {
         return false;
     }
@@ -241,7 +242,7 @@ static bool match_mul_mat_id_dispatch(const DispatchMatchContext & context, Disp
                                                common_mul_mat_id_to_config_value(match.input_route_count));
     dispatch.kernel.compile_parameters.emplace(
         "ggml.mul_mat_id.weight_format",
-        common_mul_mat_id_to_config_value(common_mul_mat_format_config_value(match.weight_format)));
+        common_mul_mat_id_to_config_value(match.config_format()));
     dispatch.bindings.push_back({ match.input->id, 0, match.input->byte_count });
     dispatch.bindings.push_back({ routing_bundle.expert_table, 0, routing_bundle.expert_table_byte_count });
     dispatch.bindings.push_back({ routing_bundle.partition_table, 0, routing_bundle.partition_table_byte_count });
@@ -432,7 +433,8 @@ static bool match_mul_mat_id_expert_scale_dispatch(const DispatchMatchContext & 
 // refused to the CPU by device_supports_op / mul_mat_id_requires_cpu.
 static bool match_mul_mat_id_scaled_dispatch(const DispatchMatchContext & context, DispatchMatch & dispatch_match) {
     const CommonMulMatIdMatch root =
-        common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan, /*allow_scale=*/true);
+        common_match_mul_mat_id_any_format(context.graph, context.root_node, context.plan, /*allow_scale=*/true,
+            context.target && context.target->architecture == "gfx1151");
     if (!root.matched() || root.scale == nullptr) {
         return false;
     }
@@ -478,7 +480,7 @@ static bool match_mul_mat_id_scaled_dispatch(const DispatchMatchContext & contex
                                                common_mul_mat_id_to_config_value(root.input_route_count));
     dispatch.kernel.compile_parameters.emplace(
         "ggml.mul_mat_id.weight_format",
-        common_mul_mat_id_to_config_value(common_mul_mat_format_config_value(root.weight_format)));
+        common_mul_mat_id_to_config_value(root.config_format()));
     dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_id.scale.route_stride",
                                                common_mul_mat_id_to_config_value(route_stride));
     dispatch.bindings.push_back({ root.input->id, 0, root.input->byte_count });
@@ -597,7 +599,7 @@ void register_mul_mat_id_dispatches(DispatchRegistryBuilder & registry) {
         "common.mul_mat_id.rocmfp4.f32",
         GGML_OP_MUL_MAT_ID,
         DispatchMatchKind::SingleOp,
-        196,
+        99,  // Prefer the expanded expert reduction order where packed packet reads are supported.
         DispatchSource::Common,
         match_mul_mat_id_rocmfp4_dispatch,
     });
