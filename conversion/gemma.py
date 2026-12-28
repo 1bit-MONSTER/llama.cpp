@@ -827,6 +827,9 @@ class EmbeddingGemma2Model(Gemma4Model):
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         # default rope on all layers, no rope_freqs needed
         return iter(())
+
+
+@ModelBase.register("Gemma4DSparkModel")
 class Gemma4DSparkModel(DFlashModel):
     model_arch = gguf.MODEL_ARCH.DFLASH
     def __init__(self, *args, **kwargs):
