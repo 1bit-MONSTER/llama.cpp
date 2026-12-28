@@ -2417,7 +2417,8 @@ static void run_ple_conv_tap_schedule_checks() {
         int copies = 0;
         for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
             const std::string name = kernel_name_for_id(dispatch.kernel.kernel_id);
-            casts += name == cast_name ? 1 : 0;
+            // with the HIP add-on, hip.cast_f16_f32 (priority 10) takes a packed F16 source first; BF16 has no such route
+            casts += name == cast_name || (type == GGML_TYPE_F16 && name.compare(0, 4, "hip:") == 0) ? 1 : 0;
             copies += name == "loom_libs:ggml_copy_strided_source_f16" ? 1 : 0;
         }
         REQUIRE(casts == kern);
