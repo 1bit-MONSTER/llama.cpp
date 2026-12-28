@@ -14623,6 +14623,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // source strides over 16 MB (24-bit DMA descriptor limit)
     test_cases.emplace_back(new test_cont(GGML_TYPE_F16, {128, 256, 8, 1}, false, {1, 0, 2, 3})); // Inkling-2-Mini F16 CONT
+    // engine#4959: qwen4exp's PLE conv kernel [kern 4, hc_dim 8192] (BF16 in Uni-Merge, F16 in the base GGUF), read
+    // across the taps: a strided CONT and a strided cast to F32
+    for (ggml_type type : { GGML_TYPE_BF16, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_cont(type, {4, 8192, 1, 1}, false, {1, 0, 2, 3}));
+        test_cases.emplace_back(new test_cpy(type, GGML_TYPE_F32, {4, 8192, 1, 1}, {-1, -1, -1, -1}, {1, 0, 2, 3}));
+    }
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {512, 8193, 2, 1}, false, {2, 1, 0, 3}));
     test_cases.emplace_back(new test_cont(GGML_TYPE_F32, {256, 16385, 2, 1}, false, {0, 2, 1, 3}));
 
