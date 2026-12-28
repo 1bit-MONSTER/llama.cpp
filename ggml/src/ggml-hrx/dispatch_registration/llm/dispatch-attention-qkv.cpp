@@ -259,6 +259,18 @@ struct AttentionQkvMatch {
     bool matched() const { return root.matched() && kernel.id != kUncatalogedKernelId; }
 };
 
+// Dense float attention projections at T=2..8 use the same per-token decode-fused kernels as T=1: the decode
+// kernels declare token_capacity 1..2048 and have a token-independent per-row body, so verify batches match
+// the single-token path instead of the F16-staged WMMA postprocess. T>8 keeps the existing WMMA/packed paths.
+static bool use_attention_decode_fused_kernel(const AttentionMatMulMatch & root) {
+    if (is_supported_decode_token_count(root.token_count)) {
+        return true;
+    }
+    return root.token_count > 1 && root.token_count <= 8 &&
+           common_mul_mat_dense_float_format(root.weight_format) &&
+           is_supported_decode_input_size(root.input_size) && is_supported_decode_output_size(root.output_size);
+}
+
 static bool can_use_packed_lowtoken_attention_matmul(const AttentionMatMulMatch & root) {
     if (!dispatch_weight_layout_eligible(*root.weight)) {
         return false;
@@ -480,7 +492,7 @@ static AttentionQkvMatch match_attention_qkv_projection(const DispatchMatchConte
             }
             match.layout_nodes.insert(match.layout_nodes.end(), set_rows_layouts.begin(), set_rows_layouts.end());
             match.root   = root;
-            match.kernel = is_supported_decode_token_count(root.token_count) ?
+            match.kernel = use_attention_decode_fused_kernel(root) ?
                                kAttentionKMatMulRopeSetRowsF32F32DecodeKernel :
                                kAttentionKMatMulRopeSetRowsF32F32WmmaKernel;
             if (can_use_packed_lowtoken_attention_matmul(root) || can_use_row64_attention(context, root)) {
@@ -492,8 +504,8 @@ static AttentionQkvMatch match_attention_qkv_projection(const DispatchMatchConte
         }
 
         match.root   = root;
-        match.kernel = is_supported_decode_token_count(root.token_count) ? kAttentionQMatMulRopeF32F32DecodeKernel :
-                                                                           kAttentionQMatMulRopeF32F32WmmaKernel;
+        match.kernel = use_attention_decode_fused_kernel(root) ? kAttentionQMatMulRopeF32F32DecodeKernel :
+                                                                  kAttentionQMatMulRopeF32F32WmmaKernel;
         if (can_use_packed_lowtoken_attention_matmul(root) || can_use_row64_attention(context, root)) {
             match.root.weight_format = packed_attention_lowtoken_format(root.weight_format);
             match.kernel = kAttentionQMatMulRopeF32F32WmmaKernel;
@@ -503,7 +515,7 @@ static AttentionQkvMatch match_attention_qkv_projection(const DispatchMatchConte
     }
 
     if (consumer->op == GGML_OP_SET_ROWS) {
-        if (!is_supported_decode_token_count(root.token_count) &&
+        if (!use_attention_decode_fused_kernel(root) &&
             !common_mul_mat_dense_float_format(root.weight_format)) {
             return {};
         }
@@ -513,8 +525,8 @@ static AttentionQkvMatch match_attention_qkv_projection(const DispatchMatchConte
             return {};
         }
         match.root   = root;
-        match.kernel = is_supported_decode_token_count(root.token_count) ? kAttentionVMatMulSetRowsF32F32DecodeKernel :
-                                                                           kAttentionVMatMulSetRowsF32F32WmmaKernel;
+        match.kernel = use_attention_decode_fused_kernel(root) ? kAttentionVMatMulSetRowsF32F32DecodeKernel :
+                                                                  kAttentionVMatMulSetRowsF32F32WmmaKernel;
         if (can_use_packed_lowtoken_attention_matmul(root) || can_use_row64_attention(context, root)) {
             match.root.weight_format = packed_attention_lowtoken_format(root.weight_format);
             match.kernel = kAttentionVMatMulSetRowsF32F32WmmaKernel;
@@ -561,7 +573,7 @@ static void add_attention_qkv_compile_parameters(Dispatch & dispatch, const Atte
     dispatch.kernel.compile_parameters.emplace("llm.attention_qkv.input_size", to_config_value(match.root.input_size));
     dispatch.kernel.compile_parameters.emplace("llm.attention_qkv.output_size",
                                                to_config_value(match.root.output_size));
-    if (is_supported_decode_token_count(match.root.token_count)) {
+    if (use_attention_decode_fused_kernel(match.root)) {
         dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.token_capacity",
                                                    to_config_value(match.root.token_count));
         dispatch.kernel.compile_parameters.emplace("ggml.mul_mat_f32_f32_decode.output_capacity",

@@ -66,13 +66,12 @@ kernel.def target(@llm_attention_q_matmul_rope_decode_gfx11_wave64) @llm_attenti
   %output_capacity = config.get @llm.attention_qkv.output_size : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
-  %c63 = index.constant 63 : index
   %c64 = index.constant 64 : index
   %padded_output_size = index.add %output_capacity, %c1 : index
   %output_pairs = index.div %padded_output_size, %c2 : index
-  %padded_token_count = index.add %token_capacity, %c63 : index
-  %launch_tokens = index.div %padded_token_count, %c64 : index
-  kernel.launch.config workgroups(%output_pairs, %launch_tokens, %c1) workgroup_size(%c64, %c1, %c1) : index
+  // engine#3660 mirror: one workgroup per token (body reads token from workgroup.id<y>); the old
+  // ceil(token_capacity / 64) left tokens >= 1 unwritten for multi-token attention batches.
+  kernel.launch.config workgroups(%output_pairs, %token_capacity, %c1) workgroup_size(%c64, %c1, %c1) : index
 } launch(%token_count: index, %input: buffer, %weight: buffer, %positions: buffer, %theta: buffer, %freq_factors: buffer, %output: buffer) {
   %input_size = config.get @llm.attention_qkv.input_size : index
   %output_size = config.get @llm.attention_qkv.output_size : index

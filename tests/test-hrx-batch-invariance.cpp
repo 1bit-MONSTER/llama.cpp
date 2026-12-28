@@ -332,6 +332,155 @@ int test_mul_mat_q6k_lm_head(ggml_backend_t backend, bool strict_cpu, int & repo
     return failures;
 }
 
+// Attention QKV projection + postprocess (Q: MUL_MAT+ROPE; K: MUL_MAT+ROPE+SET_ROWS; V: MUL_MAT+SET_ROWS).
+// T=1 uses the decode-fused kernels; T=2..8 dense float rows must match per token.
+enum class AttnKind { Q, K, V };
+
+Status run_attention_qkv(ggml_backend_t backend, AttnKind kind, ggml_type type, int64_t K, int64_t N,
+                         int64_t head_size, int64_t cache_rows, int T, const std::vector<uint8_t> & wq,
+                         const float * x, const int * token_pos, std::vector<float> & out) {
+    ggml_init_params ip = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) return Status::ComputeFailed;
+    ggml_tensor * a = ggml_new_tensor_2d(ctx, type, K, N);
+    ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
+    ggml_tensor * mm = ggml_mul_mat(ctx, a, b);
+    ggml_tensor * c = nullptr;
+    ggml_tensor * positions = nullptr;
+    ggml_tensor * indices = nullptr;
+    ggml_tensor * cache = nullptr;
+    if (kind == AttnKind::Q || kind == AttnKind::K) {
+        const int64_t head_count = N / head_size;
+        ggml_tensor * q3 = ggml_reshape_3d(ctx, mm, head_size, head_count, T);
+        positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
+        ggml_tensor * rope = ggml_rope_ext(ctx, q3, positions, nullptr, head_size, GGML_ROPE_TYPE_NORMAL, 0,
+                                           10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        if (kind == AttnKind::Q) {
+            c = rope;
+        } else {
+            ggml_tensor * rows = ggml_reshape_2d(ctx, rope, N, T);
+            cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, N, cache_rows);
+            indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, T);
+            c = ggml_set_rows(ctx, cache, rows, indices);
+        }
+    } else {
+        cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, N, cache_rows);
+        indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, T);
+        c = ggml_set_rows(ctx, cache, mm, indices);
+    }
+    if (c == nullptr) { ggml_free(ctx); return Status::ComputeFailed; }
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, c);
+    if (!ggml_backend_supports_op(backend, c)) { ggml_free(ctx); return Status::Unsupported; }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buf) { ggml_free(ctx); return Status::ComputeFailed; }
+    ggml_backend_tensor_set(a, wq.data(), 0, wq.size());
+    std::vector<float> bbuf(static_cast<size_t>(K) * T);
+    std::memcpy(bbuf.data(), x, bbuf.size() * sizeof(float));
+    ggml_backend_tensor_set(b, bbuf.data(), 0, bbuf.size() * sizeof(float));
+    if (positions != nullptr) {
+        ggml_backend_tensor_set(positions, token_pos, 0, static_cast<size_t>(T) * sizeof(int));
+    }
+    if (indices != nullptr) {
+        std::vector<int64_t> idx(T);
+        for (int t = 0; t < T; ++t) idx[t] = token_pos[t];
+        ggml_backend_tensor_set(indices, idx.data(), 0, idx.size() * sizeof(int64_t));
+    }
+    if (cache != nullptr) {
+        const size_t cache_bytes = static_cast<size_t>((N * cache_rows) * ggml_type_size(GGML_TYPE_F16));
+        std::vector<uint8_t> zeros(cache_bytes, 0);
+        ggml_backend_tensor_set(cache, zeros.data(), 0, zeros.size());
+    }
+    const bool ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+    if (ok) {
+        if (kind == AttnKind::Q) {
+            out.resize(static_cast<size_t>(N * T));
+            ggml_backend_tensor_get(c, out.data(), 0, out.size() * sizeof(float));
+        } else {
+            out.resize(static_cast<size_t>(N * cache_rows));
+            std::vector<ggml_fp16_t> raw(out.size());
+            ggml_backend_tensor_get(c, raw.data(), 0, raw.size() * sizeof(ggml_fp16_t));
+            for (size_t i = 0; i < raw.size(); ++i) out[i] = ggml_fp16_to_fp32(raw[i]);
+        }
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return ok ? Status::Ok : Status::ComputeFailed;
+}
+
+int test_attention_qkv(ggml_backend_t backend, bool strict_cpu, int & report_only) {
+    const int64_t K = 512, N = 256, head_size = 64, cache_rows = 64;
+    const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 };
+    const AttnKind kinds[] = { AttnKind::Q, AttnKind::K, AttnKind::V };
+    const char * kind_names[] = { "Q", "K", "V" };
+    const bool strict_kquant_env = std::getenv("HRX_BATCH_STRICT_KQUANT") != nullptr;
+    int failures = 0;
+    uint32_t seed = 901;
+    for (AttnKind kind : kinds) {
+        for (ggml_type type : types) {
+            std::mt19937 rng(seed++);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<float> w(static_cast<size_t>(K * N));
+            for (float & v : w) v = dist(rng);
+            const std::vector<uint8_t> wq = quantize_weights(type, w, K, N);
+            std::vector<float> x(static_cast<size_t>(K * kMaxT));
+            for (float & v : x) v = dist(rng);
+            std::vector<std::vector<float>> refs(kMaxT);
+            Status ref_status = Status::Ok;
+            for (int t = 0; t < kMaxT; ++t) {
+                std::vector<float> full;
+                const int pos[1] = { t };
+                ref_status = run_attention_qkv(backend, kind, type, K, N, head_size, cache_rows, 1, wq,
+                                               x.data() + static_cast<size_t>(t * K), pos, full);
+                if (ref_status != Status::Ok) break;
+                if (kind == AttnKind::Q) {
+                    refs[t].assign(full.begin(), full.begin() + static_cast<long>(N));
+                } else {
+                    refs[t].assign(full.begin() + static_cast<long>(t * N),
+                                   full.begin() + static_cast<long>((t + 1) * N));
+                }
+            }
+            char shape[64];
+            std::snprintf(shape, sizeof(shape), "K=%lld,N=%lld,H=%lld",
+                          static_cast<long long>(K), static_cast<long long>(N), static_cast<long long>(head_size));
+            for (int T : kTList) {
+                if (ref_status != Status::Ok) {
+                    print_unsupported("ATTN_QKV", kind_names[static_cast<int>(kind)], shape, T);
+                    ++failures;
+                    continue;
+                }
+                std::vector<float> full;
+                int pos[kMaxT];
+                for (int t = 0; t < T; ++t) pos[t] = t;
+                const Status st = run_attention_qkv(backend, kind, type, K, N, head_size, cache_rows, T, wq,
+                                                    x.data(), pos, full);
+                if (st != Status::Ok) {
+                    std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "ATTN_QKV",
+                                kind_names[static_cast<int>(kind)], shape, T, "-", "-", "-", "-");
+                    ++failures;
+                    continue;
+                }
+                Diff all;
+                for (int t = 0; t < T; ++t) {
+                    std::vector<float> slice;
+                    if (kind == AttnKind::Q) {
+                        slice.assign(full.begin() + static_cast<long>(t * N),
+                                     full.begin() + static_cast<long>((t + 1) * N));
+                    } else {
+                        slice.assign(full.begin() + static_cast<long>(t * N),
+                                     full.begin() + static_cast<long>((t + 1) * N));
+                    }
+                    merge_diff(all, compare(slice, refs[t]));
+                }
+                const bool strict_kquant = strict_kquant_env && T <= 8;
+                record_row("ATTN_QKV", kind_names[static_cast<int>(kind)], shape, T, all, strict_cpu, failures,
+                           report_only, strict_kquant);
+            }
+        }
+    }
+    return failures;
+}
+
 // MUL_MAT + residual ADD: the kquant.mul_mat_add.decode_f32 path (K-quant dense projection folded with ADD).
 Status run_mul_mat_add(ggml_backend_t backend, ggml_type type, int64_t K, int64_t N, int T,
                        const std::vector<uint8_t> & wq, const float * x, const float * residual,
@@ -828,6 +977,7 @@ int main(int argc, char ** argv) {
     failures += test_mul_mat(backend, strict_cpu, report_only);
     failures += test_mul_mat_add(backend, strict_cpu, report_only);
     failures += test_mul_mat_q6k_lm_head(backend, strict_cpu, report_only);
+    failures += test_attention_qkv(backend, strict_cpu, report_only);
     failures += test_mul_mat_swiglu(backend, strict_cpu, report_only);
     if (std::getenv("HRX_TEST_MODEL_SHAPES") != nullptr) {
         failures += test_mul_mat_model_shapes(backend, strict_cpu, report_only);
