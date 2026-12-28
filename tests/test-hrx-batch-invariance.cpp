@@ -440,7 +440,8 @@ Status run_mul_mat_swiglu(ggml_backend_t backend, ggml_type type, int64_t K, int
 
 int test_mul_mat_swiglu(ggml_backend_t backend, bool strict_cpu, int & report_only) {
     const int64_t shapes[2][2] = { { 2048, 512 }, { 512, 2048 } };
-    const ggml_type types[] = { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
+    const ggml_type types[] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
+                                GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 };
     const bool strict_kquant_env = std::getenv("HRX_BATCH_STRICT_KQUANT") != nullptr;
     int failures = 0;
     uint32_t seed = 601;

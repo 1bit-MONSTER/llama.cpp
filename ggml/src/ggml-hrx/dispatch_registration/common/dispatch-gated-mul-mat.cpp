@@ -746,6 +746,55 @@ static bool match_mul_mat_swiglu_dispatch(const DispatchMatchContext & context, 
     if (use_wmma && match.token_count < 2) {
         return false;
     }
+    // Dense F32/F16/BF16 SwiGLU at T=2..8: T=1 uses ggml_mul_mat_swiglu_f32_f32_lowtoken_dot; emit one
+    // single-token lowtoken-dot dispatch per token (weights shared) so the verify batch uses the exact T=1
+    // accumulation instead of the F16-staged WMMA body at T>5.
+    const bool float_pair = match.gate_weight->type == GGML_TYPE_F32 || match.gate_weight->type == GGML_TYPE_F16 ||
+                            match.gate_weight->type == GGML_TYPE_BF16;
+    const bool float_up = match.up_weight->type == GGML_TYPE_F32 || match.up_weight->type == GGML_TYPE_F16 ||
+                          match.up_weight->type == GGML_TYPE_BF16;
+    if (float_pair && float_up && !use_q8 && match.input_size % 256 == 0 &&
+        match.token_count > 1 && match.token_count <= 8 && match.input->contiguous && match.output->contiguous &&
+        match.gate_weight->contiguous && match.up_weight->contiguous) {
+        const size_t input_row  = static_cast<size_t>(match.input->nb[1]);
+        const size_t input_last = static_cast<size_t>(match.input_size) * sizeof(float);
+        const size_t output_row = static_cast<size_t>(match.output->nb[1]);
+        const size_t output_last = static_cast<size_t>(match.output_size) * sizeof(float);
+        for (int64_t t = 0; t < match.token_count; ++t) {
+            Dispatch part;
+            part.kernel = make_kernel_specialization(kMulMatSwiGLUF32F32LowTokenDotKernel);
+            part.kernel.integer_parameters.emplace("token_count", 1);
+            part.kernel.compile_parameters.emplace("ggml.workload.token_capacity", "1");
+            part.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.input_size",
+                                                   common_to_config_value(match.input_size));
+            part.kernel.compile_parameters.emplace("ggml.mul_mat_swiglu.output_size",
+                                                   common_to_config_value(match.output_size));
+            part.kernel.compile_parameters.emplace(
+                "ggml.mul_mat_swiglu.gate_weight_format",
+                common_to_config_value(common_mul_mat_format_config_value(match.gate_format)));
+            part.kernel.compile_parameters.emplace(
+                "ggml.mul_mat_swiglu.up_weight_format",
+                common_to_config_value(common_mul_mat_format_config_value(match.up_format)));
+            part.kernel.compile_parameters.emplace(
+                "ggml.mul_mat_swiglu.op",
+                common_to_config_value(static_cast<int64_t>(binary_kind_config_value(match.op))));
+            part.bindings.push_back({ match.input->id, static_cast<size_t>(t) * input_row, input_last });
+            part.bindings.push_back({ match.gate_weight->id, 0, match.gate_weight->byte_count });
+            part.bindings.push_back({ match.up_weight->id, 0, match.up_weight->byte_count });
+            part.bindings.push_back({ match.output->id, static_cast<size_t>(t) * output_row, output_last });
+            dispatch_match.dispatches.push_back(std::move(part));
+        }
+        if (!append_covered_node_index_once(context.graph, context.covered_nodes, match.gate_node,
+                                            dispatch_match.covered_nodes) ||
+            !append_covered_node_index_once(context.graph, context.covered_nodes, match.up_node,
+                                            dispatch_match.covered_nodes) ||
+            !append_covered_node_index_once(context.graph, context.covered_nodes, match.glu_node,
+                                            dispatch_match.covered_nodes)) {
+            dispatch_match.covered_nodes.clear();
+            return false;
+        }
+        return true;
+    }
     // engine #2137 (dispatch-q4k-packed-tail.h): the WMMA body reading both weights in the packed row layout
     // each weight on its own: Q4_K or Q6_K in its packed layout, anything else stored
     const auto tail_format = [&](const Value & weight, CommonMulMatWeightFormat format) {
