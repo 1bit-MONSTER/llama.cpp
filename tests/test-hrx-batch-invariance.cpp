@@ -511,7 +511,14 @@ Status run_gdn(ggml_backend_t backend, int T, std::vector<float> & attn0, std::v
     ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state_size, 1);
     ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state_size, T);
     ggml_tensor * state4 = ggml_reshape_4d(ctx, state, width, width, heads, 1);
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
     ggml_tensor * gdn = ggml_gated_delta_net(ctx, q, k, v, gate, beta, state4, T);
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
     ggml_tensor * attn = ggml_view_4d(ctx, gdn, width, heads, T, 1, width * sizeof(float),
         width * heads * sizeof(float), width * heads * T * sizeof(float), 0);
     ggml_tensor * snaps = ggml_view_3d(ctx, gdn, state_size, 1, T, state_size * sizeof(float),
