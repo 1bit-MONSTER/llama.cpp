@@ -280,6 +280,58 @@ int test_mul_mat(ggml_backend_t backend, bool strict_cpu, int & report_only) {
     return failures;
 }
 
+// Bare-output Q6_K final projection (LM head): T=1 uses q6_k_token1_final_projection_q8 aligned-skinny
+// packed kernel; T=2..8 must match it per token (no CONT consumer so the bare-output matcher path is taken).
+int test_mul_mat_q6k_lm_head(ggml_backend_t backend, bool strict_cpu, int & report_only) {
+    const int64_t shapes[][2] = { { 512, 8320 }, { 256, 8192 } };
+    const bool strict_kquant_env = std::getenv("HRX_BATCH_STRICT_KQUANT") != nullptr;
+    int failures = 0;
+    uint32_t seed = 701;
+    for (const auto & sh : shapes) {
+        const int64_t K = sh[0], N = sh[1];
+        std::mt19937 rng(seed++);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<float> w(static_cast<size_t>(K * N));
+        for (float & v : w) v = dist(rng);
+        const std::vector<uint8_t> wq = quantize_weights(GGML_TYPE_Q6_K, w, K, N);
+        std::vector<float> x(static_cast<size_t>(K * kMaxT));
+        for (float & v : x) v = dist(rng);
+        std::vector<std::vector<float>> refs(kMaxT);
+        Status ref_status = Status::Ok;
+        for (int t = 0; t < kMaxT; ++t) {
+            ref_status = run_mul_mat(backend, GGML_TYPE_Q6_K, K, N, 1, wq, x.data() + static_cast<size_t>(t * K),
+                                     refs[t], false);
+            if (ref_status != Status::Ok) break;
+        }
+        char shape[64];
+        std::snprintf(shape, sizeof(shape), "K=%lld,N=%lld", static_cast<long long>(K), static_cast<long long>(N));
+        for (int T : kTList) {
+            if (ref_status != Status::Ok) {
+                print_unsupported("MUL_MAT_Q6KH", "q6_K", shape, T);
+                ++failures;
+                continue;
+            }
+            std::vector<float> got;
+            const Status st = run_mul_mat(backend, GGML_TYPE_Q6_K, K, N, T, wq, x.data(), got, false);
+            if (st != Status::Ok) {
+                std::printf("%-14s %-6s %-24s %3d %12s %12s %8s %4s  COMPUTE_FAILED\n", "MUL_MAT_Q6KH",
+                            "q6_K", shape, T, "-", "-", "-", "-");
+                ++failures;
+                continue;
+            }
+            Diff all;
+            for (int t = 0; t < T; ++t) {
+                std::vector<float> slice(got.begin() + static_cast<long>(t * N),
+                                         got.begin() + static_cast<long>((t + 1) * N));
+                merge_diff(all, compare(slice, refs[t]));
+            }
+            const bool strict_kquant = strict_kquant_env && T <= 8;
+            record_row("MUL_MAT_Q6KH", "q6_K", shape, T, all, strict_cpu, failures, report_only, strict_kquant);
+        }
+    }
+    return failures;
+}
+
 // MUL_MAT + residual ADD: the kquant.mul_mat_add.decode_f32 path (K-quant dense projection folded with ADD).
 Status run_mul_mat_add(ggml_backend_t backend, ggml_type type, int64_t K, int64_t N, int T,
                        const std::vector<uint8_t> & wq, const float * x, const float * residual,
@@ -775,6 +827,7 @@ int main(int argc, char ** argv) {
     int report_only = 0;
     failures += test_mul_mat(backend, strict_cpu, report_only);
     failures += test_mul_mat_add(backend, strict_cpu, report_only);
+    failures += test_mul_mat_q6k_lm_head(backend, strict_cpu, report_only);
     failures += test_mul_mat_swiglu(backend, strict_cpu, report_only);
     if (std::getenv("HRX_TEST_MODEL_SHAPES") != nullptr) {
         failures += test_mul_mat_model_shapes(backend, strict_cpu, report_only);

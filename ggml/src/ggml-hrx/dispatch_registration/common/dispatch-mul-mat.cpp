@@ -1594,16 +1594,49 @@ static bool match_q6_k_token1_final_projection_q8_dispatch(const DispatchMatchCo
         match = common_match_mul_mat_any_format(context.graph, context.root_node, kMulMatF32F32WmmaKernel, false);
     }
     if (!match.matched() || !context.graph.has_index() || match.weight->type != GGML_TYPE_Q6_K ||
-        match.token_count < 1 || match.token_count > 5 || match.weight->alias_source.value >= 0 ||
+        match.token_count < 1 || match.token_count > 8 || match.weight->alias_source.value >= 0 ||
         match.input_size % 256 != 0 || match.output_size % 64 != 0 ||
         match.output_size > kMulMatQ6KPackedMaxOutputSize ||
         !context.graph.index().consumers(match.output->id).empty()) {
         return false;
     }
-
-    if (match.token_count == 1 && match.output_size >= 16 * match.input_size) {
-        return build_q6_k_aligned_skinny_dispatch(match, context.root_index, kMulMatQ6KPackedToken1F16WmmaKernel,
-                                                  dispatch_match);
+    const bool final_projection = match.output_size >= 16 * match.input_size;
+    if (match.token_count > 5 && !final_projection) {
+        return false;
+    }
+    if (final_projection) {
+        if (match.token_count == 1) {
+            return build_q6_k_aligned_skinny_dispatch(match, context.root_index, kMulMatQ6KPackedToken1F16WmmaKernel,
+                                                      dispatch_match);
+        }
+        // Final projection (LM head) Q6_K at T=2..8: T=1 uses the packed token-1 kernel with token_count=1;
+        // emit one single-token dispatch per token (weights shared) so verify batches use the exact T=1
+        // accumulation instead of the multi-token WMMA/q8 final-projection path.
+        if (!match.input->contiguous || !match.output->contiguous || !match.weight->contiguous) {
+            return false;
+        }
+        const size_t weight_bytes = match.weight->byte_count;
+        const size_t input_row    = static_cast<size_t>(match.input->nb[1]);
+        const size_t output_row   = static_cast<size_t>(match.output->nb[1]);
+        const size_t input_last   = static_cast<size_t>(match.input_size) * sizeof(float);
+        const size_t output_last  = static_cast<size_t>(match.output_size) * sizeof(float);
+        for (int64_t t = 0; t < match.token_count; ++t) {
+            Dispatch part;
+            part.kernel = make_kernel_specialization(kMulMatQ6KPackedToken1F16WmmaKernel);
+            part.kernel.integer_parameters.emplace("token_count", 1);
+            part.kernel.compile_parameters.emplace("ggml.mul_mat_q6_k_packed.input_size",
+                                                   common_to_config_value(match.input_size));
+            part.kernel.compile_parameters.emplace("ggml.mul_mat_q6_k_packed.output_size",
+                                                   common_to_config_value(match.output_size));
+            part.kernel.compile_parameters.emplace("ggml.mul_mat_q6_k_packed.output_accumulation", "0");
+            part.bindings.push_back({ match.input->id, static_cast<size_t>(t) * input_row, input_last });
+            part.bindings.push_back({ match.weight->id, 0, weight_bytes, kQ6KPackedK256Row64ScaleRowLayout,
+                                      match.weight->type, match.input_size, match.output_size, weight_bytes });
+            part.bindings.push_back({ match.output->id, static_cast<size_t>(t) * output_row, output_last });
+            dispatch_match.dispatches.push_back(std::move(part));
+        }
+        dispatch_match.covered_nodes.push_back(context.root_index);
+        return dispatch_match.status.success();
     }
 
     return build_mul_mat_dispatch(context, match, dispatch_match,
