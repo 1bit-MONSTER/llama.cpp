@@ -355,7 +355,17 @@ static bool match_cont_or_dup_f32_dispatch(const DispatchMatchContext & context,
     }
 
     Dispatch dispatch;
-    if (source->type == GGML_TYPE_F16 || output->type == GGML_TYPE_F16) {
+    if (source->type == GGML_TYPE_BF16 && output->type == GGML_TYPE_BF16) {
+        // engine#4959: a CONT moves bits, so BF16 is the F16 copy of the same 2-byte elements (the copy kernel loads
+        // and stores each element unchanged). qwen4exp's BF16 PLE conv kernel is sliced per tap this way.
+        Value source_halves = *source;
+        Value output_halves = *output;
+        source_halves.type  = GGML_TYPE_F16;
+        output_halves.type  = GGML_TYPE_F16;
+        if (!make_copy_f16_dispatch(source_halves, output_halves, dispatch)) {
+            return false;
+        }
+    } else if (source->type == GGML_TYPE_F16 || output->type == GGML_TYPE_F16) {
         // Inkling-2-Mini's F16 CONT over a transposed window: both ends must be F16 and the source may have any
         // whole-element strides; the F16 copy kernel walks its axes element by element.
         if (source->type != GGML_TYPE_F16 || output->type != GGML_TYPE_F16 ||
