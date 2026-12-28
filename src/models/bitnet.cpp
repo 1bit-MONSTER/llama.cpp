@@ -28,6 +28,13 @@ void llama_model_bitnet::load_arch_tensors(llama_model_loader &) {
 
     // output
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    // [1bit] the head is tied to the token embedding (2B4T ships no output.weight). Duplicate it as model.output, as the
+    // llama / qwen3 builders do, so the head is placed with the output layer: read straight from tok_embd it inherited the
+    // input layer's host buffer and ran on the CPU every token (HRX placement: MUL_MAT x 1 off HRX "by design").
+    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+    if (output == NULL) {
+        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+    }
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -172,8 +179,7 @@ llama_model_bitnet::graph::graph(const llm_graph_params & params) : llm_graph_co
     res->t_embd = cur;
 
     // lm_head
-    // FIXME: do not use model.tok_embd directly, duplicate as model.output
-    cur = build_lora_mm(model.tok_embd, cur);
+    cur = build_lora_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
