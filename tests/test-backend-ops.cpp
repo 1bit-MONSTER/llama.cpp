@@ -13766,6 +13766,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // DeepSeek-V4-Flash expert FFN width (2048) and limit (10): one token, a short batch, a prefill chunk
+    for (int64_t tokens : {1, 7, 512}) {
+        test_cases.emplace_back(new test_swiglu_clamp(GGML_TYPE_F32, { 2048, tokens, 1, 1 }, 0, 10.0f));
+    }
+
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_Q4_0}) {
         test_cases.emplace_back(new test_get_rows(type, 300*256,   5,         4,   1,   2, false));
         test_cases.emplace_back(new test_get_rows(type,     256,   80000, 70000,   2,   1, false));
@@ -17466,6 +17471,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
             true, 16, 8, b, false, true, false));
+    }
+    // DeepSeek-V4-Flash routed pair: IQ2_XXS gate/up [4096, 2048], 6 of 64 experts, fused SwiGLU clamp
+    for (int64_t tokens : {1, 7}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_XXS, GGML_GLU_OP_SWIGLU_CLAMP, tokens, 2048, 4096,
+            true, 64, 6, true, false, true, false));
     }
 
     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
