@@ -151,8 +151,8 @@ struct MulMatIdSwiGLUMatch {
     int64_t                     expert_count       = 0;
     CommonMulMatWeightFormat    gate_format        = CommonMulMatWeightFormat::Q4K;
     CommonMulMatWeightFormat    up_format          = CommonMulMatWeightFormat::Q4K;
-    // DeepSeek-V4 clamps gate/up before the SwiGLU (swiglu_clamp_exp); the two CLAMP nodes are absorbed into the
-    // one-token kquant decode, which applies the same limit (gate <= L, |up| <= L). Null / 0 for every other MoE.
+    // DeepSeek-V4 clamps gate/up before the SwiGLU (swiglu_clamp_exp), as two CLAMP nodes or one SWIGLU_CLAMP GLU; the
+    // one-token kquant decode absorbs either and applies the same limit (gate <= L, |up| <= L). Null / 0 otherwise.
     const GraphNode *           gate_clamp_node    = nullptr;
     const GraphNode *           up_clamp_node      = nullptr;
     float                       swiglu_clamp       = 0.0f;
@@ -163,6 +163,13 @@ struct MulMatIdSwiGLUMatch {
                up_node != nullptr && glu_node != nullptr;
     }
 };
+
+// GGML_GLU_OP_SWIGLU_CLAMP (ggml_swiglu_clamp, DeepSeek-V4): gate <= L and |up| <= L inside the GLU, L in the op params.
+// 0 for any other GLU op.
+static float fused_swiglu_clamp_limit(const OpParams & params) {
+    const GluParams * glu_params = op_params_as<GluParams>(params);
+    return glu_params != nullptr && glu_params->op == GGML_GLU_OP_SWIGLU_CLAMP ? glu_params->limit : 0.0f;
+}
 
 static MulMatIdSwiGLUMatch match_mul_mat_id_swiglu(const DispatchMatchContext & context) {
     MulMatIdSwiGLUMatch       match;
@@ -213,8 +220,11 @@ static MulMatIdSwiGLUMatch match_mul_mat_id_swiglu(const DispatchMatchContext & 
         }
         glu_node = clamp_consumers.front();
     }
-    if (glu_node->op != GGML_OP_GLU || glu_node->inputs.size() != 2 ||
-        !common_mul_mat_id_is_swiglu_params(glu_node->params)) {
+    if (glu_node->op != GGML_OP_GLU || glu_node->inputs.size() != 2) {
+        return {};
+    }
+    const float fused_clamp = fused_swiglu_clamp_limit(glu_node->params);
+    if (!common_mul_mat_id_is_swiglu_params(glu_node->params) && !(fused_clamp > 0.0f)) {
         return {};
     }
 
@@ -319,9 +329,15 @@ static MulMatIdSwiGLUMatch match_mul_mat_id_swiglu(const DispatchMatchContext & 
             gate_hi != up_hi || up_lo != -up_hi) {
             return {};
         }
+        if (fused_clamp > 0.0f) {
+            return {};
+        }
         match.gate_clamp_node = root_is_gate ? root_clamp : peer_clamp;
         match.up_clamp_node   = root_is_gate ? peer_clamp : root_clamp;
         match.swiglu_clamp    = up_hi;
+    }
+    if (fused_clamp > 0.0f) {
+        match.swiglu_clamp = fused_clamp;
     }
     return match;
 }
@@ -454,10 +470,10 @@ static bool match_mul_mat_id_swiglu_dispatch(const DispatchMatchContext & contex
         // selected but the append was refused (shape / contiguity): never fall through to a WMMA pair without a codebook lane
         return false;
     }
-    // The clamp nodes exist only in this match because the fused one-token decode would absorb them; the WMMA pair
-    // kernels have no clamp, so a clamped match that did not take the kquant decode (prefill / multi-token) is left
-    // to the unfused graph (mat_id -> clamp -> glu) rather than dropping the clamp.
-    if (match.gate_clamp_node != nullptr || match.up_clamp_node != nullptr) {
+    // Only the fused one-token decode applies the clamp; the WMMA pair kernels have none. So a clamped match (two
+    // CLAMP nodes or a SWIGLU_CLAMP GLU) that did not take the kquant decode (prefill / multi-token) is left to the
+    // unfused graph (mat_id -> clamp -> glu, or mat_id -> swiglu_clamp) rather than dropping the clamp.
+    if (match.swiglu_clamp > 0.0f) {
         return false;
     }
 
@@ -579,7 +595,11 @@ static bool match_fused_gate_up_swiglu_decode(const DispatchMatchContext & conte
     const GraphNode * glu = gate_consumers.size() == 1 ? gate_consumers.front() : nullptr;
     if (glu == nullptr || up_consumers.size() != 1 || up_consumers.front() != glu || glu->op != GGML_OP_GLU ||
         glu->inputs.size() != 2 || glu->inputs[0] != gate_view->output || glu->inputs[1] != up_view->output ||
-        !common_mul_mat_id_is_swiglu_params(glu->params) || !uncovered_node(context, glu)) {
+        !uncovered_node(context, glu)) {
+        return false;
+    }
+    const float fused_clamp = fused_swiglu_clamp_limit(glu->params);
+    if (!common_mul_mat_id_is_swiglu_params(glu->params) && !(fused_clamp > 0.0f)) {
         return false;
     }
     const Value * output = common_mul_mat_id_graph_value(context.graph, glu->output);
@@ -608,6 +628,7 @@ static bool match_fused_gate_up_swiglu_decode(const DispatchMatchContext & conte
     match.expert_count      = root.expert_count;
     match.gate_format       = root.weight_format;
     match.up_format         = root.weight_format;
+    match.swiglu_clamp      = fused_clamp;
     if (requires_unsupported_routed_codebook(match.gate_format) || !kquant_moe_decode_selected(match)) {
         return false;
     }
