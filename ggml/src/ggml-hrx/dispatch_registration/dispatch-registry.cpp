@@ -14,6 +14,7 @@
 #include "common/dispatch-common.h"
 #include "llm/dispatch-attention-qkv.h"
 #include "llm/dispatch-gated-delta-net.h"
+#include "llm/dispatch-gated-delta-net-kda.h"
 #include "llm/dispatch-ssm-conv.h"
 #include "llm/dispatch-ssm-scan.h"
 #include "qwen/dispatch-qwen.h"
@@ -77,6 +78,7 @@ static DispatchRegistry build_registry(bool include_qwen) {
     register_common_dispatches(builder);
     register_llm_attention_qkv_dispatches(builder);
     register_llm_gated_delta_net_dispatch(builder);
+    register_llm_gated_delta_net_kda_dispatch(builder);
     register_llm_ssm_conv_dispatch(builder);
     register_llm_ssm_scan_dispatch(builder);
     if (include_qwen) {

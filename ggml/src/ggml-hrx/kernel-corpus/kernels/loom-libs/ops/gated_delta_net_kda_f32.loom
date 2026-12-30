@@ -1,0 +1,453 @@
+// Copyright 2026 bong-water-water-bong
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// KDA (Kimi delta attention) GATED_DELTA_NET, the per-channel-gate form of GGML_OP_GATED_DELTA_NET that glm5-next
+// builds: g = [128, heads, tokens, seqs] (ggml.h; the scalar-gate form [1, heads, tokens, seqs] is served by
+// ops/gated_delta_net_f32_wmma.loom). Semantics as the CPU reference ggml_compute_forward_gated_delta_net_one_chunk
+// (ggml-cpu/ops.cpp), state stored transposed, row j of M = column j of S:
+//
+//     M[j][i] *= exp(g[i])                      for every row j
+//     delta[j] = (v[j] - M[j] . k) * beta
+//     M[j]    += delta[j] * k
+//     out[j]   = (M[j] . q) / sqrt(128)
+//
+// One workgroup per (head, sequence), 128 work items: work item j owns row j of M, which never interacts with another
+// row. The row lives in the output's state plane (copied in from the state input once, then updated in place), so the
+// kernel keeps no state of its own. Per token a work item makes two passes over its 128 elements: decay + dot with k,
+// then update + dot with q. All F32; the dot products are summed in index order (the CPU sums in SIMD lanes), so the
+// result agrees with the CPU to rounding, not bit for bit. exp() is the target's approximate form (<afn>, the only one
+// the amdgpu math policy admits; the scalar-gate kernels use the same).
+//
+// q, k and v are read through their own whole-element strides on axes 1..3 (views); g, beta, the state input and the
+// output are packed. One snapshot slot (K = 1). Two exports: the plain six-source form, and the replay form below.
+
+kernel.def export("llm_gated_delta_net_kda_f32_head128") @llm_gated_delta_net_kda_f32_head128(%heads: index, %seqs: index) {
+  %one = index.constant 1 : index
+  %lanes = index.constant 128 : index
+  kernel.launch.config workgroups(%heads, %seqs, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%heads: index, %seqs: index, %tokens: index,
+         %q_stride1: index, %q_stride2: index, %q_stride3: index, %q_span: index,
+         %k_stride1: index, %k_stride2: index, %k_stride3: index, %k_span: index,
+         %v_stride1: index, %v_stride2: index, %v_stride3: index, %v_span: index,
+         %q: buffer, %k: buffer, %v: buffer, %g: buffer, %beta: buffer, %state_in: buffer, %dst: buffer) {
+  %nh = index.assume %heads [range(%heads, 1, 4096)] : index
+  %ns = index.assume %seqs [range(%seqs, 1, 4096)] : index
+  %nt = index.assume %tokens [range(%tokens, 1, 65536)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c128 = index.constant 128 : index
+  %c16384 = index.constant 16384 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %scale = scalar.constant 0.0883883461356163 : f32
+  %zero_offset = index.constant 0 : offset
+  %head_id = kernel.workgroup.id<x> : index
+  %head = index.assume %head_id [lt(%head_id, %nh)] : index
+  %seq_id = kernel.workgroup.id<y> : index
+  %seq = index.assume %seq_id [lt(%seq_id, %ns)] : index
+  %row_id = kernel.workitem.id<x> : index
+  %row = index.assume %row_id [lt(%row_id, %c128)] : index
+  %q_na, %k_na, %v_na, %g_na, %beta_na, %state_na, %dst_na = buffer.assume.noalias %q, %k, %v, %g, %beta, %state_in, %dst : buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %qs1 = index.assume %q_stride1 [range(%q_stride1, 1, 1073741824)] : index
+  %qs2 = index.assume %q_stride2 [range(%q_stride2, 1, 1073741824)] : index
+  %qs3 = index.assume %q_stride3 [range(%q_stride3, 1, 1073741824)] : index
+  %qspan = index.assume %q_span [range(%q_span, 128, 1073741824)] : index
+  %q_view = buffer.view %q_na[%zero_offset] : buffer -> view<[%qspan]xf32>
+  %qb1 = index.mul %head, %qs1 : index
+  %qb3 = index.mul %seq, %qs3 : index
+  %qb13 = index.add %qb1, %qb3 : index
+  %ks1 = index.assume %k_stride1 [range(%k_stride1, 1, 1073741824)] : index
+  %ks2 = index.assume %k_stride2 [range(%k_stride2, 1, 1073741824)] : index
+  %ks3 = index.assume %k_stride3 [range(%k_stride3, 1, 1073741824)] : index
+  %kspan = index.assume %k_span [range(%k_span, 128, 1073741824)] : index
+  %k_view = buffer.view %k_na[%zero_offset] : buffer -> view<[%kspan]xf32>
+  %kb1 = index.mul %head, %ks1 : index
+  %kb3 = index.mul %seq, %ks3 : index
+  %kb13 = index.add %kb1, %kb3 : index
+  %vs1 = index.assume %v_stride1 [range(%v_stride1, 1, 1073741824)] : index
+  %vs2 = index.assume %v_stride2 [range(%v_stride2, 1, 1073741824)] : index
+  %vs3 = index.assume %v_stride3 [range(%v_stride3, 1, 1073741824)] : index
+  %vspan = index.assume %v_span [range(%v_span, 128, 1073741824)] : index
+  %v_view = buffer.view %v_na[%zero_offset] : buffer -> view<[%vspan]xf32>
+  %vb1 = index.mul %head, %vs1 : index
+  %vb3 = index.mul %seq, %vs3 : index
+  %vb13 = index.add %vb1, %vb3 : index
+  // packed planes: g [128, heads, tokens, seqs], beta [1, heads, tokens, seqs], state [128, 128, heads, seqs]
+  %ht = index.mul %nh, %nt : index
+  %hts = index.mul %ht, %ns : index
+  %g_count = index.mul %hts, %c128 : index
+  %hs = index.mul %nh, %ns : index
+  %state_count = index.mul %hs, %c16384 : index
+  %dst_count = index.add %g_count, %state_count : index
+  %g_view = buffer.view %g_na[%zero_offset] : buffer -> view<[%g_count]xf32>
+  %beta_view = buffer.view %beta_na[%zero_offset] : buffer -> view<[%hts]xf32>
+  %state_view = buffer.view %state_na[%zero_offset] : buffer -> view<[%state_count]xf32>
+  %dst_view = buffer.view %dst_na[%zero_offset] : buffer -> view<[%dst_count]xf32>
+  // (seq * heads + head): this workgroup's slice in the state planes; this work item's row inside it
+  %sh = index.madd %seq, %nh, %head : index
+  %slice = index.mul %sh, %c16384 : index
+  %row_off = index.madd %row, %c128, %slice : index
+  %m_base = index.add %g_count, %row_off : index
+  // the token plane index of (seq, token 0, head): (seq * tokens) * heads + head, advancing by heads per token
+  %st0 = index.mul %seq, %nt : index
+  %tok_base = index.madd %st0, %nh, %head : index
+
+  scf.for %i0 = [%c0 to %c128 step %c1] {
+    %si0 = index.add %row_off, %i0 : index
+    %si = index.assume %si0 [lt(%si0, %state_count)] : index
+    %mi0 = index.add %m_base, %i0 : index
+    %mi = index.assume %mi0 [lt(%mi0, %dst_count)] : index
+    %s = view.load %state_view[%si] : view<[%state_count]xf32> -> f32
+    view.store %s, %dst_view[%mi] : f32, view<[%dst_count]xf32>
+  }
+
+  scf.for %t = [%c0 to %nt step %c1] {
+    %qt = index.madd %t, %qs2, %qb13 : index
+    %kt = index.madd %t, %ks2, %kb13 : index
+    %vt = index.madd %t, %vs2, %vb13 : index
+    %plane0 = index.madd %t, %nh, %tok_base : index
+    %plane = index.assume %plane0 [lt(%plane0, %hts)] : index
+    %ng_row = index.mul %plane, %c128 : index
+    %nbeta_value = view.load %beta_view[%plane] : view<[%hts]xf32> -> f32
+    %nvj0 = index.add %vt, %row : index
+    %nvj = index.assume %nvj0 [lt(%nvj0, %vspan)] : index
+    %nv_value = view.load %v_view[%nvj] : view<[%vspan]xf32> -> f32
+    
+    // pass 1: decay the row and dot it with k
+    %nmk = scf.for %i = [%c0 to %c128 step %c1](%acc = %zero_f : f32) -> (f32) {
+      %mi0 = index.add %m_base, %i : index
+      %mi = index.assume %mi0 [lt(%mi0, %dst_count)] : index
+      %gi0 = index.add %ng_row, %i : index
+      %gi = index.assume %gi0 [lt(%gi0, %g_count)] : index
+      %ki0 = index.add %kt, %i : index
+      %ki = index.assume %ki0 [lt(%ki0, %kspan)] : index
+      %m = view.load %dst_view[%mi] : view<[%dst_count]xf32> -> f32
+      %gv = view.load %g_view[%gi] : view<[%g_count]xf32> -> f32
+      %kv = view.load %k_view[%ki] : view<[%kspan]xf32> -> f32
+      %d = scalar.expf<afn> %gv : f32
+      %md = scalar.mulf %m, %d : f32
+      view.store %md, %dst_view[%mi] : f32, view<[%dst_count]xf32>
+      %next = scalar.fmaf %md, %kv, %acc : f32
+      scf.yield %next : f32
+    }
+    %nresid = scalar.subf %nv_value, %nmk : f32
+    %ndelta = scalar.mulf %nresid, %nbeta_value : f32
+    
+    // pass 2: rank-1 update of the row and dot it with q
+    %nmq = scf.for %i = [%c0 to %c128 step %c1](%acc = %zero_f : f32) -> (f32) {
+      %mi0 = index.add %m_base, %i : index
+      %mi = index.assume %mi0 [lt(%mi0, %dst_count)] : index
+      %ki0 = index.add %kt, %i : index
+      %ki = index.assume %ki0 [lt(%ki0, %kspan)] : index
+      %md = view.load %dst_view[%mi] : view<[%dst_count]xf32> -> f32
+      %kv = view.load %k_view[%ki] : view<[%kspan]xf32> -> f32
+      %mn = scalar.fmaf %ndelta, %kv, %md : f32
+      view.store %mn, %dst_view[%mi] : f32, view<[%dst_count]xf32>
+      %qi0 = index.add %qt, %i : index
+      %qi = index.assume %qi0 [lt(%qi0, %qspan)] : index
+      %qv = view.load %q_view[%qi] : view<[%qspan]xf32> -> f32
+      %next = scalar.fmaf %mn, %qv, %acc : f32
+      scf.yield %next : f32
+    }
+    %out = scalar.mulf %nmq, %scale : f32
+    %oi0 = index.madd %plane, %c128, %row : index
+    %oi = index.assume %oi0 [lt(%oi0, %g_count)] : index
+    view.store %out, %dst_view[%oi] : f32, view<[%dst_count]xf32>
+  }
+  kernel.return
+}
+
+// The replay form (ggml_gated_delta_net_ext with pend_k, pend_v, pend_gb, n_rep): the first n_rep[seq] pending tokens
+// run first, with the same update and no output, then the new tokens. With keep set the state slot receives the state
+// AFTER THE REPLAY, not the final one (the CPU continues in a scratch copy). This kernel has no scratch: it runs the
+// new tokens in place for their outputs, then rebuilds the kept state by copying the state input in again and
+// repeating the replay, which is the same arithmetic in the same order and so gives the same bits.
+kernel.def export("llm_gated_delta_net_kda_replay_f32_head128") @llm_gated_delta_net_kda_replay_f32_head128(%heads: index, %seqs: index) {
+  %one = index.constant 1 : index
+  %lanes = index.constant 128 : index
+  kernel.launch.config workgroups(%heads, %seqs, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%heads: index, %seqs: index, %tokens: index, %n_pend: index, %keep: index,
+         %q_stride1: index, %q_stride2: index, %q_stride3: index, %q_span: index,
+         %k_stride1: index, %k_stride2: index, %k_stride3: index, %k_span: index,
+         %v_stride1: index, %v_stride2: index, %v_stride3: index, %v_span: index,
+         %pk_stride1: index, %pk_stride2: index, %pk_stride3: index, %pk_span: index,
+         %pv_stride1: index, %pv_stride2: index, %pv_stride3: index, %pv_span: index,
+         %q: buffer, %k: buffer, %v: buffer, %g: buffer, %beta: buffer, %state_in: buffer,
+         %pend_k: buffer, %pend_v: buffer, %pend_gb: buffer, %n_rep_in: buffer, %dst: buffer) {
+  %nh = index.assume %heads [range(%heads, 1, 4096)] : index
+  %ns = index.assume %seqs [range(%seqs, 1, 4096)] : index
+  %nt = index.assume %tokens [range(%tokens, 1, 65536)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c128 = index.constant 128 : index
+  %c16384 = index.constant 16384 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %scale = scalar.constant 0.0883883461356163 : f32
+  %zero_offset = index.constant 0 : offset
+  %head_id = kernel.workgroup.id<x> : index
+  %head = index.assume %head_id [lt(%head_id, %nh)] : index
+  %seq_id = kernel.workgroup.id<y> : index
+  %seq = index.assume %seq_id [lt(%seq_id, %ns)] : index
+  %row_id = kernel.workitem.id<x> : index
+  %row = index.assume %row_id [lt(%row_id, %c128)] : index
+  %q_na, %k_na, %v_na, %g_na, %beta_na, %state_na, %pk_na, %pv_na, %pg_na, %nrep_na, %dst_na = buffer.assume.noalias %q, %k, %v, %g, %beta, %state_in, %pend_k, %pend_v, %pend_gb, %n_rep_in, %dst : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %qs1 = index.assume %q_stride1 [range(%q_stride1, 1, 1073741824)] : index
+  %qs2 = index.assume %q_stride2 [range(%q_stride2, 1, 1073741824)] : index
+  %qs3 = index.assume %q_stride3 [range(%q_stride3, 1, 1073741824)] : index
+  %qspan = index.assume %q_span [range(%q_span, 128, 1073741824)] : index
+  %q_view = buffer.view %q_na[%zero_offset] : buffer -> view<[%qspan]xf32>
+  %qb1 = index.mul %head, %qs1 : index
+  %qb3 = index.mul %seq, %qs3 : index
+  %qb13 = index.add %qb1, %qb3 : index
+  %ks1 = index.assume %k_stride1 [range(%k_stride1, 1, 1073741824)] : index
+  %ks2 = index.assume %k_stride2 [range(%k_stride2, 1, 1073741824)] : index
+  %ks3 = index.assume %k_stride3 [range(%k_stride3, 1, 1073741824)] : index
+  %kspan = index.assume %k_span [range(%k_span, 128, 1073741824)] : index
+  %k_view = buffer.view %k_na[%zero_offset] : buffer -> view<[%kspan]xf32>
+  %kb1 = index.mul %head, %ks1 : index
+  %kb3 = index.mul %seq, %ks3 : index
+  %kb13 = index.add %kb1, %kb3 : index
+  %vs1 = index.assume %v_stride1 [range(%v_stride1, 1, 1073741824)] : index
+  %vs2 = index.assume %v_stride2 [range(%v_stride2, 1, 1073741824)] : index
+  %vs3 = index.assume %v_stride3 [range(%v_stride3, 1, 1073741824)] : index
+  %vspan = index.assume %v_span [range(%v_span, 128, 1073741824)] : index
+  %v_view = buffer.view %v_na[%zero_offset] : buffer -> view<[%vspan]xf32>
+  %vb1 = index.mul %head, %vs1 : index
+  %vb3 = index.mul %seq, %vs3 : index
+  %vb13 = index.add %vb1, %vb3 : index
+  // packed planes: g [128, heads, tokens, seqs], beta [1, heads, tokens, seqs], state [128, 128, heads, seqs]
+  %ht = index.mul %nh, %nt : index
+  %hts = index.mul %ht, %ns : index
+  %g_count = index.mul %hts, %c128 : index
+  %hs = index.mul %nh, %ns : index
+  %state_count = index.mul %hs, %c16384 : index
+  %dst_count = index.add %g_count, %state_count : index
+  %g_view = buffer.view %g_na[%zero_offset] : buffer -> view<[%g_count]xf32>
+  %beta_view = buffer.view %beta_na[%zero_offset] : buffer -> view<[%hts]xf32>
+  %state_view = buffer.view %state_na[%zero_offset] : buffer -> view<[%state_count]xf32>
+  %dst_view = buffer.view %dst_na[%zero_offset] : buffer -> view<[%dst_count]xf32>
+  // (seq * heads + head): this workgroup's slice in the state planes; this work item's row inside it
+  %sh = index.madd %seq, %nh, %head : index
+  %slice = index.mul %sh, %c16384 : index
+  %row_off = index.madd %row, %c128, %slice : index
+  %m_base = index.add %g_count, %row_off : index
+  // the token plane index of (seq, token 0, head): (seq * tokens) * heads + head, advancing by heads per token
+  %st0 = index.mul %seq, %nt : index
+  %tok_base = index.madd %st0, %nh, %head : index
+
+  %pks1 = index.assume %pk_stride1 [range(%pk_stride1, 1, 1073741824)] : index
+  %pks2 = index.assume %pk_stride2 [range(%pk_stride2, 1, 1073741824)] : index
+  %pks3 = index.assume %pk_stride3 [range(%pk_stride3, 1, 1073741824)] : index
+  %pkspan = index.assume %pk_span [range(%pk_span, 128, 1073741824)] : index
+  %pk_view = buffer.view %pk_na[%zero_offset] : buffer -> view<[%pkspan]xf32>
+  %pkb1 = index.mul %head, %pks1 : index
+  %pkb3 = index.mul %seq, %pks3 : index
+  %pkb13 = index.add %pkb1, %pkb3 : index
+  %pvs1 = index.assume %pv_stride1 [range(%pv_stride1, 1, 1073741824)] : index
+  %pvs2 = index.assume %pv_stride2 [range(%pv_stride2, 1, 1073741824)] : index
+  %pvs3 = index.assume %pv_stride3 [range(%pv_stride3, 1, 1073741824)] : index
+  %pvspan = index.assume %pv_span [range(%pv_span, 128, 1073741824)] : index
+  %pv_view = buffer.view %pv_na[%zero_offset] : buffer -> view<[%pvspan]xf32>
+  %pvb1 = index.mul %head, %pvs1 : index
+  %pvb3 = index.mul %seq, %pvs3 : index
+  %pvb13 = index.add %pvb1, %pvb3 : index
+  %np = index.assume %n_pend [range(%n_pend, 1, 65536)] : index
+  %np2 = index.mul %np, %c2 : index
+  %pg_planes0 = index.mul %np2, %nh : index
+  %pg_planes = index.mul %pg_planes0, %ns : index
+  %pg_count = index.mul %pg_planes, %c128 : index
+  %pg_view = buffer.view %pg_na[%zero_offset] : buffer -> view<[%pg_count]xf32>
+  %pg_base = index.mul %seq, %np2 : index
+  %nrep_view = buffer.view %nrep_na[%zero_offset] : buffer -> view<[%ns]xi32>
+  %n_rep_i32 = view.load %nrep_view[%seq] : view<[%ns]xi32> -> i32
+  %n_rep_raw = index.cast %n_rep_i32 : i32 to index
+  %n_rep_min = index.min %n_rep_raw, %np : index
+  %n_rep = index.assume %n_rep_min [range(%n_rep_min, 0, 65536)] : index
+  %keep_state = index.cmp ne, %keep, %c0 : index
+
+  scf.for %i0 = [%c0 to %c128 step %c1] {
+    %si0 = index.add %row_off, %i0 : index
+    %si = index.assume %si0 [lt(%si0, %state_count)] : index
+    %mi0 = index.add %m_base, %i0 : index
+    %mi = index.assume %mi0 [lt(%mi0, %dst_count)] : index
+    %s = view.load %state_view[%si] : view<[%state_count]xf32> -> f32
+    view.store %s, %dst_view[%mi] : f32, view<[%dst_count]xf32>
+  }
+
+  scf.for %ar = [%c0 to %n_rep step %c1] {
+    %pkt = index.madd %ar, %pks2, %pkb13 : index
+    %pvt = index.madd %ar, %pvs2, %pvb13 : index
+    // pend_gb [128, heads, 2 * n_pend, seqs]: row r holds the gates, row n_pend + r holds beta in element 0
+    %pgrow0 = index.add %pg_base, %ar : index
+    %pgplane = index.madd %pgrow0, %nh, %head : index
+    %pg_row = index.mul %pgplane, %c128 : index
+    %pbrow0 = index.add %pgrow0, %np : index
+    %pbplane = index.madd %pbrow0, %nh, %head : index
+    %pbi0 = index.mul %pbplane, %c128 : index
+    %pbi = index.assume %pbi0 [lt(%pbi0, %pg_count)] : index
+    %pbeta_value = view.load %pg_view[%pbi] : view<[%pg_count]xf32> -> f32
+    %pvj0 = index.add %pvt, %row : index
+    %pvj = index.assume %pvj0 [lt(%pvj0, %pvspan)] : index
+    %pv_value = view.load %pv_view[%pvj] : view<[%pvspan]xf32> -> f32
+    
+    // pass 1: decay the row and dot it with k
+    %pmk = scf.for %i = [%c0 to %c128 step %c1](%acc = %zero_f : f32) -> (f32) {
+      %mi0 = index.add %m_base, %i : index
+      %mi = index.assume %mi0 [lt(%mi0, %dst_count)] : index
+      %gi0 = index.add %pg_row, %i : index
+      %gi = index.assume %gi0 [lt(%gi0, %pg_count)] : index
+      %ki0 = index.add %pkt, %i : index
+      %ki = index.assume %ki0 [lt(%ki0, %pkspan)] : index
+      %m = view.load %dst_view[%mi] : view<[%dst_count]xf32> -> f32
+      %gv = view.load %pg_view[%gi] : view<[%pg_count]xf32> -> f32
+      %kv = view.load %pk_view[%ki] : view<[%pkspan]xf32> -> f32
+      %d = scalar.expf<afn> %gv : f32
+      %md = scalar.mulf %m, %d : f32
+      view.store %md, %dst_view[%mi] : f32, view<[%dst_count]xf32>
+      %next = scalar.fmaf %md, %kv, %acc : f32
+      scf.yield %next : f32
+    }
+    %presid = scalar.subf %pv_value, %pmk : f32
+    %pdelta = scalar.mulf %presid, %pbeta_value : f32
+    
+    // pass 2: rank-1 update of the row (a replayed token has no output)
+    scf.for %i = [%c0 to %c128 step %c1] {
+      %mi0 = index.add %m_base, %i : index
+      %mi = index.assume %mi0 [lt(%mi0, %dst_count)] : index
+      %ki0 = index.add %pkt, %i : index
+      %ki = index.assume %ki0 [lt(%ki0, %pkspan)] : index
+      %md = view.load %dst_view[%mi] : view<[%dst_count]xf32> -> f32
+      %kv = view.load %pk_view[%ki] : view<[%pkspan]xf32> -> f32
+      %mn = scalar.fmaf %pdelta, %kv, %md : f32
+      view.store %mn, %dst_view[%mi] : f32, view<[%dst_count]xf32>
+    }
+  }
+
+  scf.for %t = [%c0 to %nt step %c1] {
+    %qt = index.madd %t, %qs2, %qb13 : index
+    %kt = index.madd %t, %ks2, %kb13 : index
+    %vt = index.madd %t, %vs2, %vb13 : index
+    %plane0 = index.madd %t, %nh, %tok_base : index
+    %plane = index.assume %plane0 [lt(%plane0, %hts)] : index
+    %ng_row = index.mul %plane, %c128 : index
+    %nbeta_value = view.load %beta_view[%plane] : view<[%hts]xf32> -> f32
+    %nvj0 = index.add %vt, %row : index
+    %nvj = index.assume %nvj0 [lt(%nvj0, %vspan)] : index
+    %nv_value = view.load %v_view[%nvj] : view<[%vspan]xf32> -> f32
+    
+    // pass 1: decay the row and dot it with k
+    %nmk = scf.for %i = [%c0 to %c128 step %c1](%acc = %zero_f : f32) -> (f32) {
+      %mi0 = index.add %m_base, %i : index
+      %mi = index.assume %mi0 [lt(%mi0, %dst_count)] : index
+      %gi0 = index.add %ng_row, %i : index
+      %gi = index.assume %gi0 [lt(%gi0, %g_count)] : index
+      %ki0 = index.add %kt, %i : index
+      %ki = index.assume %ki0 [lt(%ki0, %kspan)] : index
+      %m = view.load %dst_view[%mi] : view<[%dst_count]xf32> -> f32
+      %gv = view.load %g_view[%gi] : view<[%g_count]xf32> -> f32
+      %kv = view.load %k_view[%ki] : view<[%kspan]xf32> -> f32
+      %d = scalar.expf<afn> %gv : f32
+      %md = scalar.mulf %m, %d : f32
+      view.store %md, %dst_view[%mi] : f32, view<[%dst_count]xf32>
+      %next = scalar.fmaf %md, %kv, %acc : f32
+      scf.yield %next : f32
+    }
+    %nresid = scalar.subf %nv_value, %nmk : f32
+    %ndelta = scalar.mulf %nresid, %nbeta_value : f32
+    
+    // pass 2: rank-1 update of the row and dot it with q
+    %nmq = scf.for %i = [%c0 to %c128 step %c1](%acc = %zero_f : f32) -> (f32) {
+      %mi0 = index.add %m_base, %i : index
+      %mi = index.assume %mi0 [lt(%mi0, %dst_count)] : index
+      %ki0 = index.add %kt, %i : index
+      %ki = index.assume %ki0 [lt(%ki0, %kspan)] : index
+      %md = view.load %dst_view[%mi] : view<[%dst_count]xf32> -> f32
+      %kv = view.load %k_view[%ki] : view<[%kspan]xf32> -> f32
+      %mn = scalar.fmaf %ndelta, %kv, %md : f32
+      view.store %mn, %dst_view[%mi] : f32, view<[%dst_count]xf32>
+      %qi0 = index.add %qt, %i : index
+      %qi = index.assume %qi0 [lt(%qi0, %qspan)] : index
+      %qv = view.load %q_view[%qi] : view<[%qspan]xf32> -> f32
+      %next = scalar.fmaf %mn, %qv, %acc : f32
+      scf.yield %next : f32
+    }
+    %out = scalar.mulf %nmq, %scale : f32
+    %oi0 = index.madd %plane, %c128, %row : index
+    %oi = index.assume %oi0 [lt(%oi0, %g_count)] : index
+    view.store %out, %dst_view[%oi] : f32, view<[%dst_count]xf32>
+  }
+
+  scf.if %keep_state {
+    scf.for %i0 = [%c0 to %c128 step %c1] {
+      %si0 = index.add %row_off, %i0 : index
+      %si = index.assume %si0 [lt(%si0, %state_count)] : index
+      %mi0 = index.add %m_base, %i0 : index
+      %mi = index.assume %mi0 [lt(%mi0, %dst_count)] : index
+      %s = view.load %state_view[%si] : view<[%state_count]xf32> -> f32
+      view.store %s, %dst_view[%mi] : f32, view<[%dst_count]xf32>
+    }
+
+    scf.for %br = [%c0 to %n_rep step %c1] {
+      %pkt = index.madd %br, %pks2, %pkb13 : index
+      %pvt = index.madd %br, %pvs2, %pvb13 : index
+      // pend_gb [128, heads, 2 * n_pend, seqs]: row r holds the gates, row n_pend + r holds beta in element 0
+      %pgrow0 = index.add %pg_base, %br : index
+      %pgplane = index.madd %pgrow0, %nh, %head : index
+      %pg_row = index.mul %pgplane, %c128 : index
+      %pbrow0 = index.add %pgrow0, %np : index
+      %pbplane = index.madd %pbrow0, %nh, %head : index
+      %pbi0 = index.mul %pbplane, %c128 : index
+      %pbi = index.assume %pbi0 [lt(%pbi0, %pg_count)] : index
+      %pbeta_value = view.load %pg_view[%pbi] : view<[%pg_count]xf32> -> f32
+      %pvj0 = index.add %pvt, %row : index
+      %pvj = index.assume %pvj0 [lt(%pvj0, %pvspan)] : index
+      %pv_value = view.load %pv_view[%pvj] : view<[%pvspan]xf32> -> f32
+      
+      // pass 1: decay the row and dot it with k
+      %pmk = scf.for %i = [%c0 to %c128 step %c1](%acc = %zero_f : f32) -> (f32) {
+        %mi0 = index.add %m_base, %i : index
+        %mi = index.assume %mi0 [lt(%mi0, %dst_count)] : index
+        %gi0 = index.add %pg_row, %i : index
+        %gi = index.assume %gi0 [lt(%gi0, %pg_count)] : index
+        %ki0 = index.add %pkt, %i : index
+        %ki = index.assume %ki0 [lt(%ki0, %pkspan)] : index
+        %m = view.load %dst_view[%mi] : view<[%dst_count]xf32> -> f32
+        %gv = view.load %pg_view[%gi] : view<[%pg_count]xf32> -> f32
+        %kv = view.load %pk_view[%ki] : view<[%pkspan]xf32> -> f32
+        %d = scalar.expf<afn> %gv : f32
+        %md = scalar.mulf %m, %d : f32
+        view.store %md, %dst_view[%mi] : f32, view<[%dst_count]xf32>
+        %next = scalar.fmaf %md, %kv, %acc : f32
+        scf.yield %next : f32
+      }
+      %presid = scalar.subf %pv_value, %pmk : f32
+      %pdelta = scalar.mulf %presid, %pbeta_value : f32
+      
+      // pass 2: rank-1 update of the row (a replayed token has no output)
+      scf.for %i = [%c0 to %c128 step %c1] {
+        %mi0 = index.add %m_base, %i : index
+        %mi = index.assume %mi0 [lt(%mi0, %dst_count)] : index
+        %ki0 = index.add %pkt, %i : index
+        %ki = index.assume %ki0 [lt(%ki0, %pkspan)] : index
+        %md = view.load %dst_view[%mi] : view<[%dst_count]xf32> -> f32
+        %kv = view.load %pk_view[%ki] : view<[%pkspan]xf32> -> f32
+        %mn = scalar.fmaf %pdelta, %kv, %md : f32
+        view.store %mn, %dst_view[%mi] : f32, view<[%dst_count]xf32>
+      }
+    }
+  }
+  kernel.return
+}

@@ -17676,6 +17676,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, 257, 1, 1, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128,  65, 1, 1, false, true, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, 257, 1, 1, true,  true, true, true));
+    // GLM-5.3 (glm5-next) KDA shapes: 64 heads of 128, per-channel gate; decode, a short chunk, a full prefill chunk,
+    // at 1 and at 4 sequences (serve default -np 4). Handoff ~/briefs/KDA-GDN-KERNEL-HANDOFF.md, engine #3849.
+    for (int64_t n_seqs : { 1, 4 }) {
+        for (int64_t n_seq_tokens : { 1, 4, 512 }) {
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 128, n_seq_tokens, n_seqs, 1, false, true));
+        }
+    }
+    // the MTP replay form GLM-5.3 runs under serve's defaults (n_pend = draft.n_max = 3), keep off and on
+    for (bool keep : { false, true }) {
+        for (int64_t n_seq_tokens : { 1, 4 }) {
+            test_cases.emplace_back(new test_gated_delta_net_replay(64, 128, n_seq_tokens, 4, 1, true, 3, keep));
+        }
+    }
 
     // MMA-eligible GDN shapes: whole heads, value slices, tails, and the HIP prefill threshold.
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,   65, 1, 1));
