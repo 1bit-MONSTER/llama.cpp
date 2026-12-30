@@ -322,6 +322,7 @@ static void usage(char ** argv) {
     LOG("  --inline                 Run every architecture in this process (default: one child process each)\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --check-dsv4-swiglu      Check DSV4 layer-0 MoE SwiGLU clamp graph uses ggml_swiglu_clamp (tiny fixture)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -1677,6 +1678,106 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
     return std::string(desc) + " (" + name + ")";
 }
 
+// Red-first regression: a DSV4 model must express the per-layer SwiGLU limit as the single fused
+// ggml_swiglu_clamp op (upstream 1579b025 graph); the HRX fused-decode workaround materialized two
+// CLAMP nodes + ggml_swiglu_split instead, which changes the CPU rounding and flips expert routing.
+struct dsv4_swiglu_probe {
+    bool        saw_moe_limited      = false;
+    bool        saw_dense_limited    = false;
+    bool        saw_moe_clamp_node   = false;
+    bool        saw_dense_clamp_node = false;
+    int         moe_glu_op           = -1;
+    int         dense_glu_op         = -1;
+    std::string moe_src0;
+    std::string moe_src1;
+    std::string dense_src0;
+    std::string dense_src1;
+};
+
+static bool dsv4_swiglu_probe_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    if (ask) {
+        return true;
+    }
+    dsv4_swiglu_probe * p = (dsv4_swiglu_probe *) user_data;
+    const char * name = ggml_get_name(t);
+    if (name == nullptr) {
+        return true;
+    }
+    if (strcmp(name, "ffn_moe_swiglu_limited-0") == 0 && t->op == GGML_OP_GLU) {
+        p->saw_moe_limited = true;
+        p->moe_glu_op = (int) ggml_get_glu_op(t);
+        p->moe_src0 = t->src[0] ? ggml_get_name(t->src[0]) : "";
+        p->moe_src1 = t->src[1] ? ggml_get_name(t->src[1]) : "";
+    }
+    if (strcmp(name, "ffn_swiglu_limited-0") == 0 && t->op == GGML_OP_GLU) {
+        p->saw_dense_limited = true;
+        p->dense_glu_op = (int) ggml_get_glu_op(t);
+        p->dense_src0 = t->src[0] ? ggml_get_name(t->src[0]) : "";
+        p->dense_src1 = t->src[1] ? ggml_get_name(t->src[1]) : "";
+    }
+    if (strncmp(name, "ffn_moe_gate_clamped-", 21) == 0 || strncmp(name, "ffn_moe_up_clamped-", 19) == 0) {
+        p->saw_moe_clamp_node = true;
+    }
+    if (strncmp(name, "ffn_gate_clamped-", 17) == 0 || strncmp(name, "ffn_up_clamped-", 15) == 0) {
+        p->saw_dense_clamp_node = true;
+    }
+    return true;
+}
+
+static int check_dsv4_swiglu_clamp(const size_t seed, const float stdev) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_DEEPSEEK4, true);
+    const std::string shexp_key = llama_arch_kv_name(LLM_ARCH_DEEPSEEK4, LLM_KV_SWIGLU_CLAMP_SHEXP);
+    if (gguf_find_key(gguf_ctx.get(), shexp_key.c_str()) < 0) {
+        gguf_set_val_f32(gguf_ctx.get(), shexp_key.c_str(), 10.0f);
+    }
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+    dsv4_swiglu_probe probe;
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx = 0;
+    ctx_params.n_threads = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch = 64;
+    ctx_params.cb_eval = dsv4_swiglu_probe_cb;
+    ctx_params.cb_eval_user_data = &probe;
+    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+    if (!lctx) {
+        fprintf(stderr, "FAIL: failed to create DSV4 test context\n");
+        return 1;
+    }
+    const std::vector<llama_token> tokens = get_tokens(8, 128, seed);
+    common_batch batch(lctx.get());
+    for (size_t pos = 0; pos < tokens.size(); pos++) {
+        batch.add(tokens[pos], (llama_pos) pos, 0, true);
+    }
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        fprintf(stderr, "FAIL: DSV4 test decode failed\n");
+        return 1;
+    }
+    const bool ok = probe.saw_moe_limited &&
+                    probe.moe_glu_op == (int) GGML_GLU_OP_SWIGLU_CLAMP &&
+                    !probe.saw_moe_clamp_node &&
+                    probe.moe_src0 == "ffn_moe_gate-0" && probe.moe_src1 == "ffn_moe_up-0" &&
+                    probe.saw_dense_limited &&
+                    probe.dense_glu_op == (int) GGML_GLU_OP_SWIGLU_CLAMP &&
+                    !probe.saw_dense_clamp_node &&
+                    probe.dense_src0 == "ffn_gate-0" && probe.dense_src1 == "ffn_up-0";
+    if (!ok) {
+        fprintf(stderr, "FAIL: DSV4 layer-0 SwiGLU clamp graph is not the fused ggml_swiglu_clamp op: "
+                        "moe(saw=%d glu_op=%s clamp_node=%d src0=%s src1=%s) "
+                        "dense(saw=%d glu_op=%s clamp_node=%d src0=%s src1=%s)\n",
+                probe.saw_moe_limited ? 1 : 0,
+                probe.moe_glu_op >= 0 ? ggml_glu_op_name((enum ggml_glu_op) probe.moe_glu_op) : "(none)",
+                probe.saw_moe_clamp_node ? 1 : 0, probe.moe_src0.c_str(), probe.moe_src1.c_str(),
+                probe.saw_dense_limited ? 1 : 0,
+                probe.dense_glu_op >= 0 ? ggml_glu_op_name((enum ggml_glu_op) probe.dense_glu_op) : "(none)",
+                probe.saw_dense_clamp_node ? 1 : 0, probe.dense_src0.c_str(), probe.dense_src1.c_str());
+        return 1;
+    }
+    LOG("PASS: DSV4 layer-0 SwiGLU clamp is fused ggml_swiglu_clamp in MoE (src0=%s src1=%s) and dense FFN (src0=%s src1=%s), no explicit clamp nodes\n",
+        probe.moe_src0.c_str(), probe.moe_src1.c_str(), probe.dense_src0.c_str(), probe.dense_src1.c_str());
+    return 0;
+}
+
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
         struct {
@@ -2430,6 +2531,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool check_dsv4_swiglu = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2513,6 +2615,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--check-dsv4-swiglu") == 0) {
+            check_dsv4_swiglu = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2547,7 +2651,8 @@ int main(int argc, char ** argv) {
     }
 
     try {
-        const int rc = !out.empty() ? save_models(arch_filter, seed, stdev, verbosity, out)
+        const int rc = check_dsv4_swiglu ? check_dsv4_swiglu_clamp(seed, stdev)
+                     : !out.empty() ? save_models(arch_filter, seed, stdev, verbosity, out)
                      : kv_shift     ? test_kv_shift(arch_filter, seed, stdev, verbosity)
                                     : test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         // the log is written by a worker thread: drain it before exiting, or a child's last rows are lost and
