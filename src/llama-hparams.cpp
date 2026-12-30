@@ -367,8 +367,13 @@ uint32_t llama_hparams::kv_source(uint32_t il) const {
     if (il < n_layer_all) {
         return kv_source_impl[il];
     }
+    // Qwen4 loop passes reuse a core layer's weights but keep their own KV.
+    // Mapping il back with loop_base() would make has_kv(il) false.
+    if (il < n_layer_mem()) {
+        return il;
+    }
 
-    GGML_ABORT("%s: il (%u) out of bounds (n_layer_all: %u)\n", __func__, il, n_layer_all);
+    GGML_ABORT("%s: il (%u) out of bounds (n_layer_mem: %u)\n", __func__, il, n_layer_mem());
 }
 
 bool llama_hparams::has_rope(uint32_t il) const {

@@ -188,6 +188,40 @@ def write_model(src: pathlib.Path, dst: pathlib.Path, *, mode: str) -> None:
     w.close()
 
 
+def write_loop(src: pathlib.Path, dst: pathlib.Path) -> None:
+    """Repeat the last full-attention layer with a separate virtual KV slot."""
+    import numpy as np
+    from gguf import GGUFReader, GGUFWriter
+
+    model = GGUFReader(str(src), "r")
+    layers = int(field(model, "qwen4exp.block_count"))
+    width = int(field(model, "qwen4exp.embedding_length"))
+    hc = int(field(model, "qwen4exp.hyper_connection.count"))
+    last = layers - 1
+    w = GGUFWriter(str(dst), arch="qwen4exp")
+    w.add_string("adapter.type", "loop")
+    w.add_uint32("loop.num_passes", 2)
+    w.add_uint32("loop.core_start", last)
+    w.add_uint32("loop.core_end", layers)
+    w.add_uint32("loop.hc_count", hc)
+    w.add_uint32("loop.hidden_size", width)
+    w.add_float32("loop.cd_omega", 0.0)
+    w.add_array("loop.mixer_layers", [last])
+    # All gates are zero except kappa=1. The extra pass starts at the
+    # anchor and must produce the same greedy completion as the first.
+    for prefix, inputs in [("loop.entry", 2), (f"loop.mixer.{last}", 1)]:
+        w.add_tensor(prefix + ".a", np.zeros((128, width * hc * inputs), dtype=np.float32))
+        w.add_tensor(prefix + ".b", np.zeros((width * hc, 128), dtype=np.float32))
+    for name in ["entry.norm_s", "entry.norm_a", "pass.1.entry.gs", "pass.1.entry.gm",
+                 f"mixer.{last}.norm", f"pass.1.mixer.{last}.gamma"]:
+        w.add_tensor("loop." + name, np.zeros((hc, width), dtype=np.float32))
+    w.add_tensor(f"loop.pass.1.mixer.{last}.kappa", np.ones((hc, width), dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
 def free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -196,7 +230,7 @@ def free_port() -> int:
     return port
 
 
-def run_server(name: str, server: str, args: list[str], tmp: pathlib.Path) -> None:
+def run_server(name: str, server: str, args: list[str], tmp: pathlib.Path) -> str:
     log = tmp / f"{name}.log"
     port = free_port()
     cmd = [server, *args, "--host", "127.0.0.1", "--port", str(port)]
@@ -236,6 +270,7 @@ def run_server(name: str, server: str, args: list[str], tmp: pathlib.Path) -> No
                 die(f"{name}: server died on the request (rc={p.returncode}); log:\n"
                     f"{log.read_text(errors='replace')[-2000:]}")
             print(f"test-qwen4exp-ple-mtp: {name} OK", flush=True)
+            return body["content"]
         finally:
             if p.poll() is None:
                 p.terminate()
@@ -281,9 +316,14 @@ def main() -> int:
 
         run_server("ple-sidecar", str(server),
                    ["-m", str(nople), "--ple-sidecar", str(sidecar), "-c", "64", "-ngl", "0", "-t", "1", "-np", "1"], tmp)
-        run_server("mtp", str(server),
-                   ["-m", str(mtp), "--spec-type", "draft-mtp", "-md", str(mtp),
-                    "-c", "64", "-ngl", "0", "-t", "1", "-np", "1"], tmp)
+        args = ["-m", str(mtp), "--spec-type", "draft-mtp", "-md", str(mtp),
+                "-c", "64", "-ngl", "0", "-t", "1", "-np", "1"]
+        baseline = run_server("mtp", str(server), args, tmp)
+        loop = tmp / "loop.gguf"
+        write_loop(model, loop)
+        repeated = run_server("mtp-loop", str(server), args + ["--loop-adapter", str(loop)], tmp)
+        if repeated != baseline:
+            die("zero-gate loop changed the greedy completion")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return 0
