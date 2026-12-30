@@ -563,7 +563,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
-    const bool predict_ok = static_cast<const llama_model_qwen4exp &>(model).loop.n_pass <= 1;
+    const auto & qm     = static_cast<const llama_model_qwen4exp &>(model);
+    const bool   looped = qm.loop.n_pass > 1;
+    // A loop ending at the last layer still needs every token for the next
+    // pass, including its KV writes and the final LoopCD combination.
+    const bool defer_crop = looped && (int) qm.loop.core_end == n_layer;
+    const auto select_outputs = [&](ggml_tensor * streams) {
+        ggml_tensor * flat = ggml_reshape_2d(ctx0, streams, n_embd*hc, streams->ne[2]);
+        flat = ggml_get_rows(ctx0, flat, inp_out_ids);
+        return ggml_reshape_3d(ctx0, flat, n_embd, hc, flat->ne[1]);
+    };
 
     // one decoder layer on the hc-wide residual; il is the real layer, or a loop pass's virtual copy of one (same
     // weights through model.layers[il], its own caches through the memories)
@@ -595,21 +604,19 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (!defer_crop && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             // everything below is per token, so drop the rows that produce no output
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
             attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
 
-            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
-            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
-            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+            res_hc = select_outputs(res_hc);
         }
 
         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
         // predict layer il+1's routing from this residual, before this layer's MoE output exists,
         // so its expert reads overlap this layer's compute (ONEBIT_MOE_PREDICT)
-        if (predict_ok && n_tokens == 1 && il + 1 < n_layer && onebit::moe::wanted(il + 1)) {
+        if (!looped && n_tokens == 1 && il + 1 < n_layer && onebit::moe::wanted(il + 1)) {
             build_moe_predict(inp->get_recr(), inp->get_attn(), mctx_hyb, inp_kpool, ple_emb, res_hc,
                               inp_pos, il);
         }
@@ -633,8 +640,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         return res_hc;
     };
 
-    const auto & qm     = static_cast<const llama_model_qwen4exp &>(model);
-    const bool   looped = qm.loop.n_pass > 1;
     ggml_tensor * anchor = nullptr;
 
     for (int il = 0; il < n_layer; ++il) {
@@ -649,15 +654,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
     }
 
+    if (defer_crop && crop_before_nextn(inp_out_ids)) {
+        res_hc = select_outputs(res_hc);
+    }
+
     // the MTP head reads the hc-wide residual, before the final mixer
     res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
     cb(res->t_h_nextn, "h_nextn", -1);
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
     if (crop_after_nextn(inp_out_ids)) {
-        res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
-        res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
-        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+        res_hc = select_outputs(res_hc);
     }
 
     // the final mixer is the output norm: there is no separate one

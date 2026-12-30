@@ -89,6 +89,7 @@ void llama_hparams::check_loop_layers() const {
         GGML_ASSERT(is_swa(v)          == is_swa(b));
         GGML_ASSERT(is_ple(v)          == is_ple(b));
         GGML_ASSERT(is_indexer_full(v) == is_indexer_full(b));
+        GGML_ASSERT(kv_source(v) == v && has_kv(v));
         GGML_ASSERT(has_rope(v)        == has_rope(b));
     }
 }
