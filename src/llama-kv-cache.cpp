@@ -278,10 +278,8 @@ llama_kv_cache::llama_kv_cache(
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = nullptr;
         if (llama_kv_share_enabled() && !no_alloc) {
-            // [1bit] exportable region: llama_share_alloc ALLOCATES these buffers, so the cache owns them and the
-            // container's freeing is correct -- there is no borrowed buffer here.
-            std::vector<llama_kv_shared_region> chunks;
-            buf = llama_share_alloc(ctx.get(), buft, chunks);
+            // Retain the exported descriptors in shared_ for the lifetime of this cache.
+            buf = share_alloc(ctx.get(), buft);
             if (buf != nullptr) {
                 ctxs_bufs.bufs.emplace_back(std::move(ctx), ggml_backend_buffer_ptr(buf));
             }
@@ -2723,7 +2721,8 @@ bool llama_kv_cache::cells_adopt(uint32_t n_tokens, llama_seq_id seq_id) {
 
 bool llama_kv_cache::share_regions(std::vector<llama_kv_shared_region_pod> & out) const {
     // appended, not cleared: a hybrid memory collects the attention cache's regions before the recurrent ones
-    if (shared_.empty()) {
+    // A fallback on even one buffer makes the entire export incomplete.
+    if (shared_.empty() || std::any_of(shared_.begin(), shared_.end(), [](const auto & chunks) { return chunks.empty(); })) {
         return false;
     }
     for (const auto & chunks : shared_) {

@@ -203,11 +203,7 @@ ggml_backend_buffer_t llama_share_alloc(ggml_context * ctx, ggml_backend_buffer_
             for (auto * b : bufs) {
                 ggml_backend_buffer_free(b);
             }
-            for (const auto & r : out) {
-#ifndef _WIN32
-                if (r.fd >= 0) { ::close(r.fd); }
-#endif
-            }
+            // share_degrade clears out. Each region destructor closes its own descriptor.
             return share_degrade(ctx, buft, out, "allocation or dma-buf export failed");
         }
         out[c].size   = chunks[c].size;
@@ -337,7 +333,11 @@ bool llama_kv_cache::cells_copy_from(const llama_kv_cache & src) {
 }
 
 void llama_context::kv_memory_rebound() {
-    for (auto & r : gf_res_prev) { r.reset(); }   // merged: an array of two buffers, not a single pointer
+    // Invalidate stale KV views, but keep both graph arenas for the next scheduler reserve.
+    gf_res_prev_active = nullptr;
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
     ggml_backend_sched_reset(sched.get());
     sched_need_reserve = true;
 }

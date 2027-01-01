@@ -2416,8 +2416,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    // Isolate independent CPU LFM2 streams. Recurrent rollback needs the tail-aware splitter.
+    const bool split_seq = embd_all || (model.arch == LLM_ARCH_LFM2 && model.n_gpu_layers() == 0 &&
+            !model.has_tensor_overrides() && hparams.causal_attn && !cparams.n_rs_seq && cparams.n_seq_max > 1 &&
+            balloc->has_independent_token_sequences());
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, cparams.n_ubatch, split_seq);
         if (!mctx) {
             return -2;
         }

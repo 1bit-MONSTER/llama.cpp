@@ -492,7 +492,8 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
 // a hybrid model's handoff moves its cells and not its bytes.
 
 bool llama_memory_recurrent::share_regions(std::vector<llama_kv_shared_region_pod> & out) const {
-    if (shared_.empty()) {
+    // A fallback on even one buffer makes the entire export incomplete.
+    if (shared_.empty() || std::any_of(shared_.begin(), shared_.end(), [](const auto & chunks) { return chunks.empty(); })) {
         return false;
     }
     for (const auto & chunks : shared_) {

@@ -1,6 +1,13 @@
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
+#ifndef _WIN32
+#include "../ggml/src/ggml-backend-impl.h"
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#endif
+
 #include <algorithm>
 #include <numeric>
 #include <string>
@@ -17,6 +24,51 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.layers.resize(n_layer);
 }
 
+#ifndef _WIN32
+// A synthetic exporter tests descriptor ownership without a GPU or a real DMA mapping.
+static bool export_fixture(ggml_backend_buffer_t, int * fd, size_t * offset) {
+    *fd = open("/dev/null", O_RDONLY);
+    *offset = 0;
+    return *fd >= 0;
+}
+
+static void test_share_lifetime() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 1);
+
+    ggml_backend_reg reg = {};
+    reg.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+        return std::strcmp(name, "ggml_backend_buffer_export_dmabuf") == 0 ?
+            reinterpret_cast<void *>(export_fixture) : nullptr;
+    };
+    ggml_backend_device dev = {};
+    dev.reg = &reg;
+
+    ggml_backend_buffer_type_t cpu = ggml_backend_cpu_buffer_type();
+    ggml_backend_dev_t saved = cpu->device;
+    for (bool exporting : { false, true }) {
+        std::vector<llama_kv_shared_region_pod> regions;
+        {
+            cpu->device = exporting ? &dev : nullptr;
+            llama_kv_share_begin(true);
+            llama_kv_cache cache(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            llama_kv_share_end();
+            cpu->device = saved;
+
+            GGML_ASSERT(cache.share_regions(regions) == exporting);
+            if (!exporting) {
+                GGML_ASSERT(regions.empty());
+                continue;
+            }
+            GGML_ASSERT(regions.size() == 1 && regions[0].size > 0);
+            GGML_ASSERT(fcntl(regions[0].fd, F_GETFD) >= 0);
+        }
+        GGML_ASSERT(fcntl(regions[0].fd, F_GETFD) == -1 && errno == EBADF);
+    }
+}
+#endif
+
 int main() {
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
@@ -24,6 +76,9 @@ int main() {
     }
 
     llama_backend_init();
+#ifndef _WIN32
+    test_share_lifetime();
+#endif
 
     {
         std::string errors;

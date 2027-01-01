@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -663,6 +664,76 @@ static void test_split(testing & t) {
         t.assert_equal(0u, ub.n_tokens);
 
         t.assert_equal(6u, ba.get_n_used());
+    });
+
+    t.test("split_equal_capacity", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, 16);
+        for (llama_seq_id s = 0; s < 4; ++s) {
+            bb.add_tok(2*s,     0, s, false);
+            bb.add_tok(2*s + 1, 1, s, true);
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        for (bool sequential : { false, true }) {
+            for (uint32_t cap : { 1u, 2u, 3u, 4u }) {
+                ba.split_reset();
+                std::set<llama_token> seen;
+                while (ba.get_n_used() < ba.get_n_tokens()) {
+                    const llama_ubatch ub = ba.split_equal(cap, sequential, 0);
+                    if (!t.assert_true(ub.n_tokens > 0 && ub.n_tokens <= cap)) {
+                        return;
+                    }
+                    for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                        t.assert_true(seen.insert(ub.token[i]).second);
+                        t.assert_equal(ub.token[i]/2, ub.seq_id[i][0]);
+                        t.assert_equal(ub.token[i]%2, ub.pos[i]);
+                    }
+                }
+                t.assert_equal(size_t(8), seen.size());
+            }
+        }
+    });
+
+    t.test("independent_token_sequences", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, 16);
+        bb.add_tok(1, 0, 0, false);
+        bb.add_tok(2, 0, 2, false);
+        bb.add_tok(3, 1, 0, true);
+        bb.add_tok(4, 1, 2, true);
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        t.assert_true(ba.has_independent_token_sequences());
+        for (int s : { 0, 2 }) {
+            const llama_ubatch ub = ba.split_seq(4);
+            if (!t.assert_equal(2u, ub.n_tokens)) {
+                return;
+            }
+            t.assert_equal(1u, ub.n_seqs_unq);
+            t.assert_equal(s, ub.seq_id_unq[0]);
+            t.assert_equal(1 + s/2, ub.token[0]);
+            t.assert_equal(3 + s/2, ub.token[1]);
+        }
+        t.assert_equal(4u, ba.get_n_used());
+
+        batch_builder shared(2, nullptr, 4, 1, 16);
+        t.assert_true(shared.b.add_seq(shared.add_tok(1, 0, 0, true), 1));
+        shared.add_tok(2, 0, 2, true);
+        t.assert_true(ba.init(shared.b, vocab, false));
+        t.assert_true(!ba.has_independent_token_sequences());
+
+        batch_builder single(2, nullptr, 4, 1, 16);
+        single.add_tok(1, 0, 1, false);
+        single.add_tok(2, 1, 1, true);
+        t.assert_true(ba.init(single.b, vocab, false));
+        t.assert_true(!ba.has_independent_token_sequences());
+
+        batch_builder embd;
+        embd.add(0, {0}, true);
+        embd.add(0, {1}, true);
+        t.assert_true(ba.init(embd.b, vocab, false));
+        t.assert_true(!ba.has_independent_token_sequences());
     });
 
     t.test("split_equal_coupled", [&](testing & t) {
