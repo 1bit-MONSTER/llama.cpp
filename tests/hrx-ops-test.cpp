@@ -2384,6 +2384,53 @@ static RoutedMoeGraph build_routed_moe_graph(ggml_context * ctx,
     return graph;
 }
 
+// GGML_GLU_OP_SWIGLU_CLAMP on its own (DeepSeek-V4 shared expert, multi-token routed FFN): one swiglu_clamp_f32
+// dispatch with the limit from the op params. A row-strided view of the inputs is not served.
+static void run_swiglu_clamp_schedule_checks() {
+    const auto plan_for = [](bool view, float limit, std::vector<ggml::hrx::Dispatch> & dispatches) {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * gate = nullptr;
+        ggml_tensor * up   = nullptr;
+        if (view) {
+            ggml_tensor * gate_src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * 2048, 7);
+            ggml_tensor * up_src   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * 2048, 7);
+            gate = ggml_view_2d(ctx, gate_src, 2048, 7, gate_src->nb[1], 0);
+            up   = ggml_view_2d(ctx, up_src, 2048, 7, up_src->nb[1], 0);
+        } else {
+            gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 7);
+            up   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 7);
+        }
+        ggml_tensor * out   = ggml_swiglu_clamp(ctx, gate, up, limit);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler scheduler;
+        const bool scheduled = scheduler.schedule_graph(imported.graph, { "gfx1151" });
+        dispatches.clear();
+        if (scheduled) {
+            dispatches = scheduler.plan().dispatches;
+        }
+        ggml_free(ctx);
+        return scheduled;
+    };
+    std::vector<ggml::hrx::Dispatch> dispatches;
+    REQUIRE(plan_for(false, 10.0f, dispatches));
+    REQUIRE(dispatches.size() == 1);
+    REQUIRE(kernel_name_for_id(dispatches[0].kernel.kernel_id) == "loom_libs:ggml_swiglu_clamp_f32");
+    const auto limit = dispatches[0].kernel.compile_parameters.find("ggml.swiglu_clamp.limit");
+    REQUIRE(limit != dispatches[0].kernel.compile_parameters.end() && std::stof(limit->second) == 10.0f);
+    REQUIRE(dispatches[0].bindings.size() == 3);
+    plan_for(true, 10.0f, dispatches);
+    for (const ggml::hrx::Dispatch & dispatch : dispatches) {
+        REQUIRE(kernel_name_for_id(dispatch.kernel.kernel_id) != "loom_libs:ggml_swiglu_clamp_f32");
+    }
+}
+
 static void run_routed_codebook_admission_checks() {
     ggml::hrx::DispatchRegistryBuilder pair_builder;
     ggml::hrx::register_gated_mul_mat_id_dispatches(pair_builder);
@@ -2536,6 +2583,54 @@ static void run_routed_codebook_admission_checks() {
             REQUIRE(pair->kernel.compile_parameters.count("ggml.kquant_moe_swiglu_decode.up_clamp") == 1);
         } else {
             REQUIRE(!clamped_matched);
+        }
+        ggml_free(ctx);
+    }
+
+    // DeepSeek-V4 with the fused ggml_swiglu_clamp (upstream graph): the same pair, the limit in the GLU op params
+    // and no CLAMP nodes. The one-token decode takes it with gate_clamp = up_clamp = limit.
+    {
+        ggml_init_params params = {};
+        params.mem_size              = 8 * 1024 * 1024;
+        params.no_alloc              = true;
+        ggml_context * ctx           = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        const float limit = 10.0f;
+        ggml_tensor * logits        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kQwenRouterExpertCount, 1);
+        ggml_tensor * route_ids     = nullptr;
+        ggml_tensor * route_weights = build_qwen_router_top8_graph(ctx, logits, &route_ids);
+        REQUIRE(route_weights != nullptr);
+        REQUIRE(route_ids != nullptr);
+        ggml_tensor * input       = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, kQwenHiddenSize, 1, 1);
+        ggml_tensor * gate_weight = ggml_new_tensor_3d(ctx, GGML_TYPE_IQ2_XXS, kQwenHiddenSize, kQwenMoeIntermediate,
+                                                       kQwenRouterExpertCount);
+        ggml_tensor * up_weight   = ggml_new_tensor_3d(ctx, GGML_TYPE_IQ2_XXS, kQwenHiddenSize, kQwenMoeIntermediate,
+                                                       kQwenRouterExpertCount);
+        ggml_tensor * gate        = ggml_mul_mat_id(ctx, gate_weight, input, route_ids);
+        ggml_tensor * up          = ggml_mul_mat_id(ctx, up_weight, input, route_ids);
+        REQUIRE(gate != nullptr);
+        REQUIRE(up != nullptr);
+        ggml_tensor * glu = ggml_swiglu_clamp(ctx, gate, up, limit);
+        REQUIRE(glu != nullptr);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        REQUIRE(graph != nullptr);
+        ggml_build_forward_expand(graph, glu);
+        const ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchMatch fused_match;
+        const bool fused_matched = match_root(imported.graph, gate, pair_registry, fused_match);
+        if (moe_decode) {
+            REQUIRE(fused_matched);
+            const ggml::hrx::Dispatch * pair = find_pair(fused_match);
+            REQUIRE(pair != nullptr);
+            REQUIRE(pair->bindings.size() == pair_bindings);
+            const auto gate_clamp = pair->kernel.compile_parameters.find("ggml.kquant_moe_swiglu_decode.gate_clamp");
+            const auto up_clamp   = pair->kernel.compile_parameters.find("ggml.kquant_moe_swiglu_decode.up_clamp");
+            REQUIRE(gate_clamp != pair->kernel.compile_parameters.end() && std::stof(gate_clamp->second) == limit);
+            REQUIRE(up_clamp != pair->kernel.compile_parameters.end() && std::stof(up_clamp->second) == limit);
+            REQUIRE(fused_match.covered_nodes.size() == 3);
+        } else {
+            REQUIRE(!fused_matched);
         }
         ggml_free(ctx);
     }
@@ -12251,6 +12346,7 @@ static void register_rmsnorm_and_scheduling_cases(Suite & suite) {
                       [] { run_attention_postprocess_metadata_reuse_case(); });
     suite.device_case("routed_moe.q4_k.next_rmsnorm", [] { run_routed_moe_cpu_reference_case(GGML_TYPE_Q4_K, true); });
     suite.host_case("routed_moe.codebook_admission", [] { run_routed_codebook_admission_checks(); });
+    suite.host_case("glu.swiglu_clamp_route", [] { run_swiglu_clamp_schedule_checks(); });
     suite.device_case("routed_pair.iq3_xxs.iq3_xxs.skinny.cpu_reference", [] {
         run_routed_pair_cpu_reference_case(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, 1);
     });
