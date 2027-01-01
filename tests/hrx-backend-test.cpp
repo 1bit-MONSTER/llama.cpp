@@ -7666,6 +7666,90 @@ static void run_dense_amax_prekernel_checks() {
     }
 }
 
+// A narrow F32 expert projection must keep the router's ordering. Ordinary
+// projections, a padded activation and batches above the grid limit stay on prefill.
+static void run_router_projection_checks(bool device) {
+    const auto check = [device](int64_t tokens, bool padded, bool router, bool precise) {
+        ggml_init_params params = {};
+        params.mem_size = 2 * 1024 * 1024;
+        params.no_alloc = true;
+        ggml_context * ctx = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        constexpr int64_t width = 256;
+        ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 4);
+        ggml_tensor * input  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width + (padded ? 4 : 0), tokens);
+        if (padded) {
+            input = ggml_view_2d(ctx, input, width, tokens, input->nb[1], 0);
+        }
+        ggml_tensor * logits = ggml_mul_mat(ctx, weight, input);
+        ggml_tensor * result = router ? ggml_argsort(ctx, ggml_soft_max(ctx, logits), GGML_SORT_ORDER_DESC) : logits;
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, result);
+
+        if (!device) {
+            auto imported = ggml::hrx::import_ggml_graph(*graph);
+            REQUIRE(imported.valid());
+            ggml::hrx::DispatchScheduler scheduler;
+            REQUIRE(scheduler.schedule_graph(imported.graph, test_dispatch_target()));
+            REQUIRE(scheduler.plan().valid());
+            const auto & commands = scheduler.plan().dispatches;
+            REQUIRE(!commands.empty());
+            if (precise) {
+                const auto & projection = commands.front();
+                REQUIRE(kernel_name_for_id(projection.kernel.kernel_id) == "loom_libs:ggml_mul_mat_f32_f32_decode_wave64");
+                require_compile_parameter(projection, "ggml.mul_mat_f32_f32_decode.token_capacity", std::to_string(tokens));
+                require_compile_parameter(projection, "ggml.mul_mat_f32_f32_decode.output_capacity", "4");
+                require_compile_parameter(projection, "ggml.mul_mat_f32_f32_decode.weight_format", "32");
+            } else {
+                // Padding adds a copy and the WMMA projection may have an amax prepass.
+                int projections = 0;
+                for (const auto & command : commands) {
+                    const auto kernel = kernel_name_for_id(command.kernel.kernel_id);
+                    REQUIRE(kernel != "loom_libs:ggml_mul_mat_f32_f32_decode_wave64");
+                    projections += kernel == "loom_libs:ggml_mul_mat_f32_f32_wmma";
+                }
+                REQUIRE(projections == (tokens + 2047) / 2048);
+            }
+        } else {
+            ggml_backend_t backend = ggml_backend_hrx_init(0);
+            REQUIRE(backend != nullptr);
+            ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            REQUIRE(buffer != nullptr);
+            // All four weights round to one at F16. Alternate the input sign
+            // to check every token's workgroup, including the last one.
+            std::vector<float> x(width * tokens, 0.0f), w(4 * width, 0.0f);
+            for (int i = 0; i < 4; ++i) {
+                w[width * i] = 1.0f + i * 0.0001f;
+            }
+            for (int64_t i = 0; i < tokens; ++i) {
+                x[width * i] = i % 2 ? -1.0f : 1.0f;
+            }
+            ggml_backend_tensor_set(input, x.data(), 0, ggml_nbytes(input));
+            ggml_backend_tensor_set(weight, w.data(), 0, ggml_nbytes(weight));
+            REQUIRE(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(backend);
+            std::vector<int32_t> ids(4 * tokens);
+            ggml_backend_tensor_get(result, ids.data(), 0, ggml_nbytes(result));
+            for (int64_t i = 0; i < tokens; ++i) {
+                for (int j = 0; j < 4; ++j) {
+                    REQUIRE(ids[4 * i + j] == (i % 2 ? j : 3 - j));
+                }
+            }
+            ggml_backend_buffer_free(buffer);
+            ggml_backend_free(backend);
+        }
+        ggml_free(ctx);
+    };
+
+    check(2, false, true, true);
+    check(2048, false, true, true);
+    if (!device) {
+        check(2049, false, true, false);
+        check(64, true, true, false);
+        check(64, false, false, false);
+    }
+}
+
 static void run_qwen_matmul_dispatch_checks() {
     ggml_init_params params = {};
     // engine #445: the whole case shares one context and only now runs every row to the end (it used to stop at
@@ -16896,6 +16980,7 @@ int main(int argc, char ** argv) {
         { "qwen_flash_attention_dispatch", [] { run_qwen_flash_attention_dispatch_checks(); } },
         { "qwen_attention_postprocess_dispatch", [] { run_qwen_attention_postprocess_dispatch_checks(); } },
         { "dense_amax_prekernel", [] { run_dense_amax_prekernel_checks(); } },
+        { "router_projection_dispatch", [] { run_router_projection_checks(false); } },
         { "qwen_matmul_dispatch", [] { run_qwen_matmul_dispatch_checks(); } },
         { "packed_f16_producer_consumer", [] { run_packed_f16_producer_consumer_checks(); } },
         { "k16_major_preparation_reuse", [] { run_k16_major_preparation_reuse_checks(); } },
@@ -17026,6 +17111,7 @@ int main(int argc, char ** argv) {
         { "scale_f32_device_support", [] { run_scale_f32_device_support_checks(); } },
         { "qwen_expert_table_partition_prefill_512_execution", [] { run_qwen_expert_table_partition_prefill_512_execution(false); } },
         { "qwen_expert_table_partition_prefill_512_skewed_execution", [] { run_qwen_expert_table_partition_prefill_512_execution(true); } },
+        { "router_projection_f32", [] { run_router_projection_checks(true); } },
         { "add_f32", [] { run_add_f32(); } },
         { "scale_f32", [] { run_scale_f32(); } },
         { "scale_f32_inplace", [] { run_scale_f32_inplace(); } },

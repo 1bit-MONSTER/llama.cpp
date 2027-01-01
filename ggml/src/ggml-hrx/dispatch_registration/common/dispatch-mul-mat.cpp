@@ -2026,6 +2026,20 @@ static bool match_mul_mat_dispatch(const DispatchMatchContext & context, Dispatc
     if (!match.matched()) {
         return false;
     }
+    // Narrow softmax routers: WMMA prefill converts F32 operands to F16, which can
+    // reorder the top-k cutoff. As for wide outputs below, the decode kernel accepts
+    // up to 2048 contiguous token rows (grid Y) and keeps F32 operands. Limit this
+    // path to a single output tile feeding softmax and argsort.
+    if (match.weight->type == GGML_TYPE_F32 && match.input->contiguous && match.output_size <= 64 &&
+        match.token_count <= kMulMatPrefillMaxTokens &&
+        common_is_supported_dense_decode_output_size(match.weight_format, match.input_size, match.output_size)) {
+        const GraphNode * probs = common_find_single_consumer_with_op(context.graph, match.output->id, GGML_OP_SOFT_MAX);
+        if (probs != nullptr && common_find_single_consumer_with_op(context.graph, probs->output, GGML_OP_ARGSORT)) {
+            match.kernel = kMulMatF32F32DecodeWave64Kernel;
+            build_decode_mul_mat_dispatch(match, dispatch_match, context.root_index);
+            return true;
+        }
+    }
     try_match_fused_unary(context, match);
     return build_mul_mat_dispatch(context, match, dispatch_match);
 }

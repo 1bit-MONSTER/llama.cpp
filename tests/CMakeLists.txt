@@ -419,6 +419,14 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
     llama_build_and_test(test-llama-archs.cpp)
+    if (TARGET ggml-hrx)
+        # Keep the randomized run above. At this seed F16 router operands swap
+        # Clover's second expert at token 21 and fail the unchanged CPU NMSE check.
+        llama_test(test-llama-archs NAME test-hrx-clover-router LABEL "hrx"
+            ARGS --inline -b HRX0 -a clover_moe -s 130628637 -d 0.1)
+        set_tests_properties(test-hrx-clover-router PROPERTIES
+            FAIL_REGULAR_EXPRESSION "test skipped: no device available;no tests executed;no HRX dispatch registry;SKIP")
+    endif()
     # the no-device arm for test-llama-archs' parent-side classification: a child that prints the registry message
     # AND exits non-zero must count as a failure, not a skip (BACKLOG 12-12, cl-review, follow-up to fork#636)
     llama_build_and_test(test-llama-archs-classify.cpp)

@@ -2493,6 +2493,10 @@ int main(int argc, char ** argv) {
                 const char * backend_name = argv[++i];
                 ggml_backend_dev_t dev = ggml_backend_dev_by_name(backend_name);
                 if (dev == nullptr) {
+                    // Let the engine ratchet distinguish missing hardware from numerical failures.
+                    if (strcmp(backend_name, "HRX0") == 0) {
+                        std::fprintf(stderr, "test skipped: no device available for HRX0\n");
+                    }
                     LOG_ERR("%s: unknown backend device: %s\n", __func__, backend_name);
                     return 1;
                 }
