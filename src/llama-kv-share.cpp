@@ -333,7 +333,11 @@ bool llama_kv_cache::cells_copy_from(const llama_kv_cache & src) {
 }
 
 void llama_context::kv_memory_rebound() {
-    for (auto & r : gf_res_prev) { r.reset(); }   // merged: an array of two buffers, not a single pointer
+    // Invalidate stale KV views, but keep both graph arenas for the next scheduler reserve.
+    gf_res_prev_active = nullptr;
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
     ggml_backend_sched_reset(sched.get());
     sched_need_reserve = true;
 }

@@ -132,8 +132,23 @@ int main(int argc, char ** argv) {
     if (!made) return 5;
 
     // 3. the provider's first real step: the import must accept them
-    check("llama_kv_share_import accepts the fabricated regions",
-          llama_kv_share_import(ctx, regions.data(), regions.size()));
+    const bool imported = llama_kv_share_import(ctx, regions.data(), regions.size());
+    check("llama_kv_share_import accepts the fabricated regions", imported);
+    if (imported) {
+        // Use the provider's public decode path to reserve the first graph after import.
+        // Token IDs are dense from 0. Some models have no BOS token.
+        llama_batch_ext * batch = llama_batch_ext_init(ctx);
+        const llama_pos pos = 0;
+        const int32_t idx = batch && llama_vocab_n_tokens(llama_model_get_vocab(model)) > 0
+                          ? llama_batch_ext_add_token(batch, 0, 0) : -1;
+        check("the provider can decode after import",
+              idx >= 0 && llama_batch_ext_set_pos(batch, idx, &pos) &&
+              llama_batch_ext_set_output_logits(batch, idx, true) &&
+              llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0);
+        if (batch) {
+            llama_batch_ext_free(batch);
+        }
+    }
 
     // 4. and the table the writer takes must now describe that imported memory
     const size_t tensors = llama_kv_share_tensor_map(ctx, nullptr, 0);
