@@ -203,11 +203,7 @@ ggml_backend_buffer_t llama_share_alloc(ggml_context * ctx, ggml_backend_buffer_
             for (auto * b : bufs) {
                 ggml_backend_buffer_free(b);
             }
-            for (const auto & r : out) {
-#ifndef _WIN32
-                if (r.fd >= 0) { ::close(r.fd); }
-#endif
-            }
+            // share_degrade clears out. Each region destructor closes its own descriptor.
             return share_degrade(ctx, buft, out, "allocation or dma-buf export failed");
         }
         out[c].size   = chunks[c].size;

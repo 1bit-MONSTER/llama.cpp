@@ -189,6 +189,11 @@ public:
 
     const llama_batch & get_batch() const;
 
+    // Separate token streams with no coupled rows. Reuse the statistics computed in init().
+    bool has_independent_token_sequences() const {
+        return batch.token && !batch.embd && !has_cpl && seq_id_unq.size() > 1;
+    }
+
     uint32_t get_n_tokens()  const;
     uint32_t get_n_outputs() const;
     uint32_t get_n_used()    const;
