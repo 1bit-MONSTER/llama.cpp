@@ -904,6 +904,9 @@
   },
   {
    "path": "ops/cumsum_f32.loom"
+  },
+  {
+   "path": "ops/copy/cast_strided_16_f32.loom"
   }
  ],
  "exports": [
@@ -16796,6 +16799,92 @@
     "mode": "direct",
     "primary_sources": [
      "ops/cumsum_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "ggml_cast_strided_f16_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_cast_strided_f16_f32",
+   "source": "ops/copy/cast_strided_16_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "source",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/copy/cast_strided_16_f32.loom"
+    ],
+    "library_sources": []
+   },
+   "compile_dependencies": []
+  },
+  {
+   "name": "ggml_cast_strided_bf16_f32",
+   "family": "loom_libs",
+   "symbol": "ggml_cast_strided_bf16_f32",
+   "source": "ops/copy/cast_strided_16_f32.loom",
+   "workload_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    }
+   ],
+   "launch_parameters": [
+    {
+     "name": "element_count",
+     "type": "index"
+    },
+    {
+     "name": "source_span",
+     "type": "index"
+    }
+   ],
+   "bindings": [
+    "source",
+    "output"
+   ],
+   "binding_access": [
+    "read",
+    "read_write"
+   ],
+   "target_selector": "",
+   "compile_recipe": {
+    "mode": "direct",
+    "primary_sources": [
+     "ops/copy/cast_strided_16_f32.loom"
     ],
     "library_sources": []
    },

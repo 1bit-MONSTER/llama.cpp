@@ -2384,6 +2384,49 @@ static RoutedMoeGraph build_routed_moe_graph(ggml_context * ctx,
     return graph;
 }
 
+// engine#4959: qwen4exp's PLE conv slices one column of its [kern, hc_dim] kernel per tap (src/models/qwen4exp.cpp:
+// view -> cont -> reshape -> cast to F32 -> mul). Uni-Merge-Qwen4-35B ships that kernel as BF16 (the base GGUF as
+// F16): neither the BF16 CONT nor the 16-bit -> F32 cast had an HRX route, so strict placement refused the model.
+static void run_ple_conv_tap_schedule_checks() {
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        ggml_init_params params = {};
+        params.mem_size         = 1024 * 1024;
+        params.no_alloc         = true;
+        ggml_context * ctx      = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        const int64_t kern   = 4;
+        const int64_t hc_dim = 8192;
+        ggml_tensor * kernel = ggml_new_tensor_2d(ctx, type, kern, hc_dim);
+        ggml_tensor * x      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hc_dim);
+        ggml_tensor * sum    = nullptr;
+        for (int64_t k = 0; k < kern; ++k) {
+            ggml_tensor * wk = ggml_cont(ctx, ggml_view_2d(ctx, kernel, 1, hc_dim, kernel->nb[1], k * kernel->nb[0]));
+            wk               = ggml_cast(ctx, ggml_reshape_1d(ctx, wk, hc_dim), GGML_TYPE_F32);
+            ggml_tensor * t  = ggml_mul(ctx, x, wk);
+            sum              = sum != nullptr ? ggml_add(ctx, sum, t) : t;
+        }
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, sum);
+        ggml::hrx::GraphImportResult imported = ggml::hrx::import_ggml_graph(*graph);
+        REQUIRE(imported.valid());
+        ggml::hrx::DispatchScheduler scheduler;
+        REQUIRE(scheduler.schedule_graph(imported.graph, { "gfx1151" }));
+        const std::string cast_name = type == GGML_TYPE_BF16 ? "loom_libs:ggml_cast_strided_bf16_f32"
+                                                             : "loom_libs:ggml_cast_strided_f16_f32";
+        int casts  = 0;
+        int copies = 0;
+        for (const ggml::hrx::Dispatch & dispatch : scheduler.plan().dispatches) {
+            const std::string name = kernel_name_for_id(dispatch.kernel.kernel_id);
+            // with the HIP add-on, hip.cast_f16_f32 (priority 10) takes a packed F16 source first; BF16 has no such route
+            casts += name == cast_name || (type == GGML_TYPE_F16 && name.compare(0, 4, "hip:") == 0) ? 1 : 0;
+            copies += name == "loom_libs:ggml_copy_strided_source_f16" ? 1 : 0;
+        }
+        REQUIRE(casts == kern);
+        REQUIRE(copies == kern);
+        ggml_free(ctx);
+    }
+}
+
 static void run_routed_codebook_admission_checks() {
     ggml::hrx::DispatchRegistryBuilder pair_builder;
     ggml::hrx::register_gated_mul_mat_id_dispatches(pair_builder);
@@ -11458,6 +11501,7 @@ template <typename F> static void addon_kernel_case(Suite & suite, std::string n
 
 static void register_basic_ops_cases(Suite & suite) {
     suite.host_case("support.route_outcome", [] { run_route_outcome_checks(); });   // engine#3120: the route decision
+    suite.host_case("copy.ple_conv_tap_16bit_route", [] { run_ple_conv_tap_schedule_checks(); });  // engine#4959
     for (const ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
         suite.host_case("gemma4_decode.parent_f32_route." + type_name(type),
                         [type] { run_arch_decode_native_f32_route_case(LLM_ARCH_GEMMA4, type, 15360, 3840); });

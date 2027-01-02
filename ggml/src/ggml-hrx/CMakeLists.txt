@@ -291,6 +291,8 @@ ggml_add_backend_library(ggml-hrx
     dispatch_registration/common/dispatch-binary.h
     dispatch_registration/common/dispatch-common.cpp
     dispatch_registration/common/dispatch-common.h
+    dispatch_registration/common/dispatch-cast-16-f32.cpp
+    dispatch_registration/common/dispatch-cast-16-f32.h
     dispatch_registration/common/dispatch-copy.cpp
     dispatch_registration/common/dispatch-copy.h
     dispatch_registration/common/dispatch-flash-attention.cpp

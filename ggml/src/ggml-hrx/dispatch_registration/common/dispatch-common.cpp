@@ -1,6 +1,7 @@
 #include "dispatch-common.h"
 
 #include "dispatch-binary.h"
+#include "dispatch-cast-16-f32.h"
 #include "dispatch-copy.h"
 #include "dispatch-flash-attention.h"
 #include "dispatch-flash-attention-streams.h"
@@ -46,6 +47,7 @@ namespace ggml::hrx {
 void register_common_dispatches(DispatchRegistryBuilder & registry) {
     register_binary_dispatch(registry);
     register_copy_dispatch(registry);
+    register_cast_16_f32_dispatches(registry);  // engine#4959
     register_flash_attention_dispatches(registry);
     register_flash_attention_streams_dispatches(registry);
     register_gated_mul_mat_id_dispatches(registry);
